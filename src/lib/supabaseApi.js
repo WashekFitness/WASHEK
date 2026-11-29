@@ -321,7 +321,9 @@ function normalizeUser(authUser, profile = {}) {
 let inFlightMePromise = null;
 let lastMeResult = null;
 let lastMeFetchedAt = 0;
+let lastBgPaidVerifyAt = 0;
 const ME_FRESH_TTL_MS = 3000;
+const PAID_BG_VERIFY_TTL_MS = 60000;
 
 export function invalidateCurrentUserCache() {
   lastMeFetchedAt = 0;
@@ -368,11 +370,12 @@ async function currentUser(forceFresh = false) {
           }
           const redirectReceipt = getRedirectUpgradeReceipt(parsed);
           const parsedStatus = String(parsed.subscription_status || rawStoredStatus || '').toLowerCase().trim();
+          const parsedGrace = parsed.subscription_grace_until || null;
           const parsedPlan = normalizePlan(
             parsed.subscription_plan || parsed.plan || parsed.tier || parsed.subscription_tier || 'free'
           );
           const isParsedActive =
-            isActiveSubscriptionStatus(parsedStatus) &&
+            isActiveSubscriptionStatus(parsedStatus, parsedGrace) &&
             parsedPlan !== 'free';
 
           const parsedRank = isParsedActive ? getPlanRank(parsedPlan) : 0;
@@ -381,6 +384,7 @@ async function currentUser(forceFresh = false) {
           if (redirectReceipt && (!isParsedActive || redirectRank > parsedRank)) {
             parsed.subscription_plan = redirectReceipt.plan;
             parsed.subscription_status = redirectReceipt.status;
+            parsed.subscription_grace_until = redirectReceipt.graceUntil || null;
             parsed.tier = redirectReceipt.plan;
             parsed.plan = redirectReceipt.plan;
             parsed.subscription_tier = redirectReceipt.plan;
@@ -392,12 +396,13 @@ async function currentUser(forceFresh = false) {
               rawStoredStatus === 'canceled' || rawStoredStatus === 'cancelled'
                 ? 'canceled'
                 : (parsedStatus || rawStoredStatus || 'inactive');
+            parsed.subscription_grace_until = null;
             parsed.tier = 'free';
             parsed.plan = 'free';
             parsed.subscription_tier = 'free';
             // If cached user appears free and NOT explicitly canceled, allow a periodic fresh check (>15s stale)
             // instead of returning stale 'free' indefinitely across page navigations.
-            const canceledLocally = isExplicitlyCanceled(parsed.subscription_status) || isExplicitlyCanceled(rawStoredStatus);
+            const canceledLocally = isExplicitlyCanceled(parsed.subscription_status, parsedGrace) || isExplicitlyCanceled(rawStoredStatus, parsedGrace);
             const staleCheckWindow = !lastMeFetchedAt || Date.now() - lastMeFetchedAt > 15000;
             if (!canceledLocally && staleCheckWindow) {
               // Fall through to remote/entitlement check below
@@ -406,6 +411,12 @@ async function currentUser(forceFresh = false) {
             }
           } else {
             syncSubscriptionStorageKeys(parsed);
+            if (Date.now() - lastBgPaidVerifyAt > PAID_BG_VERIFY_TTL_MS && typeof window !== 'undefined') {
+              lastBgPaidVerifyAt = Date.now();
+              window.setTimeout(() => {
+                currentUser(true).catch(() => {});
+              }, 0);
+            }
             return parsed;
           }
         }
@@ -505,28 +516,41 @@ async function currentUser(forceFresh = false) {
       normalized.id = user.raw_id;
     }
     const dbStatus = String(profile.subscription_status || '').toLowerCase().trim();
+    const dbGraceUntil = profile.subscription_grace_until || null;
     const dbPlan = normalizePlan(profile.subscription_plan || 'free');
-    const dbActive =
+    let dbActive =
       (hasRemoteProfile || isLocalVault) &&
-      isActiveSubscriptionStatus(dbStatus) &&
+      isActiveSubscriptionStatus(dbStatus, dbGraceUntil) &&
       dbPlan !== 'free';
+    const isDbTerminated =
+      (hasRemoteProfile || isLocalVault) &&
+      isExplicitlyCanceled(dbStatus, dbGraceUntil);
 
     const PLAN_RANK = { free: 0, progress: 1, performance: 2, elite: 3 };
-    let redirectReceipt = getRedirectUpgradeReceipt(profile);
-    if (!redirectReceipt || (PLAN_RANK[normalizePlan(redirectReceipt.plan)] || 0) < PLAN_RANK.elite) {
+    let redirectReceipt = isDbTerminated ? null : getRedirectUpgradeReceipt(profile);
+    if (isDbTerminated) {
+      clearRedirectUpgradeReceipt();
+    }
+    let serverEnt = null;
+    if (dbActive || !redirectReceipt || (PLAN_RANK[normalizePlan(redirectReceipt.plan)] || 0) < PLAN_RANK.elite) {
       try {
-        const serverEnt = await fetchServerEntitlement({
+        serverEnt = await fetchServerEntitlement({
           userId: user.id,
           email: user.email,
           cancelledAtIso: profile?.subscription_cancelled_at || null,
         });
-        if (serverEnt?.active) {
+        if (serverEnt?.downgraded) {
+          dbActive = false;
+          redirectReceipt = null;
+          clearRedirectUpgradeReceipt();
+        } else if (serverEnt?.active) {
           const srvPlan = normalizePlan(serverEnt.plan);
           const curRank = redirectReceipt ? (PLAN_RANK[normalizePlan(redirectReceipt.plan)] || 0) : 0;
           if ((PLAN_RANK[srvPlan] || 0) >= curRank) {
             redirectReceipt = {
               plan: srvPlan,
               status: serverEnt.status,
+              graceUntil: serverEnt.graceUntil || null,
               timestamp: serverEnt.timestamp,
               verifiedBy: serverEnt.verifiedBy,
             };
@@ -546,6 +570,7 @@ async function currentUser(forceFresh = false) {
     if (redirectHigherOrMissingDb && (!dbActive || normalizePlan(redirectReceipt.plan) !== dbPlan)) {
       normalized.subscription_plan = redirectReceipt.plan;
       normalized.subscription_status = redirectReceipt.status;
+      normalized.subscription_grace_until = redirectReceipt.graceUntil || null;
       normalized.tier = redirectReceipt.plan;
       normalized.plan = redirectReceipt.plan;
       normalized.subscription_tier = redirectReceipt.plan;
@@ -563,6 +588,7 @@ async function currentUser(forceFresh = false) {
       }
       normalized.subscription_plan = dbPlan;
       normalized.subscription_status = dbStatus;
+      normalized.subscription_grace_until = dbGraceUntil;
       normalized.tier = dbPlan;
       normalized.plan = dbPlan;
       normalized.subscription_tier = dbPlan;
@@ -578,6 +604,7 @@ async function currentUser(forceFresh = false) {
       if (redirectReceipt) {
         normalized.subscription_plan = redirectReceipt.plan;
         normalized.subscription_status = redirectReceipt.status;
+        normalized.subscription_grace_until = redirectReceipt.graceUntil || null;
         normalized.tier = redirectReceipt.plan;
         normalized.plan = redirectReceipt.plan;
         normalized.subscription_tier = redirectReceipt.plan;
@@ -589,7 +616,7 @@ async function currentUser(forceFresh = false) {
         } catch {
           // ignore
         }
-      } else if (!isLocalVault && !hasRemoteProfile) {
+      } else if (!isLocalVault && !hasRemoteProfile && !serverEnt?.downgraded) {
         // Remote profile fetch failed transiently: preserve valid cached active subscription instead of flashing Free
         const cachedPlan = normalizePlan(
           storedProfile?.subscription_plan || localStorage.getItem('washek_subscription_plan') || 'free'
@@ -599,30 +626,41 @@ async function currentUser(forceFresh = false) {
         )
           .toLowerCase()
           .trim();
-        if (cachedPlan !== 'free' && isActiveSubscriptionStatus(cachedStatus)) {
+        const cachedGrace = storedProfile?.subscription_grace_until || null;
+        if (cachedPlan !== 'free' && isActiveSubscriptionStatus(cachedStatus, cachedGrace)) {
           normalized.subscription_plan = cachedPlan;
           normalized.subscription_status = cachedStatus;
+          normalized.subscription_grace_until = cachedGrace;
           normalized.tier = cachedPlan;
           normalized.plan = cachedPlan;
           normalized.subscription_tier = cachedPlan;
         } else {
           normalized.subscription_plan = 'free';
           normalized.subscription_status = cachedStatus || 'inactive';
+          normalized.subscription_grace_until = null;
           normalized.tier = 'free';
           normalized.plan = 'free';
           normalized.subscription_tier = 'free';
         }
       } else {
-        // Authoritative DB shows free / canceled / inactive
+        // Authoritative DB or Stripe shows free / canceled / unpaid / expired grace / inactive
+        const finalDownStatus = serverEnt?.downgraded
+          ? (serverEnt.status || 'canceled')
+          : ((dbStatus === 'past_due' && !isActiveSubscriptionStatus(dbStatus, dbGraceUntil))
+              ? 'unpaid'
+              : (dbStatus || 'inactive'));
+        clearRedirectUpgradeReceipt();
         normalized.subscription_plan = 'free';
-        normalized.subscription_status = dbStatus || 'inactive';
+        normalized.subscription_status = finalDownStatus;
+        normalized.subscription_grace_until = null;
         normalized.tier = 'free';
         normalized.plan = 'free';
         normalized.subscription_tier = 'free';
         try {
           localStorage.removeItem('washek_subscription_plan');
+          localStorage.removeItem('washek_subscription_grace_until');
           localStorage.removeItem('washek_recent_upgrade');
-          localStorage.setItem('washek_subscription_status', dbStatus || 'inactive');
+          localStorage.setItem('washek_subscription_status', finalDownStatus);
         } catch {
           // ignore
         }
@@ -690,18 +728,24 @@ async function currentUser(forceFresh = false) {
       localStorage.setItem('washek_user', JSON.stringify(normalized));
       syncSubscriptionStorageKeys(normalized);
       const prevPlan = storedProfile ? normalizePlan(storedProfile.subscription_plan) : 'free';
+      const prevWasActivePaid =
+        prevPlan !== 'free' &&
+        isActiveSubscriptionStatus(storedProfile?.subscription_status, storedProfile?.subscription_grace_until);
       const nextPlan = normalizePlan(normalized.subscription_plan);
+      const nextIsActivePaid =
+        nextPlan !== 'free' &&
+        isActiveSubscriptionStatus(normalized.subscription_status, normalized.subscription_grace_until);
       if (
         typeof window !== 'undefined' &&
-        nextPlan !== 'free' &&
-        isActiveSubscriptionStatus(normalized.subscription_status) &&
-        (prevPlan !== nextPlan || !isActiveSubscriptionStatus(storedProfile?.subscription_status))
+        ((nextIsActivePaid && (prevPlan !== nextPlan || !prevWasActivePaid)) ||
+          (prevWasActivePaid && !nextIsActivePaid))
       ) {
         window.dispatchEvent(
           new CustomEvent('washek_subscription_updated', {
             detail: {
               plan: nextPlan,
-              status: normalized.subscription_status || 'active',
+              status: normalized.subscription_status || (nextIsActivePaid ? 'active' : 'inactive'),
+              graceUntil: normalized.subscription_grace_until || null,
             },
           })
         );

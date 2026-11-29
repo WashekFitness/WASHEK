@@ -1,4 +1,4 @@
-import Stripe from 'npm:stripe@17.7.0';
+import Stripe from 'npm:stripe@18.0.0';
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 
 const corsHeaders = {
@@ -69,7 +69,7 @@ const stripe =
     stripeSecretKey,
     {
       apiVersion:
-        '2024-12-18.acacia',
+        '2025-03-31.basil',
     }
   );
 
@@ -305,6 +305,9 @@ const PLAN_BY_PRICE_ID: Record<
 
   'price_1TTYs8RuQpZftYKR8ZzpNg7x':
     'performance',
+
+  'price_1UMu52RuQpZftYKRmxHnmglG':
+    'elite',
 
   'price_1TTYsWRuQpZftYKRKIm8V10E':
     'elite',

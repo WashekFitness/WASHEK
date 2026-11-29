@@ -10,12 +10,44 @@ import {
   getTierByKey,
   getTierKey,
 } from '@/lib/stripeTiers';
-import { setRedirectUpgradeReceipt, normalizePlan, isActiveSubscriptionStatus } from '@/lib/subscription';
+import { setRedirectUpgradeReceipt, clearRedirectUpgradeReceipt, normalizePlan, isActiveSubscriptionStatus } from '@/lib/subscription';
 
 function makeAuthExpiredError(message = 'Your login session has expired. Please sign in again to upgrade.') {
   const err = new Error(message);
   err.code = 'AUTH_SESSION_EXPIRED';
   return err;
+}
+
+function withTimeout(promise, ms, fallbackOrTimeoutError, isError = false) {
+  let timerId = null;
+  const timeoutPromise = new Promise((resolve, reject) => {
+    timerId = setTimeout(() => {
+      if (isError) {
+        reject(fallbackOrTimeoutError instanceof Error ? fallbackOrTimeoutError : new Error(String(fallbackOrTimeoutError)));
+      } else {
+        resolve(fallbackOrTimeoutError);
+      }
+    }, ms);
+  });
+  return Promise.race([
+    Promise.resolve(promise).finally(() => {
+      if (timerId) clearTimeout(timerId);
+    }),
+    timeoutPromise,
+  ]);
+}
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = 12000) {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timerId = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  try {
+    return await fetch(url, {
+      ...options,
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+  } finally {
+    if (timerId) clearTimeout(timerId);
+  }
 }
 
 export function isNonJwtToken(token) {
@@ -112,7 +144,9 @@ async function getSessionTokenUser(token) {
 }
 
 async function tryServerSessionRecovery(storedAccess = '', storedRefresh = '') {
-  const email = getStoredUserEmail();
+  const storedObj = getStoredUserObject();
+  const email = storedObj?.email ? String(storedObj.email).trim().toLowerCase() : '';
+  const userId = storedObj?.id || storedObj?.uid || '';
   const srvToken = (() => {
     try {
       return localStorage.getItem('washek_srv_session') || '';
@@ -121,12 +155,12 @@ async function tryServerSessionRecovery(storedAccess = '', storedRefresh = '') {
     }
   })();
 
-  if (!email && !storedAccess && !storedRefresh && !srvToken) {
+  if (!email && !userId && !storedAccess && !storedRefresh && !srvToken) {
     return { session: null, syncNeeded: false };
   }
 
   try {
-    const res = await fetch('/api/auth/refresh-supabase-session', {
+    const res = await fetchWithTimeout('/api/auth/refresh-supabase-session', {
       method: 'POST',
       credentials: 'include',
       headers: {
@@ -136,11 +170,19 @@ async function tryServerSessionRecovery(storedAccess = '', storedRefresh = '') {
       },
       body: JSON.stringify({
         email: email || undefined,
+        userId: userId || undefined,
         refreshToken: storedRefresh || undefined,
       }),
-    });
+    }, 5000);
 
     const data = await res.json().catch(() => null);
+    if (res.ok && data?.serverSessionToken) {
+      try {
+        localStorage.setItem('washek_srv_session', data.serverSessionToken);
+      } catch {
+        // ignore storage error
+      }
+    }
     if (res.ok && data?.success && data?.session?.access_token) {
       await syncClientSessionSafely(data.session);
       applyRecoveredSessionToStorage(data.session, data.profile || null, data.serverSessionToken || '');
@@ -151,7 +193,7 @@ async function tryServerSessionRecovery(storedAccess = '', storedRefresh = '') {
       return { session: null, syncNeeded: true };
     }
   } catch {
-    // ignore network failure
+    // ignore network/timeout failure
   }
 
   return { session: null, syncNeeded: Boolean(email) };
@@ -185,12 +227,26 @@ export async function resolveValidSupabaseSession(forceRefresh = false) {
     }
   })();
 
+  const storedExpMs = !isNonJwtToken(storedAccess) ? parseJwtExpMs(storedAccess) : 0;
+  const storedIsFresh = Boolean(storedExpMs && storedExpMs > Date.now() + 90_000);
+
   if (!forceRefresh) {
     try {
-      const { data: sessionData } = await supabase.auth.getSession();
-      session = sessionData?.session || null;
+      const sessionRes = await withTimeout(supabase.auth.getSession(), 1200, null);
+      session = sessionRes?.data?.session || null;
     } catch {
       session = null;
+    }
+
+    // Fast path: if storedAccess is a valid non-expiring JWT, use it immediately without blocking on extra round-trips
+    if ((!session?.access_token || isNonJwtToken(session.access_token)) && storedIsFresh) {
+      const storedObj = getStoredUserObject();
+      return {
+        access_token: storedAccess,
+        refresh_token: storedRefresh || undefined,
+        expires_at: Math.floor(storedExpMs / 1000),
+        ...(storedObj?.id ? { user: storedObj } : {}),
+      };
     }
 
     if (!session?.access_token && !isNonJwtToken(storedAccess) && storedRefresh) {
@@ -207,15 +263,33 @@ export async function resolveValidSupabaseSession(forceRefresh = false) {
     parseJwtExpMs(session?.access_token || storedAccess);
   const nearExpiry = !expiresAtMs || expiresAtMs < Date.now() + 60_000;
 
+  if (
+    !forceRefresh &&
+    session?.access_token &&
+    !isNonJwtToken(session.access_token) &&
+    !nearExpiry &&
+    session?.user?.id
+  ) {
+    try {
+      localStorage.setItem('washek_auth_token', session.access_token);
+      if (session.refresh_token) {
+        localStorage.setItem('washek_refresh_token', session.refresh_token);
+      }
+    } catch {
+      // ignore storage write errors
+    }
+    return session;
+  }
+
   if (forceRefresh || !session?.access_token || isNonJwtToken(session.access_token) || nearExpiry) {
-    const refreshed = await refreshSupabaseSessionLocked(refreshToken);
+    const refreshed = await withTimeout(refreshSupabaseSessionLocked(refreshToken), 4500, null);
     if (refreshed?.access_token) {
       session = refreshed;
     }
   }
 
   if ((!session?.access_token || isNonJwtToken(session.access_token)) && !isNonJwtToken(storedAccess)) {
-    const tokenUser = await getSessionTokenUser(storedAccess);
+    const tokenUser = await withTimeout(getSessionTokenUser(storedAccess), 3500, null);
     if (tokenUser) {
       session = {
         access_token: storedAccess,
@@ -252,12 +326,12 @@ export async function resolveValidSupabaseSession(forceRefresh = false) {
     return session;
   }
 
-  let verifiedUser = await getSessionTokenUser(session.access_token);
+  let verifiedUser = await withTimeout(getSessionTokenUser(session.access_token), 3500, null);
   if (!verifiedUser && refreshToken) {
-    const refreshed = await refreshSupabaseSessionLocked(refreshToken);
+    const refreshed = await withTimeout(refreshSupabaseSessionLocked(refreshToken), 4500, null);
     if (refreshed?.access_token) {
       session = refreshed;
-      verifiedUser = await getSessionTokenUser(session.access_token);
+      verifiedUser = await withTimeout(getSessionTokenUser(session.access_token), 3500, null);
     }
   }
 
@@ -265,7 +339,7 @@ export async function resolveValidSupabaseSession(forceRefresh = false) {
     const serverRecovery = await tryServerSessionRecovery(session.access_token, refreshToken);
     if (serverRecovery.session?.access_token) {
       session = serverRecovery.session;
-      verifiedUser = await getSessionTokenUser(session.access_token);
+      verifiedUser = await withTimeout(getSessionTokenUser(session.access_token), 3500, null);
     }
   }
 
@@ -353,7 +427,7 @@ function navigateToStripeUrl(checkoutUrl) {
         window.top.location.href = checkoutUrl;
         return;
       } catch {
-        // Cross-origin iframe: try _top anchor before same-window assign
+        // Cross-origin sandboxed iframe: attempt _top anchor click (will only succeed if user activation is still fresh)
         try {
           const a = document.createElement('a');
           a.href = checkoutUrl;
@@ -364,7 +438,7 @@ function navigateToStripeUrl(checkoutUrl) {
           document.body.removeChild(a);
           return;
         } catch {
-          // fall through
+          return;
         }
       }
     }
@@ -394,6 +468,20 @@ export async function startStripeCheckout({
   const resolvedEmail = String(email || storedUser?.email || '').trim().toLowerCase();
   const resolvedUserId = String(userId || storedUser?.id || storedUser?.uid || '').trim();
   const appUrl = typeof window !== 'undefined' ? window.location.origin : '';
+  const initialSrvTok = (() => {
+    try {
+      return localStorage.getItem('washek_srv_session') || '';
+    } catch {
+      return '';
+    }
+  })();
+  const initialStoredAccess = (() => {
+    try {
+      return localStorage.getItem('washek_auth_token') || '';
+    } catch {
+      return '';
+    }
+  })();
 
   // Silently try to obtain/refresh a live Supabase JWT without failing if the user uses a local/vault/expired session
   let session = null;
@@ -405,10 +493,12 @@ export async function startStripeCheckout({
 
   const effectiveEmail = resolvedEmail || String(session?.user?.email || '').trim().toLowerCase();
   const effectiveUserId = resolvedUserId || String(session?.user?.id || '').trim();
-  const hasSignedInIdentity = Boolean(effectiveEmail || effectiveUserId || session?.access_token);
+  const hasSignedInIdentity = Boolean(
+    effectiveEmail || effectiveUserId || session?.access_token || initialStoredAccess || initialSrvTok
+  );
 
   if (!hasSignedInIdentity) {
-    throw makeAuthExpiredError();
+    throw makeAuthExpiredError('Please sign in to your account before subscribing.');
   }
 
   let data = null;
@@ -416,20 +506,28 @@ export async function startStripeCheckout({
   let detailedMessage = '';
 
   const invokeCheckoutEdge = (activeSession) =>
-    supabase.functions.invoke('create-checkout-session', {
-      body: {
-        plan: cleanPlanKey,
-        ...(appUrl ? { app_url: appUrl } : {}),
-      },
-      headers: {
-        Authorization: `Bearer ${activeSession.access_token}`,
-      },
-    });
+    withTimeout(
+      supabase.functions.invoke('create-checkout-session', {
+        body: {
+          plan: cleanPlanKey,
+          ...(appUrl ? { app_url: appUrl } : {}),
+        },
+        headers: {
+          Authorization: `Bearer ${activeSession.access_token}`,
+        },
+      }),
+      12_000,
+      { data: null, error: new Error('Checkout request timed out. Please try again.') }
+    );
 
   // 1. Primary path: Supabase Edge Function when a valid non-vault JWT exists
   if (session?.access_token && !isNonJwtToken(session.access_token)) {
     ({ data, error } = await invokeCheckoutEdge(session));
-    detailedMessage = error ? await extractInvokeErrorMessage(error) : '';
+    detailedMessage = error
+      ? await extractInvokeErrorMessage(error)
+      : data?.success === false && data?.error
+        ? String(data.error)
+        : '';
 
     if (
       (error && (looksLikeAuthFailure(error.message) || looksLikeAuthFailure(detailedMessage))) ||
@@ -445,26 +543,37 @@ export async function startStripeCheckout({
       if (refreshedSession?.access_token && !isNonJwtToken(refreshedSession.access_token)) {
         session = refreshedSession;
         ({ data, error } = await invokeCheckoutEdge(session));
-        detailedMessage = error ? await extractInvokeErrorMessage(error) : '';
+        detailedMessage = error
+          ? await extractInvokeErrorMessage(error)
+          : data?.success === false && data?.error
+            ? String(data.error)
+            : '';
       }
     }
   }
 
-  // 2. Fallback to Express backend route (accepts JWT, server session cookie/header, OR signed-in user identity)
-  if (!data?.url && data?.action !== 'already_active') {
+  // Skip redundant Express proxy round-trip if Edge Function already gave an explicit non-auth, non-transport error
+  const edgeHadTransportFailure =
+    !detailedMessage ||
+    looksLikeAuthFailure(detailedMessage) ||
+    /failed to send a request|timed out|network|fetch|abort/i.test(detailedMessage);
+
+  // 2. Fallback to Express backend route (recovers expired JWTs, accepts server session cookie/header, or proxies to Edge Function)
+  let serverFallbackCode = '';
+  if (!data?.url && data?.action !== 'already_active' && edgeHadTransportFailure) {
     try {
       const srvTok = (() => {
         try {
-          return localStorage.getItem('washek_srv_session') || '';
+          return localStorage.getItem('washek_srv_session') || initialSrvTok || '';
         } catch {
-          return '';
+          return initialSrvTok || '';
         }
       })();
       const storedAccess = (() => {
         try {
-          return localStorage.getItem('washek_auth_token') || '';
+          return localStorage.getItem('washek_auth_token') || initialStoredAccess || '';
         } catch {
-          return '';
+          return initialStoredAccess || '';
         }
       })();
       const refreshTok = session?.refresh_token || (() => {
@@ -476,7 +585,7 @@ export async function startStripeCheckout({
       })();
       const bearerToken = session?.access_token || storedAccess;
 
-      const proxyRes = await fetch('/api/create-checkout-session', {
+      const proxyRes = await fetchWithTimeout('/api/create-checkout-session', {
         method: 'POST',
         credentials: 'include',
         headers: {
@@ -491,13 +600,32 @@ export async function startStripeCheckout({
           userId: effectiveUserId || undefined,
           refreshToken: refreshTok || undefined,
         }),
-      });
+      }, 12_000);
       const proxyData = await proxyRes.json().catch(() => null);
+      if (proxyData?.code) {
+        serverFallbackCode = String(proxyData.code);
+      }
+      if (proxyData?.refreshedSession?.access_token) {
+        session = proxyData.refreshedSession;
+        await syncClientSessionSafely(proxyData.refreshedSession);
+        applyRecoveredSessionToStorage(
+          proxyData.refreshedSession,
+          proxyData.profile || null,
+          proxyData.serverSessionToken || ''
+        );
+      } else if (proxyData?.serverSessionToken) {
+        try {
+          localStorage.setItem('washek_srv_session', proxyData.serverSessionToken);
+        } catch {
+          // ignore
+        }
+      }
+
       if (proxyRes.ok && proxyData?.success && (proxyData?.url || proxyData?.action === 'already_active')) {
         data = proxyData;
         error = null;
         detailedMessage = '';
-      } else if (proxyData?.error && !detailedMessage) {
+      } else if (proxyData?.error && (!detailedMessage || looksLikeAuthFailure(detailedMessage) || proxyData?.code === 'CHECKOUT_SESSION_ERROR')) {
         detailedMessage = proxyData.error;
       }
     } catch {
@@ -512,8 +640,11 @@ export async function startStripeCheckout({
     };
   }
 
-  // 3. Guaranteed direct Stripe Checkout Payment Link fallback for signed-in users
-  if (!data?.url) {
+  // 3. Direct Payment Link fallback ONLY when no Checkout Session error occurred (prevents silently overriding Managed Payments Checkout Sessions with non-managed Payment Links)
+  const hasRealCheckoutError =
+    Boolean(detailedMessage && !looksLikeAuthFailure(detailedMessage)) ||
+    serverFallbackCode === 'CHECKOUT_SESSION_ERROR';
+  if (!data?.url && !hasRealCheckoutError) {
     const directUrl = buildDirectStripeCheckoutUrl(cleanPlanKey, {
       userId: effectiveUserId,
       email: effectiveEmail,
@@ -530,7 +661,7 @@ export async function startStripeCheckout({
     }
   }
 
-  if (error || data?.success === false) {
+  if (error || data?.success === false || (!data?.url && detailedMessage)) {
     throw new Error(
       detailedMessage ||
         data?.error ||
@@ -569,7 +700,7 @@ export async function startStripeCheckout({
     // ignore storage errors
   }
 
-  // Persist pending checkout server-side so cross-partition iframe -> top-level redirects never lose the plan or user identity
+  // Persist pending checkout server-side in background (keepalive) so redirect runs immediately while user activation is fresh
   try {
     const hasUsedTrialLocal = Boolean(
       storedUser?.has_used_trial ||
@@ -585,27 +716,24 @@ export async function startStripeCheckout({
           return '';
         }
       })();
-    await Promise.race([
-      fetch('/api/checkout/pending', {
-        method: 'POST',
-        credentials: 'include',
-        keepalive: true,
-        headers: {
-          'Content-Type': 'application/json',
-          ...(srvTok ? { 'x-washek-server-session': srvTok } : {}),
-        },
-        body: JSON.stringify({
-          plan: cleanPlanKey,
-          userId: effectiveUserId || undefined,
-          email: effectiveEmail || undefined,
-          sessionId: data.session_id || null,
-          trial: !hasUsedTrialLocal,
-          serverSessionToken: srvTok || undefined,
-          refreshToken: pendingRefreshTok || undefined,
-        }),
+    fetch('/api/checkout/pending', {
+      method: 'POST',
+      credentials: 'include',
+      keepalive: true,
+      headers: {
+        'Content-Type': 'application/json',
+        ...(srvTok ? { 'x-washek-server-session': srvTok } : {}),
+      },
+      body: JSON.stringify({
+        plan: cleanPlanKey,
+        userId: effectiveUserId || undefined,
+        email: effectiveEmail || undefined,
+        sessionId: data.session_id || null,
+        trial: !hasUsedTrialLocal,
+        serverSessionToken: srvTok || undefined,
+        refreshToken: pendingRefreshTok || undefined,
       }),
-      new Promise((resolve) => window.setTimeout(resolve, 900)),
-    ]);
+    }).catch(() => {});
   } catch {
     // non-fatal
   }
@@ -680,6 +808,9 @@ export async function syncStripeSubscription({ planKey = '' } = {}) {
       if (!error && data && data.verified === false) {
         return {
           verified: false,
+          downgraded: Boolean(data.downgraded),
+          plan: data.plan || 'free',
+          status: data.status || 'inactive',
           customerFound: Boolean(data.customer_found),
           reason: data.reason || '',
         };
@@ -850,30 +981,45 @@ export async function fetchServerEntitlement({ userId = '', email = '', cancelle
       if (res.ok && data?.active) {
         const plan = normalizePlan(data.plan);
         const status = String(data.status || 'trialing').toLowerCase().trim();
+        const graceUntil = data.graceUntil || null;
         const ts = Number(data.timestamp || Date.now());
-        if (plan !== 'free' && isActiveSubscriptionStatus(status) && checkNotSupersededByCancel(ts)) {
+        if (plan !== 'free' && isActiveSubscriptionStatus(status, graceUntil) && checkNotSupersededByCancel(ts)) {
           setRedirectUpgradeReceipt(plan, status, {
             verifiedBy: data.verifiedBy || 'stripe_redirect',
             timestamp: ts,
+            graceUntil,
           });
           const result = {
             active: true,
             plan,
             status,
+            graceUntil,
             timestamp: ts,
             verifiedBy: data.verifiedBy || 'stripe_redirect',
+            downgraded: false,
           };
           lastEntitlementResult = result;
           lastEntitlementFetchedAt = Date.now();
           return result;
         }
       }
-      const fallback = { active: false, plan: 'free', status: 'inactive' };
+      const fallbackStatus = String(data?.status || 'inactive').toLowerCase().trim() || 'inactive';
+      const fallbackDowngraded = Boolean(data?.downgraded);
+      if (fallbackDowngraded) {
+        clearRedirectUpgradeReceipt();
+      }
+      const fallback = {
+        active: false,
+        plan: 'free',
+        status: fallbackStatus,
+        downgraded: fallbackDowngraded,
+        graceUntil: null,
+      };
       lastEntitlementResult = fallback;
       lastEntitlementFetchedAt = Date.now();
       return fallback;
     } catch {
-      return { active: false, plan: 'free', status: 'inactive' };
+      return { active: false, plan: 'free', status: 'inactive', downgraded: false };
     } finally {
       inFlightEntitlementPromise = null;
     }

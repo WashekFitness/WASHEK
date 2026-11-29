@@ -82,14 +82,14 @@ const supabaseAdmin = createClient(
 const PRICE_IDS = {
   progress: 'price_1TTYrbRuQpZftYKRoSyLbQ0c',
   performance: 'price_1TTYs8RuQpZftYKR8ZzpNg7x',
-  elite: 'price_1TTYsWRuQpZftYKRKIm8V10E',
+  elite: 'price_1UMu52RuQpZftYKRmxHnmglG',
 } as const
 
-const PAYMENT_URLS: Record<string, string> = {
-  progress: 'https://buy.stripe.com/test_9B67sNcsOaiW1ETgLtg3603',
-  performance: 'https://buy.stripe.com/test_8x23cx50m9eS97l52Lg3605',
-  elite: 'https://buy.stripe.com/test_28E3cxboK2Qu3N1cvdg3604',
-}
+const STRIPE_MANAGED_PAYMENTS_API_VERSION = '2026-04-22.dahlia'
+const STRIPE_MANAGED_PAYMENTS_FALLBACK_VERSIONS = [
+  '2026-03-25.preview',
+  '2025-03-31.basil',
+] as const
 
 const VALID_PLANS = new Set([
   'progress',
@@ -103,6 +103,21 @@ const ACTIVE_STATUSES = new Set([
   'past_due',
   'unpaid',
 ])
+
+const GRACE_PERIOD_MS = 3 * 24 * 60 * 60 * 1000
+
+function isWithinGraceWindow(status: string, graceUntil?: string | null): boolean {
+  const st = String(status || '').toLowerCase().trim()
+  if (st === 'active' || st === 'trialing') return true
+  if (st === 'past_due' || st === 'unpaid') {
+    if (!graceUntil) {
+      return st === 'past_due'
+    }
+    const graceMs = Date.parse(String(graceUntil))
+    return Number.isFinite(graceMs) && graceMs > Date.now()
+  }
+  return false
+}
 
 type Plan = keyof typeof PRICE_IDS
 
@@ -181,46 +196,57 @@ async function stripeRequest(
   options: {
     method?: string
     body?: URLSearchParams
+    stripeVersion?: string
   } = {},
 ) {
-  const response = await fetch(
-    `https://api.stripe.com/v1/${path}`,
-    {
-      method: options.method ?? 'GET',
-      headers: {
-        Authorization: `Bearer ${STRIPE_SECRET_KEY}`,
-        ...(options.body
-          ? {
-              'Content-Type':
-                'application/x-www-form-urlencoded',
-            }
-          : {}),
-      },
-      body: options.body,
-    },
-  )
-
-  const text = await response.text()
-
-  let data: any
+  const controller = new AbortController()
+  const timerId = setTimeout(() => controller.abort(), 10_000)
 
   try {
-    data = JSON.parse(text)
-  } catch {
-    data = {
-      raw: text,
+    const response = await fetch(
+      `https://api.stripe.com/v1/${path}`,
+      {
+        method: options.method ?? 'GET',
+        headers: {
+          Authorization: `Bearer ${STRIPE_SECRET_KEY}`,
+          'Stripe-Version':
+            options.stripeVersion ?? STRIPE_MANAGED_PAYMENTS_API_VERSION,
+          ...(options.body
+            ? {
+                'Content-Type':
+                  'application/x-www-form-urlencoded',
+              }
+            : {}),
+        },
+        body: options.body,
+        signal: controller.signal,
+      },
+    )
+
+    const text = await response.text()
+
+    let data: any
+
+    try {
+      data = JSON.parse(text)
+    } catch {
+      data = {
+        raw: text,
+      }
     }
+
+    if (!response.ok) {
+      const message =
+        data?.error?.message ??
+        `Stripe request failed with status ${response.status}`
+
+      throw new Error(message)
+    }
+
+    return data
+  } finally {
+    clearTimeout(timerId)
   }
-
-  if (!response.ok) {
-    const message =
-      data?.error?.message ??
-      `Stripe request failed with status ${response.status}`
-
-    throw new Error(message)
-  }
-
-  return data
 }
 
 async function getProfile(userId: string) {
@@ -239,6 +265,8 @@ async function getProfile(userId: string) {
         'has_used_trial',
         'trial_used',
         'subscription_cancelled_at',
+        'subscription_grace_until',
+        'subscription_updated_at',
       ].join(','),
     )
     .eq('id', userId)
@@ -339,6 +367,177 @@ function getPlanFromPriceId(
     if (id === priceId) {
       return plan as Plan
     }
+  }
+
+  if (priceId === 'price_1TTYsWRuQpZftYKRKIm8V10E') {
+    return 'elite'
+  }
+
+  return null
+}
+
+const TIER_EXPECTED_AMOUNTS: Record<Plan, number> = {
+  progress: 999,
+  performance: 1799,
+  elite: 3499,
+}
+
+const TIER_NAME_ALIASES: Record<Plan, string[]> = {
+  progress: ['progress', 'daily progression'],
+  performance: ['performance', 'high performance'],
+  elite: ['elite', 'masterclass'],
+}
+
+async function resolveActiveStripePriceId(
+  plan: Plan,
+  configuredPriceId: string,
+  stripeVersion: string,
+): Promise<string | null> {
+  const expectedAmount = TIER_EXPECTED_AMOUNTS[plan]
+  const aliases = TIER_NAME_ALIASES[plan]
+  let configuredProductId: string | null = null
+
+  try {
+    const existingPrice = await stripeRequest(
+      `prices/${encodeURIComponent(configuredPriceId)}?expand[]=product`,
+      { stripeVersion },
+    )
+    const prod = existingPrice?.product
+    const prodActive = typeof prod === 'object' && prod ? prod.active !== false : true
+    if (existingPrice?.active === true && prodActive && existingPrice?.id) {
+      return String(existingPrice.id)
+    }
+    configuredProductId =
+      typeof prod === 'string' ? prod : prod?.id ? String(prod.id) : null
+  } catch {
+    configuredProductId = null
+  }
+
+  const textMatchesPlan = (text: string): boolean => {
+    const lower = text.toLowerCase()
+    return aliases.some((alias) => lower.includes(alias))
+  }
+
+  const pickBestPrice = (prices: any[], requireNameOrMetaMatch: boolean): string | null => {
+    const scored: Array<{ id: string; score: number; created: number }> = []
+    for (const p of prices || []) {
+      if (!p?.id || p.active !== true) continue
+      if (p.type && p.type !== 'recurring') continue
+      const prodObj = typeof p.product === 'object' && p.product ? p.product : null
+      if (prodObj && prodObj.active === false) continue
+
+      const metaPlan = String(
+        p.metadata?.plan || prodObj?.metadata?.plan || '',
+      )
+        .toLowerCase()
+        .trim()
+      const combinedText = [
+        prodObj?.name || '',
+        prodObj?.description || '',
+        p.nickname || '',
+        p.lookup_key || '',
+      ]
+        .join(' ')
+        .trim()
+      const nameMatches = textMatchesPlan(combinedText)
+      const metaMatches = metaPlan === plan
+      const amountMatches = p.unit_amount === expectedAmount
+
+      if (requireNameOrMetaMatch && !metaMatches && !nameMatches && !amountMatches) {
+        continue
+      }
+
+      let score = 0
+      if (metaMatches) score += 100
+      if (nameMatches) score += 60
+      if (amountMatches) score += 30
+      if (p.recurring?.interval === 'month') score += 20
+
+      if (score > 0 || !requireNameOrMetaMatch) {
+        scored.push({
+          id: String(p.id),
+          score,
+          created: Number(p.created || 0),
+        })
+      }
+    }
+    scored.sort((a, b) => (b.score !== a.score ? b.score - a.score : b.created - a.created))
+    return scored[0]?.id || null
+  }
+
+  // 1. Check active recurring prices on the same Product as the configured price
+  if (configuredProductId) {
+    try {
+      const prodPrices = await stripeRequest(
+        `prices?product=${encodeURIComponent(configuredProductId)}&active=true&type=recurring&limit=20&expand[]=data.product`,
+        { stripeVersion },
+      )
+      const match = pickBestPrice(prodPrices?.data || [], false)
+      if (match) return match
+    } catch {
+      // fall through
+    }
+  }
+
+  // 2. Check active Products matching the plan name/metadata (catches recreated Products or >100 prices)
+  try {
+    const activeProducts = await stripeRequest(
+      'products?active=true&limit=100&expand[]=data.default_price',
+      { stripeVersion },
+    )
+    const matchingProducts = (activeProducts?.data || []).filter((prod: any) => {
+      if (!prod?.id || prod.active === false) return false
+      const metaPlan = String(prod.metadata?.plan || '').toLowerCase().trim()
+      const text = `${prod.name || ''} ${prod.description || ''}`
+      return metaPlan === plan || textMatchesPlan(text)
+    })
+
+    const productPriceCandidates: any[] = []
+    for (const prod of matchingProducts) {
+      const defPrice = typeof prod.default_price === 'object' ? prod.default_price : null
+      if (defPrice?.id && defPrice.active === true) {
+        productPriceCandidates.push({
+          ...defPrice,
+          product: prod,
+        })
+      }
+      try {
+        const prodPrices = await stripeRequest(
+          `prices?product=${encodeURIComponent(prod.id)}&active=true&type=recurring&limit=20&expand[]=data.product`,
+          { stripeVersion },
+        )
+        for (const item of prodPrices?.data || []) {
+          productPriceCandidates.push(item)
+        }
+      } catch {
+        // continue checking other matching products
+      }
+    }
+    const match = pickBestPrice(productPriceCandidates, false)
+    if (match) return match
+  } catch {
+    // fall through to price list scan
+  }
+
+  // 3. Scan active recurring prices across Stripe (up to 3 pages)
+  try {
+    let startingAfter = ''
+    const collected: any[] = []
+    for (let page = 0; page < 3; page++) {
+      const query = startingAfter
+        ? `prices?active=true&type=recurring&limit=100&starting_after=${encodeURIComponent(startingAfter)}&expand[]=data.product`
+        : 'prices?active=true&type=recurring&limit=100&expand[]=data.product'
+      const batch = await stripeRequest(query, { stripeVersion })
+      const items = batch?.data || []
+      collected.push(...items)
+      if (!batch?.has_more || items.length === 0) break
+      startingAfter = String(items[items.length - 1]?.id || '')
+      if (!startingAfter) break
+    }
+    const match = pickBestPrice(collected, true)
+    if (match) return match
+  } catch {
+    // ignore lookup failure
   }
 
   return null
@@ -459,30 +658,89 @@ async function createCheckoutSession(params: {
    */
 
   body.set('payment_method_collection', 'always')
+  body.set('managed_payments[enabled]', 'true')
 
-  try {
-    return await stripeRequest(
-      'checkout/sessions',
-      {
-        method: 'POST',
-        body,
-      },
-    )
-  } catch (err: any) {
-    const errMsg = String(err?.message || '')
-    if (customerId && email && /no such customer/i.test(errMsg)) {
-      body.delete('customer')
-      body.set('customer_email', email)
-      return await stripeRequest(
-        'checkout/sessions',
-        {
-          method: 'POST',
-          body,
-        },
+  const createWithCustomerAndPriceFallback = async (stripeVersion: string) => {
+    const attemptCreate = async () => {
+      try {
+        return await stripeRequest(
+          'checkout/sessions',
+          {
+            method: 'POST',
+            body,
+            stripeVersion,
+          },
+        )
+      } catch (err: any) {
+        const errMsg = String(err?.message || '')
+        if (customerId && email && /no such customer/i.test(errMsg)) {
+          body.delete('customer')
+          body.set('customer_email', email)
+          return await stripeRequest(
+            'checkout/sessions',
+            {
+              method: 'POST',
+              body,
+              stripeVersion,
+            },
+          )
+        }
+        throw err
+      }
+    }
+
+    try {
+      return await attemptCreate()
+    } catch (err: any) {
+      const errMsg = String(err?.message || '')
+      if (/price specified is inactive|only accepts active prices|no such price/i.test(errMsg)) {
+        const activePriceId = await resolveActiveStripePriceId(
+          plan,
+          PRICE_IDS[plan],
+          stripeVersion,
+        )
+        if (activePriceId && activePriceId !== body.get('line_items[0][price]')) {
+          console.warn(
+            `[CHECKOUT] Configured price ${PRICE_IDS[plan]} for "${plan}" is inactive/missing; using active Stripe price ${activePriceId}.`,
+          )
+          body.set('line_items[0][price]', activePriceId)
+          return await attemptCreate()
+        }
+        throw new Error(
+          `The Stripe price for the ${plan} plan (${PRICE_IDS[plan]}) is inactive in Stripe and no active monthly replacement price was found. Activate a monthly price for ${plan} in your Stripe Dashboard.`,
+        )
+      }
+      throw err
+    }
+  }
+
+  const versionsToTry = [
+    STRIPE_MANAGED_PAYMENTS_API_VERSION,
+    ...STRIPE_MANAGED_PAYMENTS_FALLBACK_VERSIONS,
+  ]
+
+  let lastError: unknown = null
+  for (let i = 0; i < versionsToTry.length; i++) {
+    const version = versionsToTry[i]
+    try {
+      return await createWithCustomerAndPriceFallback(version)
+    } catch (err: any) {
+      lastError = err
+      const errMsg = String(err?.message || '')
+      const isVersionOrParamMismatch =
+        /invalid stripe-version|stripe-version|unknown parameter.*managed_payments|managed_payments.*unknown/i.test(
+          errMsg,
+        )
+      if (!isVersionOrParamMismatch || i === versionsToTry.length - 1) {
+        throw err
+      }
+      console.warn(
+        `[CHECKOUT] Retrying Checkout Session creation with Stripe-Version ${versionsToTry[i + 1]} after error on ${version}: ${errMsg}`,
       )
     }
-    throw err
   }
+
+  throw lastError
 }
 
 async function resolvePlanFromStripeObjects(
@@ -556,8 +814,9 @@ async function saveVerifiedProfileSubscription(params: {
   customerId: string | null
   subscriptionId: string | null
   priceId: string | null
+  graceUntil?: string | null
 }) {
-  const { userId, email, plan, subStatus, customerId, subscriptionId, priceId } = params
+  const { userId, email, plan, subStatus, customerId, subscriptionId, priceId, graceUntil } = params
   const now = new Date().toISOString()
 
   // Clear conflicting unique index holders on other profile rows before upsert
@@ -584,9 +843,15 @@ async function saveVerifiedProfileSubscription(params: {
     }
   }
 
+  const normalizedStatus = String(subStatus || 'active').toLowerCase().trim()
+  const resolvedGraceUntil =
+    normalizedStatus === 'past_due' || normalizedStatus === 'unpaid'
+      ? graceUntil || null
+      : null
+
   const baseUpdate: Record<string, unknown> = {
     subscription_plan: plan,
-    subscription_status: subStatus,
+    subscription_status: normalizedStatus,
     stripe_customer_id: customerId,
     stripe_subscription_id: subscriptionId,
     stripe_price_id: priceId,
@@ -598,7 +863,7 @@ async function saveVerifiedProfileSubscription(params: {
     ...(email ? { email: String(email).toLowerCase().trim() } : {}),
     has_used_trial: true,
     trial_used: true,
-    subscription_grace_until: null,
+    subscription_grace_until: resolvedGraceUntil,
     subscription_cancelled_at: null,
     subscription_updated_at: now,
   }
@@ -745,7 +1010,7 @@ async function syncUserSubscriptionFromStripe(
   email: string | undefined,
   hintedPlan?: string | null,
 ) {
-  const profile = await getProfile(userId)
+  const profile: any = await getProfile(userId)
   const cleanEmail = String(email || '').toLowerCase().trim()
   const rawEmail = String(email || '').trim()
   const cancelledAtMs = profile?.subscription_cancelled_at
@@ -762,22 +1027,85 @@ async function syncUserSubscriptionFromStripe(
     candidateCustomerIds.add(String(profile.stripe_customer_id).trim())
   }
 
-  const entitledSubscriptions: any[] = []
+  const entitledSubscriptions: Array<{ sub: any; graceUntil: string | null }> = []
+  let confirmedNoActiveInStripe = false
+  let sawTerminalStatus = ''
+  const seenSubIds = new Set<string>()
+
+  const evaluateCandidateSub = async (sub: any) => {
+    if (!sub?.id || seenSubIds.has(sub.id)) return
+    seenSubIds.add(sub.id)
+    const st = String(sub?.status || '').toLowerCase().trim()
+    if (!isCreatedAfterCancellation(sub?.created)) {
+      return
+    }
+    if (st === 'active' || st === 'trialing') {
+      if (sub?.cancel_at && !sub?.cancel_at_period_end) {
+        try {
+          const body = new URLSearchParams()
+          body.set('cancel_at', '')
+          await stripeRequest(`subscriptions/${encodeURIComponent(sub.id)}`, {
+            method: 'POST',
+            body,
+          })
+        } catch {
+          // non-fatal
+        }
+      }
+      entitledSubscriptions.push({ sub, graceUntil: null })
+      return
+    }
+    if (st === 'past_due' || st === 'unpaid') {
+      const existingGrace = profile?.subscription_grace_until ? String(profile.subscription_grace_until) : null
+      let effectiveGrace = existingGrace
+      if (!effectiveGrace && st === 'past_due') {
+        effectiveGrace = new Date(Date.now() + GRACE_PERIOD_MS).toISOString()
+        if (!sub?.cancel_at) {
+          try {
+            const body = new URLSearchParams()
+            body.set('cancel_at', String(Math.floor(Date.parse(effectiveGrace) / 1000)))
+            await stripeRequest(`subscriptions/${encodeURIComponent(sub.id)}`, {
+              method: 'POST',
+              body,
+            })
+          } catch {
+            // non-fatal
+          }
+        }
+      }
+      if (isWithinGraceWindow(st, effectiveGrace)) {
+        entitledSubscriptions.push({ sub, graceUntil: effectiveGrace })
+      } else {
+        sawTerminalStatus = 'unpaid'
+        if (st === 'past_due' || st === 'unpaid') {
+          try {
+            await stripeRequest(`subscriptions/${encodeURIComponent(sub.id)}`, {
+              method: 'DELETE',
+            })
+          } catch {
+            // non-fatal if already canceled
+          }
+        }
+      }
+      return
+    }
+    if (['canceled', 'incomplete_expired', 'paused'].includes(st)) {
+      sawTerminalStatus = sawTerminalStatus || st
+    }
+  }
 
   if (profile?.stripe_subscription_id && String(profile.stripe_subscription_id).startsWith('sub_')) {
     try {
       const directSub = await stripeRequest(
         `subscriptions/${encodeURIComponent(profile.stripe_subscription_id)}?expand[]=items.data.price.product`,
       )
+      confirmedNoActiveInStripe = true
       const directCustId =
         typeof directSub?.customer === 'string' ? directSub.customer : directSub?.customer?.id
       if (directCustId) {
         candidateCustomerIds.add(directCustId)
       }
-      const st = String(directSub?.status || '').toLowerCase().trim()
-      if ((st === 'active' || st === 'trialing' || st === 'past_due') && isCreatedAfterCancellation(directSub?.created)) {
-        entitledSubscriptions.push(directSub)
-      }
+      await evaluateCandidateSub(directSub)
     } catch {
       // ignore stale subscription lookup
     }
@@ -818,11 +1146,9 @@ async function syncUserSubscriptionFromStripe(
       const subsRes = await stripeRequest(
         `subscriptions?customer=${encodeURIComponent(custId)}&status=all&limit=20&expand[]=data.items.data.price.product`,
       )
+      confirmedNoActiveInStripe = true
       for (const sub of subsRes?.data || []) {
-        const st = String(sub?.status || '').toLowerCase().trim()
-        if ((st === 'active' || st === 'trialing' || st === 'past_due') && isCreatedAfterCancellation(sub?.created)) {
-          entitledSubscriptions.push(sub)
-        }
+        await evaluateCandidateSub(sub)
       }
     } catch {
       // ignore per-customer lookup failure
@@ -866,13 +1192,8 @@ async function syncUserSubscriptionFromStripe(
               const fetchedSub = await stripeRequest(
                 `subscriptions/${encodeURIComponent(subId)}?expand[]=items.data.price.product`,
               )
-              const st = String(fetchedSub?.status || '').toLowerCase().trim()
-              if (
-                (st === 'active' || st === 'trialing' || st === 'past_due') &&
-                isCreatedAfterCancellation(fetchedSub?.created)
-              ) {
-                entitledSubscriptions.push(fetchedSub)
-              }
+              confirmedNoActiveInStripe = true
+              await evaluateCandidateSub(fetchedSub)
             } catch {
               // ignore missing subscription
             }
@@ -886,19 +1207,21 @@ async function syncUserSubscriptionFromStripe(
 
   if (entitledSubscriptions.length > 0) {
     const statusPriority: Record<string, number> = {
-      active: 3,
-      trialing: 2,
-      past_due: 1,
+      active: 4,
+      trialing: 3,
+      past_due: 2,
+      unpaid: 1,
     }
     entitledSubscriptions.sort((a, b) => {
       const prioDiff =
-        (statusPriority[String(b?.status || '').toLowerCase()] || 0) -
-        (statusPriority[String(a?.status || '').toLowerCase()] || 0)
+        (statusPriority[String(b.sub?.status || '').toLowerCase()] || 0) -
+        (statusPriority[String(a.sub?.status || '').toLowerCase()] || 0)
       if (prioDiff !== 0) return prioDiff
-      return Number(b?.created || 0) - Number(a?.created || 0)
+      return Number(b.sub?.created || 0) - Number(a.sub?.created || 0)
     })
 
-    const bestSub = entitledSubscriptions[0]
+    const bestEntry = entitledSubscriptions[0]
+    const bestSub = bestEntry.sub
     const subStatus = String(bestSub?.status || 'active').toLowerCase().trim()
     const customerId =
       typeof bestSub?.customer === 'string'
@@ -916,6 +1239,7 @@ async function syncUserSubscriptionFromStripe(
       customerId,
       subscriptionId: bestSub.id,
       priceId,
+      graceUntil: bestEntry.graceUntil,
     })
 
     return {
@@ -924,14 +1248,58 @@ async function syncUserSubscriptionFromStripe(
       customer_found: true,
       plan: resolvedPlan,
       status: subStatus,
+      grace_until: bestEntry.graceUntil,
       subscription_id: bestSub.id,
       customer_id: customerId,
     }
   }
 
+  const firstCustomerId = Array.from(candidateCustomerIds)[0] || null
+  const terminalStatus = sawTerminalStatus || 'canceled'
+  const profileHasStalePaidState =
+    (profile?.subscription_plan && String(profile.subscription_plan).toLowerCase() !== 'free') ||
+    ['active', 'trialing', 'past_due', 'unpaid'].includes(
+      String(profile?.subscription_status || '').toLowerCase().trim(),
+    ) ||
+    Boolean(profile?.stripe_subscription_id)
+
+  if (confirmedNoActiveInStripe && profileHasStalePaidState) {
+    const now = new Date().toISOString()
+    const baseDowngrade = {
+      subscription_plan: 'free',
+      subscription_status: terminalStatus,
+      stripe_subscription_id: null,
+      ...(firstCustomerId ? { stripe_customer_id: firstCustomerId } : {}),
+      updated_at: now,
+    }
+    const fullDowngrade = {
+      ...baseDowngrade,
+      subscription_grace_until: null,
+      subscription_cancelled_at: now,
+      subscription_updated_at: now,
+    }
+    let { error: downErr } = await supabaseAdmin
+      .from('profiles')
+      .update(fullDowngrade)
+      .eq('id', userId)
+    if (downErr && (downErr.code === '42703' || /column .* does not exist/i.test(downErr.message || ''))) {
+      await supabaseAdmin.from('profiles').update(baseDowngrade).eq('id', userId)
+    }
+
+    return {
+      verified: false,
+      downgraded: true,
+      db_synced: true,
+      customer_found: candidateCustomerIds.size > 0,
+      customer_id: firstCustomerId,
+      plan: 'free',
+      status: terminalStatus,
+      reason: 'Stripe confirmed no active or in-grace subscription; account downgraded to free.',
+    }
+  }
+
   // If Stripe customer exists (even if customer row was created before subscription finished), save stripe_customer_id
   // without unlocking paid access unless an active/trialing subscription actually exists.
-  const firstCustomerId = Array.from(candidateCustomerIds)[0] || null
   if (firstCustomerId && !profile?.stripe_customer_id) {
     try {
       await supabaseAdmin
@@ -947,6 +1315,9 @@ async function syncUserSubscriptionFromStripe(
 
   return {
     verified: false,
+    downgraded: false,
+    plan: 'free',
+    status: candidateCustomerIds.size > 0 ? terminalStatus : 'inactive',
     customer_found: candidateCustomerIds.size > 0,
     customer_id: firstCustomerId,
     reason:
@@ -1234,6 +1605,8 @@ Deno.serve(async (req) => {
       )
     }
 
+    const managedPaymentsEnabled = Boolean(session?.managed_payments?.enabled)
+
     console.log(
       '[CHECKOUT] Created new Checkout Session',
       {
@@ -1243,6 +1616,7 @@ Deno.serve(async (req) => {
         customer_id: customerId,
         old_subscription_id:
           oldSubscriptionId,
+        managed_payments_enabled: managedPaymentsEnabled,
       },
     )
 
@@ -1251,6 +1625,7 @@ Deno.serve(async (req) => {
       action: 'checkout',
       url: session.url,
       session_id: session.id,
+      managed_payments_enabled: managedPaymentsEnabled,
       replacing_subscription:
         Boolean(oldSubscriptionId),
       old_subscription_id:

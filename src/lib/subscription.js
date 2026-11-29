@@ -36,34 +36,56 @@ export const ACTIVE_SUBSCRIPTION_STATUSES = [
   'past_due',
 ];
 
-export function isActiveSubscriptionStatus(status) {
+export function isActiveSubscriptionStatus(status, graceUntil = undefined) {
   const normalized = String(status || '').toLowerCase().trim();
-  return ACTIVE_SUBSCRIPTION_STATUSES.includes(normalized);
+  if (normalized === 'active' || normalized === 'trialing') {
+    return true;
+  }
+  if (normalized === 'past_due' || normalized === 'unpaid') {
+    if (graceUntil === undefined || graceUntil === null || graceUntil === '') {
+      return normalized === 'past_due';
+    }
+    const graceMs = Date.parse(String(graceUntil));
+    return Number.isFinite(graceMs) && graceMs > Date.now();
+  }
+  return false;
 }
 
 /**
  * Resolve the effective subscription plan authoritatively.
- * Requires both a paid plan AND an active subscription_status ('active', 'trialing', 'past_due').
- * Missing, 'inactive', 'canceled', 'cancelled', 'paused', 'unpaid', or 'expired' statuses ALWAYS resolve to 'free'.
+ * Requires both a paid plan AND an active subscription_status ('active', 'trialing', or in-grace 'past_due'/'unpaid').
+ * Missing, 'inactive', 'canceled', 'cancelled', 'paused', 'unpaid' (without grace), or 'expired' statuses ALWAYS resolve to 'free'.
  */
-export function isExplicitlyCanceled(status) {
+export function isExplicitlyCanceled(status, graceUntil = undefined) {
   const norm = String(status || '').toLowerCase().trim();
-  return ['canceled', 'cancelled', 'unpaid', 'expired'].includes(norm);
+  if (['canceled', 'cancelled', 'incomplete_expired', 'expired'].includes(norm)) {
+    return true;
+  }
+  if (norm === 'unpaid') {
+    return !isActiveSubscriptionStatus('unpaid', graceUntil);
+  }
+  if (norm === 'past_due' && graceUntil !== undefined && graceUntil !== null && graceUntil !== '') {
+    return !isActiveSubscriptionStatus('past_due', graceUntil);
+  }
+  return false;
 }
 
 /**
  * Resolve the effective subscription plan authoritatively.
- * Requires both a paid plan AND an active subscription_status ('active', 'trialing', 'past_due').
- * Missing, 'inactive', 'canceled', 'cancelled', 'paused', 'unpaid', or 'expired' statuses ALWAYS resolve to 'free'.
+ * Requires both a paid plan AND an active subscription_status ('active', 'trialing', or in-grace 'past_due'/'unpaid').
  */
-export function resolveEffectivePlan(userOrPlan, explicitStatus) {
+export function resolveEffectivePlan(userOrPlan, explicitStatus, explicitGraceUntil) {
   if (userOrPlan && typeof userOrPlan === 'object') {
     const status =
       explicitStatus !== undefined
         ? explicitStatus
         : userOrPlan.subscription_status;
+    const graceUntil =
+      explicitGraceUntil !== undefined
+        ? explicitGraceUntil
+        : userOrPlan.subscription_grace_until;
 
-    if (!isActiveSubscriptionStatus(status)) {
+    if (!isActiveSubscriptionStatus(status, graceUntil)) {
       return 'free';
     }
 
@@ -84,12 +106,13 @@ export function resolveEffectivePlan(userOrPlan, explicitStatus) {
     }
 
     if (explicitStatus !== undefined) {
-      return isActiveSubscriptionStatus(explicitStatus) ? normPlan : 'free';
+      return isActiveSubscriptionStatus(explicitStatus, explicitGraceUntil) ? normPlan : 'free';
     }
 
     try {
       if (typeof localStorage !== 'undefined') {
         const storedStatus = String(localStorage.getItem('washek_subscription_status') || '').toLowerCase().trim();
+        const storedGrace = localStorage.getItem('washek_subscription_grace_until') || null;
         const storedUser = localStorage.getItem('washek_user');
         let parsed = null;
         if (storedUser) {
@@ -100,15 +123,16 @@ export function resolveEffectivePlan(userOrPlan, explicitStatus) {
           }
         }
         const activeReceipt = getRedirectUpgradeReceipt(parsed);
-        if (isExplicitlyCanceled(storedStatus) && !activeReceipt) {
+        if (isExplicitlyCanceled(storedStatus, parsed?.subscription_grace_until || storedGrace) && !activeReceipt) {
           return 'free';
         }
         if (parsed && typeof parsed === 'object') {
           const parsedStatus = String(parsed.subscription_status || storedStatus || '').toLowerCase().trim();
-          if (isExplicitlyCanceled(parsedStatus) && !activeReceipt) {
+          const parsedGrace = parsed.subscription_grace_until ?? storedGrace;
+          if (isExplicitlyCanceled(parsedStatus, parsedGrace) && !activeReceipt) {
             return 'free';
           }
-          if (isActiveSubscriptionStatus(parsedStatus)) {
+          if (isActiveSubscriptionStatus(parsedStatus, parsedGrace)) {
             const parsedPlan = normalizePlan(
               parsed.subscription_plan ||
               parsed.plan ||
@@ -118,6 +142,7 @@ export function resolveEffectivePlan(userOrPlan, explicitStatus) {
             );
             return getPlanRank(parsedPlan) >= getPlanRank(normPlan) ? parsedPlan : normPlan;
           }
+          return 'free';
         }
         return normPlan;
       }
@@ -132,15 +157,14 @@ export function resolveEffectivePlan(userOrPlan, explicitStatus) {
   try {
     if (typeof localStorage !== 'undefined') {
       const storedStatus = String(localStorage.getItem('washek_subscription_status') || '').toLowerCase().trim();
-      if (!isActiveSubscriptionStatus(storedStatus)) {
-        return 'free';
-      }
+      const storedGrace = localStorage.getItem('washek_subscription_grace_until') || null;
       const storedUser = localStorage.getItem('washek_user');
       if (storedUser) {
         const parsed = JSON.parse(storedUser);
         if (parsed && typeof parsed === 'object') {
           const userStatus = parsed.subscription_status || storedStatus;
-          if (!isActiveSubscriptionStatus(userStatus)) {
+          const userGrace = parsed.subscription_grace_until ?? storedGrace;
+          if (!isActiveSubscriptionStatus(userStatus, userGrace)) {
             return 'free';
           }
           const p =
@@ -152,7 +176,10 @@ export function resolveEffectivePlan(userOrPlan, explicitStatus) {
           return normalizePlan(p);
         }
       }
-      if (isActiveSubscriptionStatus(storedStatus)) {
+      if (!isActiveSubscriptionStatus(storedStatus, storedGrace)) {
+        return 'free';
+      }
+      if (isActiveSubscriptionStatus(storedStatus, storedGrace)) {
         const storedPlan = localStorage.getItem('washek_subscription_plan');
         return normalizePlan(storedPlan);
       }
@@ -172,7 +199,9 @@ export function enforceUserSubscriptionState(userObj) {
   if (!userObj || typeof userObj !== 'object') return userObj;
   const rawStatus = String(userObj.subscription_status || '').toLowerCase().trim();
   const effectiveStatus = rawStatus || 'inactive';
-  const effectivePlan = isActiveSubscriptionStatus(effectiveStatus)
+  const graceUntil = userObj.subscription_grace_until || null;
+  const activeWithinGrace = isActiveSubscriptionStatus(effectiveStatus, graceUntil);
+  const effectivePlan = activeWithinGrace
     ? normalizePlan(
         userObj.subscription_plan ||
         userObj.plan ||
@@ -182,15 +211,21 @@ export function enforceUserSubscriptionState(userObj) {
       )
     : 'free';
 
+  const normalizedStatus =
+    effectivePlan === 'free'
+      ? (effectiveStatus === 'past_due' && !activeWithinGrace
+          ? 'unpaid'
+          : (activeWithinGrace ? 'inactive' : effectiveStatus))
+      : effectiveStatus;
+
   return {
     ...userObj,
     plan: effectivePlan,
     tier: effectivePlan,
     subscription_plan: effectivePlan,
     subscription_tier: effectivePlan,
-    subscription_status: effectivePlan === 'free' && isActiveSubscriptionStatus(effectiveStatus)
-      ? 'inactive'
-      : effectiveStatus,
+    subscription_status: normalizedStatus,
+    subscription_grace_until: activeWithinGrace ? graceUntil : null,
   };
 }
 
@@ -203,13 +238,20 @@ export function syncSubscriptionStorageKeys(userObj) {
   try {
     const plan = resolveEffectivePlan(userObj);
     const status = String(userObj.subscription_status || '').toLowerCase().trim();
-    if (plan !== 'free' && isActiveSubscriptionStatus(status)) {
+    const graceUntil = userObj.subscription_grace_until || null;
+    if (plan !== 'free' && isActiveSubscriptionStatus(status, graceUntil)) {
       localStorage.setItem('washek_subscription_plan', plan);
       localStorage.setItem('washek_subscription_status', status);
+      if (graceUntil) {
+        localStorage.setItem('washek_subscription_grace_until', String(graceUntil));
+      } else {
+        localStorage.removeItem('washek_subscription_grace_until');
+      }
       localStorage.removeItem('washek_subscription_cancelled_at');
-    } else if (isExplicitlyCanceled(status)) {
+    } else if (isExplicitlyCanceled(status, graceUntil) || status === 'inactive') {
       localStorage.removeItem('washek_subscription_plan');
-      localStorage.setItem('washek_subscription_status', status);
+      localStorage.removeItem('washek_subscription_grace_until');
+      localStorage.setItem('washek_subscription_status', status || 'inactive');
     }
   } catch {
     // ignore storage write error
@@ -572,13 +614,15 @@ export function setRedirectUpgradeReceipt(plan, status = 'active', details = {})
   if (typeof localStorage === 'undefined') return null;
   const normPlan = normalizePlan(plan);
   const normStatus = String(status || 'active').toLowerCase().trim();
-  if (normPlan === 'free' || !isActiveSubscriptionStatus(normStatus)) {
+  const graceUntil = details?.graceUntil || null;
+  if (normPlan === 'free' || !isActiveSubscriptionStatus(normStatus, graceUntil)) {
     return null;
   }
   const parsedTs = Number(details?.timestamp);
   const receipt = {
     plan: normPlan,
     status: normStatus,
+    graceUntil,
     timestamp: Number.isFinite(parsedTs) && parsedTs > 0 ? parsedTs : Date.now(),
     verifiedBy: details?.verifiedBy || 'stripe_redirect',
   };
@@ -607,9 +651,10 @@ export function getRedirectUpgradeReceipt(profileOrCancelInfo = null) {
     const parsed = JSON.parse(raw);
     const plan = normalizePlan(parsed?.plan);
     const status = String(parsed?.status || 'active').toLowerCase().trim();
+    const graceUntil = parsed?.graceUntil || null;
     const ts = Number(parsed?.timestamp || 0);
 
-    if (plan === 'free' || !isActiveSubscriptionStatus(status) || !ts) {
+    if (plan === 'free' || !isActiveSubscriptionStatus(status, graceUntil) || !ts) {
       clearRedirectUpgradeReceipt();
       return null;
     }
@@ -619,7 +664,7 @@ export function getRedirectUpgradeReceipt(profileOrCancelInfo = null) {
       return null;
     }
 
-    // Invalidate if user canceled either locally OR in Postgres strictly AFTER this receipt was issued
+    // Invalidate if user canceled either locally OR in Postgres AFTER this receipt was issued
     const localCancelIso = localStorage.getItem('washek_subscription_cancelled_at');
     const dbCancelIso =
       profileOrCancelInfo && typeof profileOrCancelInfo === 'object'
@@ -628,10 +673,28 @@ export function getRedirectUpgradeReceipt(profileOrCancelInfo = null) {
           ? profileOrCancelInfo
           : null;
 
+    const dbUpdatedIso =
+      profileOrCancelInfo && typeof profileOrCancelInfo === 'object'
+        ? profileOrCancelInfo.subscription_updated_at || null
+        : null;
+    const dbStatus =
+      profileOrCancelInfo && typeof profileOrCancelInfo === 'object'
+        ? String(profileOrCancelInfo.subscription_status || '').toLowerCase().trim()
+        : '';
+    const dbGrace =
+      profileOrCancelInfo && typeof profileOrCancelInfo === 'object'
+        ? profileOrCancelInfo.subscription_grace_until || null
+        : null;
+
     const localCancelMs = localCancelIso ? Date.parse(localCancelIso) : 0;
     const dbCancelMs = dbCancelIso ? Date.parse(String(dbCancelIso)) : 0;
+    const dbUpdatedMs = dbUpdatedIso ? Date.parse(String(dbUpdatedIso)) : 0;
 
-    if ((localCancelMs && localCancelMs > ts) || (dbCancelMs && dbCancelMs > ts)) {
+    if (
+      (localCancelMs && localCancelMs > ts) ||
+      (dbCancelMs && dbCancelMs > ts) ||
+      (isExplicitlyCanceled(dbStatus, dbGrace) && (!dbUpdatedMs || dbUpdatedMs >= ts))
+    ) {
       clearRedirectUpgradeReceipt();
       return null;
     }
@@ -639,6 +702,7 @@ export function getRedirectUpgradeReceipt(profileOrCancelInfo = null) {
     return {
       plan,
       status,
+      graceUntil,
       timestamp: ts,
       verifiedBy: parsed?.verifiedBy || 'stripe_redirect',
     };
@@ -650,12 +714,18 @@ export function getRedirectUpgradeReceipt(profileOrCancelInfo = null) {
 export function applySubscriptionUpgrade(plan, status = 'active', details = {}) {
   const normPlan = normalizePlan(plan);
   const normStatus = String(status || 'active').toLowerCase().trim();
-  const isActive = ['active', 'trialing', 'past_due'].includes(normStatus);
+  const graceUntil = details?.graceUntil || null;
+  const isActive = isActiveSubscriptionStatus(normStatus, graceUntil);
   if (normPlan === 'free' || !isActive) return 'free';
 
   try {
     localStorage.setItem('washek_subscription_plan', normPlan);
     localStorage.setItem('washek_subscription_status', normStatus);
+    if (graceUntil) {
+      localStorage.setItem('washek_subscription_grace_until', String(graceUntil));
+    } else {
+      localStorage.removeItem('washek_subscription_grace_until');
+    }
     localStorage.removeItem('washek_subscription_cancelled_at');
     localStorage.removeItem(RECENT_UPGRADE_KEY);
     localStorage.setItem('washek_has_used_trial', 'true');
@@ -678,6 +748,7 @@ export function applySubscriptionUpgrade(plan, status = 'active', details = {}) 
 
     userObj.subscription_plan = normPlan;
     userObj.subscription_status = normStatus;
+    userObj.subscription_grace_until = graceUntil;
     userObj.tier = normPlan;
     userObj.plan = normPlan;
     userObj.subscription_tier = normPlan;
@@ -697,6 +768,7 @@ export function applySubscriptionUpgrade(plan, status = 'active', details = {}) 
         detail: {
           plan: normPlan,
           status: normStatus,
+          graceUntil,
           ...details,
         },
       })
@@ -706,6 +778,7 @@ export function applySubscriptionUpgrade(plan, status = 'active', details = {}) 
         detail: {
           subscription_plan: normPlan,
           subscription_status: normStatus,
+          subscription_grace_until: graceUntil,
         },
       })
     );
@@ -721,15 +794,17 @@ export function applySubscriptionUpgrade(plan, status = 'active', details = {}) 
  */
 export function applySubscriptionCancellation(details = {}) {
   const cancelledAt = new Date().toISOString();
+  const nextStatus = String(details?.status || 'canceled').toLowerCase().trim() || 'canceled';
   try {
     localStorage.removeItem('washek_subscription_plan');
+    localStorage.removeItem('washek_subscription_grace_until');
     localStorage.removeItem(RECENT_UPGRADE_KEY);
     localStorage.removeItem(REDIRECT_RECEIPT_KEY);
     localStorage.removeItem('washek_pending_checkout_plan');
     localStorage.removeItem('washek_pending_checkout_session_id');
     localStorage.removeItem('washek_pending_checkout_started_at');
     localStorage.removeItem('washek_subscription_success_event');
-    localStorage.setItem('washek_subscription_status', 'canceled');
+    localStorage.setItem('washek_subscription_status', nextStatus);
     localStorage.setItem('washek_subscription_cancelled_at', cancelledAt);
     localStorage.setItem('washek_has_used_trial', 'true');
 
@@ -756,7 +831,8 @@ export function applySubscriptionCancellation(details = {}) {
     }
 
     userObj.subscription_plan = 'free';
-    userObj.subscription_status = 'canceled';
+    userObj.subscription_status = nextStatus;
+    userObj.subscription_grace_until = null;
     userObj.tier = 'free';
     userObj.plan = 'free';
     userObj.subscription_tier = 'free';
@@ -777,7 +853,8 @@ export function applySubscriptionCancellation(details = {}) {
       new CustomEvent('washek_subscription_updated', {
         detail: {
           plan: 'free',
-          status: 'canceled',
+          status: nextStatus,
+          graceUntil: null,
           ...details,
         },
       })
@@ -786,7 +863,8 @@ export function applySubscriptionCancellation(details = {}) {
       new CustomEvent('washek_user_changed', {
         detail: {
           subscription_plan: 'free',
-          subscription_status: 'canceled',
+          subscription_status: nextStatus,
+          subscription_grace_until: null,
         },
       })
     );

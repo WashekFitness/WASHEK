@@ -243,12 +243,22 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
   const [subscription, setSubscription] = useState(null);
   const [error, setError] = useState('');
   const [cardError, setCardError] = useState(null); // { planKey, message, needsReauth }
+  const [pendingCheckoutLink, setPendingCheckoutLink] = useState(null); // { planKey, url }
   const [localizedPrices, setLocalizedPrices] = useState(() => ({ ...STRIPE_DEFAULT_PRICES }));
   const [loadingPrices, setLoadingPrices] = useState(false);
   const [loadingSubscription, setLoadingSubscription] = useState(true);
   const checkoutPollTimerRef = useRef(null);
+  const checkoutRedirectTimerRef = useRef(null);
   const lastSyncEventRef = useRef(0);
   const autoSyncAttemptedRef = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      if (checkoutRedirectTimerRef.current) {
+        clearTimeout(checkoutRedirectTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -687,6 +697,13 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
 
     const { data: authListener } = supabase.auth.onAuthStateChange((event) => {
       if (!active) return;
+      if (event === 'SIGNED_OUT') {
+        try {
+          if (localStorage.getItem('washek_user')) return;
+        } catch {
+          // ignore
+        }
+      }
       if (event === 'SIGNED_IN' || event === 'USER_UPDATED' || event === 'SIGNED_OUT') {
         window.setTimeout(() => {
           if (active) {
@@ -717,6 +734,11 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
     setLoadingPlan(plan.planKey);
     setError('');
     setCardError(null);
+    setPendingCheckoutLink(null);
+    if (checkoutRedirectTimerRef.current) {
+      clearTimeout(checkoutRedirectTimerRef.current);
+      checkoutRedirectTimerRef.current = null;
+    }
 
     try {
       const latestStoredUser = (() => {
@@ -738,6 +760,14 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
       if (result?.action === 'already_active') {
         await checkUserAuth?.().catch(() => {});
         await loadSubscription();
+        setLoadingPlan(null);
+      } else if (result?.url) {
+        // If browser/iframe blocked async top-level redirect, stop spinning and show a synchronous top-level link button
+        checkoutRedirectTimerRef.current = setTimeout(() => {
+          setLoadingPlan(null);
+          setPendingCheckoutLink({ planKey: plan.planKey, url: result.url });
+        }, 900);
+      } else {
         setLoadingPlan(null);
       }
     } catch (checkoutError) {
@@ -882,7 +912,17 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
 
           if (proxyData?.refreshedSession?.access_token) {
             freshToken = proxyData.refreshedSession.access_token;
-            await syncSupabaseSession?.(proxyData.refreshedSession).catch(() => {});
+            await syncSupabaseSession?.(
+              proxyData.refreshedSession,
+              proxyData.user || null,
+              proxyData.serverSessionToken || ''
+            ).catch(() => {});
+          } else if (proxyData?.serverSessionToken) {
+            try {
+              localStorage.setItem('washek_srv_session', proxyData.serverSessionToken);
+            } catch {
+              // ignore
+            }
           }
 
           if (proxyRes.ok && proxyData?.success) {
@@ -1157,20 +1197,31 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
               </div>
             ) : (
               <div className="space-y-2">
-                <Button
-                  className={`w-full h-11 rounded-xl font-heading font-semibold text-sm tracking-wide ${plan.buttonClass}`}
-                  onClick={() => handleCheckout(plan)}
-                  disabled={!!loadingPlan || loadingPrices}
-                >
-                  {loadingPlan === plan.planKey ? (
-                    <>
-                      <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                      Opening Stripe Checkout…
-                    </>
-                  ) : (
-                    `Subscribe to ${plan.name}`
-                  )}
-                </Button>
+                {pendingCheckoutLink?.planKey === plan.planKey && pendingCheckoutLink?.url ? (
+                  <a
+                    href={pendingCheckoutLink.url}
+                    target="_top"
+                    rel="noopener noreferrer"
+                    className={`w-full h-11 rounded-xl font-heading font-semibold text-sm tracking-wide flex items-center justify-center ${plan.buttonClass}`}
+                  >
+                    Continue to Stripe Checkout
+                  </a>
+                ) : (
+                  <Button
+                    className={`w-full h-11 rounded-xl font-heading font-semibold text-sm tracking-wide ${plan.buttonClass}`}
+                    onClick={() => handleCheckout(plan)}
+                    disabled={!!loadingPlan || loadingPrices}
+                  >
+                    {loadingPlan === plan.planKey ? (
+                      <>
+                        <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                        Opening Stripe Checkout…
+                      </>
+                    ) : (
+                      `Subscribe to ${plan.name}`
+                    )}
+                  </Button>
+                )}
                 {cardError?.planKey === plan.planKey && cardError?.message && (
                   <p className="text-[11px] text-destructive font-medium text-center">
                     {cardError.message}

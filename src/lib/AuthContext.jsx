@@ -27,6 +27,7 @@ import {
   getPlanRank,
   getRedirectUpgradeReceipt,
   applySubscriptionUpgrade,
+  applySubscriptionCancellation,
   syncSubscriptionStorageKeys,
 } from '@/lib/subscription';
 import { fetchServerEntitlement } from '@/lib/stripeCheckout';
@@ -185,6 +186,57 @@ export const AuthProvider = ({ children }) => {
 
   const loadSessionInFlightRef = useRef(null);
   const lastLoadedTokenRef = useRef('');
+  const explicitSignOutRef = useRef(false);
+  const bridgedJwtRef = useRef('');
+
+  const ensureServerSessionBridge = useCallback(async (session) => {
+    const accessTok = session?.access_token || '';
+    if (
+      !accessTok ||
+      accessTok.startsWith('vault_tok_') ||
+      accessTok.startsWith('washek_sess_') ||
+      accessTok.split('.').length !== 3
+    ) {
+      return;
+    }
+    const existingSrv = (() => {
+      try {
+        return localStorage.getItem('washek_srv_session') || '';
+      } catch {
+        return '';
+      }
+    })();
+    if (existingSrv && bridgedJwtRef.current === accessTok) {
+      return;
+    }
+    bridgedJwtRef.current = accessTok;
+    try {
+      const res = await fetch('/api/auth/refresh-supabase-session', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${accessTok}`,
+          ...(existingSrv ? { 'x-washek-server-session': existingSrv } : {}),
+        },
+        body: JSON.stringify({
+          email: session?.user?.email || undefined,
+          userId: session?.user?.id || undefined,
+          refreshToken: session?.refresh_token || undefined,
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.serverSessionToken) {
+        try {
+          localStorage.setItem('washek_srv_session', data.serverSessionToken);
+        } catch {
+          // ignore
+        }
+      }
+    } catch {
+      // non-fatal bridge error
+    }
+  }, []);
 
   // Load user from Supabase session (deduplicated across concurrent mounts/events)
   const loadSupabaseSessionUser = useCallback(() => {
@@ -314,6 +366,7 @@ export const AuthProvider = ({ children }) => {
         } catch {
           // ignore
         }
+        ensureServerSessionBridge(session);
       }
 
       if (session?.user) {
@@ -368,7 +421,7 @@ export const AuthProvider = ({ children }) => {
         loadSessionInFlightRef.current = null;
       }
     });
-  }, [formatAthleteUser]);
+  }, [formatAthleteUser, ensureServerSessionBridge]);
 
   const checkUserAuth = useCallback(async () => {
     setIsLoadingAuth(true);
@@ -449,25 +502,43 @@ export const AuthProvider = ({ children }) => {
         }
       }
 
-      // Cross-partition entitlement check whenever loaded user is not already on an active Elite plan
-      if (
-        mounted &&
-        resolvedUser &&
-        (normalizePlan(resolvedUser.subscription_plan) !== 'elite' ||
-          !isActiveSubscriptionStatus(resolvedUser.subscription_status))
-      ) {
+      // Cross-partition & Stripe entitlement check for both upgrades AND downgrades (including Elite)
+      if (mounted && resolvedUser) {
         try {
           const ent = await fetchServerEntitlement({
             userId: resolvedUser.id,
             email: resolvedUser.email,
             cancelledAtIso: resolvedUser.subscription_cancelled_at || null,
           });
-          const curActive = isActiveSubscriptionStatus(resolvedUser.subscription_status);
-          const curRank = curActive ? getPlanRank(resolvedUser.subscription_plan) : 0;
+          const curActive = isActiveSubscriptionStatus(
+            resolvedUser.subscription_status,
+            resolvedUser.subscription_grace_until
+          );
+          const curPlan = normalizePlan(resolvedUser.subscription_plan);
+          const curRank = curActive ? getPlanRank(curPlan) : 0;
           const entRank = ent?.active ? getPlanRank(ent.plan) : 0;
-          if (mounted && ent?.active && ent.plan && ent.plan !== 'free' && (!curActive || entRank > curRank)) {
+          if (mounted && ent?.downgraded && curPlan !== 'free') {
+            applySubscriptionCancellation({
+              status: ent.status || 'canceled',
+              syncServer: false,
+            });
+            setUser((prev) =>
+              prev
+                ? enforceUserSubscriptionState({
+                    ...prev,
+                    subscription_plan: 'free',
+                    subscription_status: ent.status || 'canceled',
+                    subscription_grace_until: null,
+                    tier: 'free',
+                    plan: 'free',
+                    subscription_tier: 'free',
+                  })
+                : prev
+            );
+          } else if (mounted && ent?.active && ent.plan && ent.plan !== 'free' && (!curActive || entRank > curRank)) {
             applySubscriptionUpgrade(ent.plan, ent.status, {
               persistReceipt: true,
+              graceUntil: ent.graceUntil || null,
               timestamp: ent.timestamp,
               syncServer: false,
             });
@@ -477,6 +548,7 @@ export const AuthProvider = ({ children }) => {
                     ...prev,
                     subscription_plan: ent.plan,
                     subscription_status: ent.status,
+                    subscription_grace_until: ent.graceUntil || null,
                     tier: ent.plan,
                     plan: ent.plan,
                     subscription_tier: ent.plan,
@@ -547,6 +619,7 @@ export const AuthProvider = ({ children }) => {
 
           invalidateCurrentUserCache();
           if (session?.user) {
+            ensureServerSessionBridge(session);
             // Defer outside Supabase's internal auth lock callback to prevent getSession/setSession deadlocks
             window.setTimeout(() => {
               if (mounted) {
@@ -565,6 +638,62 @@ export const AuthProvider = ({ children }) => {
           if (activeToken.startsWith('vault_tok_') || activeToken.startsWith('washek_sess_')) {
             return;
           }
+          // Supabase JS SDK fires SIGNED_OUT automatically if a background refreshSession() hits a rotated/used token.
+          // Unless the user explicitly signed out, preserve their signed-in session and silently recover via server bridge.
+          const hasStoredUser = (() => {
+            try {
+              return Boolean(localStorage.getItem('washek_user'));
+            } catch {
+              return false;
+            }
+          })();
+          const srvTok = (() => {
+            try {
+              return localStorage.getItem('washek_srv_session') || '';
+            } catch {
+              return '';
+            }
+          })();
+          if (!explicitSignOutRef.current && hasStoredUser && (srvTok || activeToken)) {
+            const storedParsed = (() => {
+              try {
+                return JSON.parse(localStorage.getItem('washek_user') || 'null');
+              } catch {
+                return null;
+              }
+            })();
+            fetch('/api/auth/refresh-supabase-session', {
+              method: 'POST',
+              credentials: 'include',
+              headers: {
+                'Content-Type': 'application/json',
+                ...(activeToken ? { Authorization: `Bearer ${activeToken}` } : {}),
+                ...(srvTok ? { 'x-washek-server-session': srvTok } : {}),
+              },
+              body: JSON.stringify({
+                email: storedParsed?.email || undefined,
+                userId: storedParsed?.id || undefined,
+              }),
+            })
+              .then((r) => (r.ok ? r.json() : null))
+              .then((d) => {
+                if (!mounted || !d?.success) return;
+                if (d.serverSessionToken) {
+                  try {
+                    localStorage.setItem('washek_srv_session', d.serverSessionToken);
+                  } catch {
+                    // ignore
+                  }
+                }
+                if (d.session?.access_token) {
+                  lastLoadedTokenRef.current = d.session.access_token;
+                  syncClientSessionSafely(d.session);
+                }
+              })
+              .catch(() => {});
+            return;
+          }
+          explicitSignOutRef.current = false;
           lastLoadedTokenRef.current = '';
           invalidateCurrentUserCache();
           setUser(null);
@@ -584,7 +713,7 @@ export const AuthProvider = ({ children }) => {
       mounted = false;
       supaListener?.subscription?.unsubscribe?.();
     };
-  }, [loadSupabaseSessionUser]);
+  }, [loadSupabaseSessionUser, ensureServerSessionBridge]);
 
   // Listen to avatar changes
   useEffect(() => {
@@ -685,6 +814,7 @@ export const AuthProvider = ({ children }) => {
   }, []);
 
   const signInWithGoogle = useCallback(async () => {
+    explicitSignOutRef.current = false;
     setIsLoadingAuth(true);
     setAuthError(null);
     try {
@@ -705,6 +835,7 @@ export const AuthProvider = ({ children }) => {
   }, []);
 
   const signInWithEmail = useCallback(async (email, password) => {
+    explicitSignOutRef.current = false;
     setIsLoadingAuth(true);
     setAuthError(null);
     lastLoadedTokenRef.current = '';
@@ -880,6 +1011,7 @@ export const AuthProvider = ({ children }) => {
   }, []);
 
   const signUpWithEmail = useCallback(async (email, password, metadata = {}) => {
+    explicitSignOutRef.current = false;
     setIsLoadingAuth(true);
     setAuthError(null);
     lastLoadedTokenRef.current = '';
@@ -1006,6 +1138,7 @@ export const AuthProvider = ({ children }) => {
   }, []);
 
   const deleteAccount = useCallback(async () => {
+    explicitSignOutRef.current = true;
     setIsLoadingAuth(true);
     try {
       let uid = user?.id;
@@ -1047,19 +1180,19 @@ export const AuthProvider = ({ children }) => {
         console.debug('[AUTH] Server delete account note:', srvErr);
       }
 
-      // Delete Supabase session if active
-      try {
-        await supabase.auth.signOut().catch(() => {});
-      } catch (supaErr) {
-        console.debug('[AUTH] Supabase cleanup note:', supaErr);
-      }
-
-      // Clear all cached data across storage
+      // Clear all cached data across storage BEFORE signing out of Supabase SDK
       try {
         localStorage.clear();
         sessionStorage.clear();
       } catch {
         /* ignore storage error */
+      }
+
+      // Delete Supabase session if active
+      try {
+        await supabase.auth.signOut().catch(() => {});
+      } catch (supaErr) {
+        console.debug('[AUTH] Supabase cleanup note:', supaErr);
       }
 
       setUser(null);
@@ -1123,6 +1256,23 @@ export const AuthProvider = ({ children }) => {
   }, []);
 
   const logout = useCallback(async () => {
+    explicitSignOutRef.current = true;
+    try {
+      localStorage.removeItem('washek_auth_token');
+      localStorage.removeItem('washek_refresh_token');
+      localStorage.removeItem('washek_srv_session');
+      localStorage.removeItem('washek_user');
+      localStorage.removeItem('washek_subscription_plan');
+      localStorage.removeItem('washek_subscription_status');
+      localStorage.removeItem('washek_subscription_cancelled_at');
+      localStorage.removeItem('washek_recent_upgrade');
+      localStorage.removeItem('washek_redirect_upgrade_receipt');
+      localStorage.removeItem('washek_pending_checkout_plan');
+      localStorage.removeItem('washek_pending_checkout_session_id');
+      localStorage.removeItem('washek_pending_checkout_started_at');
+    } catch (err) {
+      console.debug('[AUTH] Storage cleanup error:', err);
+    }
     try {
       await supabase.auth.signOut().catch(() => {});
     } catch (err) {
@@ -1133,27 +1283,12 @@ export const AuthProvider = ({ children }) => {
       setUser(null);
       setIsAuthenticated(false);
       setAuthError(null);
-      try {
-        localStorage.removeItem('washek_auth_token');
-        localStorage.removeItem('washek_refresh_token');
-        localStorage.removeItem('washek_srv_session');
-        localStorage.removeItem('washek_user');
-        localStorage.removeItem('washek_subscription_plan');
-        localStorage.removeItem('washek_subscription_status');
-        localStorage.removeItem('washek_subscription_cancelled_at');
-        localStorage.removeItem('washek_recent_upgrade');
-        localStorage.removeItem('washek_redirect_upgrade_receipt');
-        localStorage.removeItem('washek_pending_checkout_plan');
-        localStorage.removeItem('washek_pending_checkout_session_id');
-        localStorage.removeItem('washek_pending_checkout_started_at');
-      } catch (err) {
-        console.debug('[AUTH] Storage cleanup error:', err);
-      }
     }
   }, []);
 
   const syncSupabaseSession = useCallback(async (session, profileData = null, serverSessionToken = '') => {
     if (!session?.access_token) return null;
+    explicitSignOutRef.current = false;
     lastLoadedTokenRef.current = session.access_token;
     invalidateCurrentUserCache();
     try {

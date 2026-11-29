@@ -12,7 +12,7 @@ export type TierKey = 'progress' | 'performance' | 'elite';
 export const STRIPE_PRICE_IDS: Record<TierKey, string> = {
   progress: 'price_1TTYrbRuQpZftYKRoSyLbQ0c',
   performance: 'price_1TTYs8RuQpZftYKR8ZzpNg7x',
-  elite: 'price_1TTYsWRuQpZftYKRKIm8V10E',
+  elite: 'price_1UMu52RuQpZftYKRmxHnmglG',
 };
 
 export const STRIPE_PAYMENT_LINKS: Record<TierKey, string> = {

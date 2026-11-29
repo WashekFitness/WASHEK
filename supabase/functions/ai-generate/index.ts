@@ -181,7 +181,12 @@ async function syncPlanFromStripeForAi(params: {
     return res.json().catch(() => null);
   };
 
-  const priceIdMap: Record<string, string> = {};
+  const priceIdMap: Record<string, string> = {
+    'price_1TTYrbRuQpZftYKRoSyLbQ0c': 'progress',
+    'price_1TTYs8RuQpZftYKR8ZzpNg7x': 'performance',
+    'price_1UMu52RuQpZftYKRmxHnmglG': 'elite',
+    'price_1TTYsWRuQpZftYKRKIm8V10E': 'elite',
+  };
   const mapEnv = (envName: string, tier: string) => {
     const val = (Deno.env.get(envName) || '').trim();
     if (val) priceIdMap[val] = tier;

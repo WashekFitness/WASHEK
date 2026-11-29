@@ -93,9 +93,19 @@ const LiveWorkout = lazyWithRetry(() => import('@/pages/LiveWorkout'), 'live-wor
 const SubscriptionReturn = lazyWithRetry(() => import('@/pages/SubscriptionReturn'), 'subscription-return');
 
 import { supabase } from '@/lib/supabase';
-import { resolveValidSupabaseSession } from '@/lib/stripeCheckout';
-import { supabaseApi } from '@/lib/supabaseApi';
-import { applySubscriptionUpgrade, normalizePlan } from '@/lib/subscription';
+import {
+  resolveValidSupabaseSession,
+  syncStripeSubscription,
+  invalidateServerEntitlementCache,
+} from '@/lib/stripeCheckout';
+import { supabaseApi, invalidateCurrentUserCache } from '@/lib/supabaseApi';
+import {
+  applySubscriptionUpgrade,
+  applySubscriptionCancellation,
+  isActiveSubscriptionStatus,
+  isExplicitlyCanceled,
+  normalizePlan,
+} from '@/lib/subscription';
 
 function PageLoader() {
   return (
@@ -145,21 +155,45 @@ function ProfileLanguageSync() {
 function SubscriptionWatcher() {
   const location = useLocation();
   const navigate = useNavigate();
-  const { checkUserAuth } = useAuth();
+  const { isAuthenticated, user, checkUserAuth } = useAuth();
   const lastAppliedRef = React.useRef(0);
+  const lastFocusSyncRef = React.useRef(0);
+  const lastStripeReconcileRef = React.useRef(0);
 
   React.useEffect(() => {
-    const verifyAndSyncFromServer = async (showToast = false) => {
+    const verifyAndSyncFromServer = async (showToast = false, checkStripeDirect = false) => {
       try {
+        if (checkStripeDirect && isAuthenticated) {
+          try {
+            const syncRes = await syncStripeSubscription();
+            if (syncRes?.downgraded || (syncRes?.customerFound && !syncRes?.verified)) {
+              invalidateServerEntitlementCache();
+              invalidateCurrentUserCache();
+              applySubscriptionCancellation({ status: syncRes.status || 'canceled', syncServer: false });
+              queryClientInstance.invalidateQueries();
+              await checkUserAuth?.().catch(() => {});
+              return;
+            }
+          } catch {
+            // non-fatal, continue with profile/entitlement check
+          }
+        }
+
+        const prevPlan = normalizePlan(user?.subscription_plan);
         const freshUser = await supabaseApi.auth.me(true);
         const verifiedPlan = normalizePlan(freshUser?.subscription_plan);
         const verifiedStatus = String(freshUser?.subscription_status || '').toLowerCase().trim();
+        const verifiedGrace = freshUser?.subscription_grace_until || null;
         const isVerifiedActive =
           verifiedPlan !== 'free' &&
-          ['active', 'trialing', 'past_due'].includes(verifiedStatus);
+          isActiveSubscriptionStatus(verifiedStatus, verifiedGrace);
 
         if (isVerifiedActive) {
-          applySubscriptionUpgrade(verifiedPlan, verifiedStatus, { syncServer: false });
+          applySubscriptionUpgrade(verifiedPlan, verifiedStatus, {
+            graceUntil: verifiedGrace,
+            dbConfirmed: true,
+            syncServer: false,
+          });
           queryClientInstance.invalidateQueries();
           await checkUserAuth?.().catch(() => {});
 
@@ -167,6 +201,17 @@ function SubscriptionWatcher() {
           if (showToast && now - lastAppliedRef.current > 2000) {
             lastAppliedRef.current = now;
           }
+        } else if (
+          prevPlan !== 'free' &&
+          freshUser &&
+          (verifiedPlan === 'free' || isExplicitlyCanceled(verifiedStatus, verifiedGrace))
+        ) {
+          applySubscriptionCancellation({
+            status: verifiedStatus || 'canceled',
+            syncServer: false,
+          });
+          queryClientInstance.invalidateQueries();
+          await checkUserAuth?.().catch(() => {});
         }
       } catch {
         // ignore transient network lookup error
@@ -307,12 +352,41 @@ function SubscriptionWatcher() {
     };
     window.addEventListener('storage', onStorage);
 
+    const triggerFocusVerification = () => {
+      if (!isAuthenticated) return;
+      const now = Date.now();
+      if (now - lastFocusSyncRef.current < 60_000) return;
+      lastFocusSyncRef.current = now;
+      const hasPaidOrGrace =
+        normalizePlan(user?.subscription_plan) !== 'free' ||
+        ['past_due', 'unpaid', 'active', 'trialing'].includes(
+          String(user?.subscription_status || '').toLowerCase().trim()
+        );
+      const shouldDirectStripeCheck =
+        hasPaidOrGrace && now - lastStripeReconcileRef.current >= 120_000;
+      if (shouldDirectStripeCheck) {
+        lastStripeReconcileRef.current = now;
+      }
+      verifyAndSyncFromServer(false, shouldDirectStripeCheck);
+    };
+
+    const onFocus = () => triggerFocusVerification();
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        triggerFocusVerification();
+      }
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
+
     return () => {
       window.removeEventListener('message', onWindowMsg);
       window.removeEventListener('storage', onStorage);
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
       bc?.close();
     };
-  }, [location.search, location.pathname, checkUserAuth]);
+  }, [location.search, location.pathname, isAuthenticated, user?.subscription_plan, user?.subscription_status, checkUserAuth]);
 
   return null;
 }
