@@ -11,7 +11,7 @@ import {
   hasLearnSkillsGoal,
 } from '@/lib/programExclusions';
 import { buildWeekPrompt } from '@/lib/trainingTypes';
-import { resolveWorkoutDays } from '@/lib/workoutSchedule';
+import { resolveWorkoutDays, analyzeScheduleFatigue } from '@/lib/workoutSchedule';
 import {
   checkProgramGenerationLock,
   recordProgramGenerated,
@@ -328,7 +328,7 @@ export async function generateNewProgram(options = {}) {
     });
 
     const timeoutPromise = new Promise((_, reject) =>
-      setTimeout(() => reject(new Error('AI timeout')), 15000)
+      setTimeout(() => reject(new Error('AI timeout')), 22000)
     );
 
     const parsed = await Promise.race([aiPromise, timeoutPromise]);
@@ -415,14 +415,20 @@ export async function generateNewProgram(options = {}) {
           : 'Performance'
   } Program`;
 
+  const scheduleFatigue = analyzeScheduleFatigue(workoutDays);
+  const macroOverview = scheduleFatigue.isEveryDay
+    ? `A tailored 12-week daily (${workoutDays.length}-day) periodized program integrating ${primaryGoal} with built-in CNS fatigue management, 48h muscle spacing, and active recovery modulation.`
+    : scheduleFatigue.isHighFrequency
+      ? `A tailored 12-week (${workoutDays.length}-day) periodized program uniting ${primaryGoal} with structured recovery modulation and progressive overload.`
+      : `A comprehensive 12-week periodized program tailored to ${primaryGoal} across Foundation, Intensification, and Peak phases with active fatigue management.`;
+
   const programPayload = {
     user_id: validUserId,
     created_by: user.email || profile?.email || '',
     program_name: programName,
     duration_weeks: 12,
     macrocycle: {
-      overview:
-        'A comprehensive 12-week periodized program covering Foundation, Intensification, and Peak performance, updated continuously via post-workout check-ins.',
+      overview: macroOverview,
       training_days: workoutDays,
       athlete_profile: {
         first_name: athleteName,
@@ -580,14 +586,15 @@ export async function generateNewProgram(options = {}) {
     console.debug('[ProgramService] User localStorage sync note:', uSyncErr);
   }
 
-  // Invalidate queries so Dashboard, Program, Profile, and Workout pages refresh immediately
+  // Invalidate queries so Dashboard, Program, Profile, and Workout pages refresh cleanly
   try {
-    await queryClientInstance.invalidateQueries({ queryKey: ['active_program'] });
-    await queryClientInstance.invalidateQueries({ queryKey: ['programs'] });
-    await queryClientInstance.invalidateQueries({ queryKey: ['workout-program-cooldown'] });
-    await queryClientInstance.invalidateQueries({ queryKey: ['user_profile'] });
-    await queryClientInstance.invalidateQueries({ queryKey: ['profile'] });
-    await queryClientInstance.invalidateQueries();
+    void Promise.allSettled([
+      queryClientInstance.invalidateQueries({ queryKey: ['active_program'] }),
+      queryClientInstance.invalidateQueries({ queryKey: ['programs'] }),
+      queryClientInstance.invalidateQueries({ queryKey: ['workout-program-cooldown'] }),
+      queryClientInstance.invalidateQueries({ queryKey: ['user_profile'] }),
+      queryClientInstance.invalidateQueries({ queryKey: ['profile'] }),
+    ]);
   } catch (qErr) {
     console.debug('[ProgramService] Query invalidation note:', qErr);
   }

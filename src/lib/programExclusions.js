@@ -3,6 +3,7 @@ import {
   extractWeekdayFromDayName,
   parseOnboardingPreferences,
   resolveWorkoutDays,
+  analyzeScheduleFatigue,
 } from './workoutSchedule.js';
 
 /**
@@ -824,10 +825,21 @@ export function sanitizeMicrocycleExclusions(microcycle, options = {}) {
     return getNextSafePremierUpper(usedNames);
   };
 
+  const resolvedDaysForSchedule = resolveWorkoutDays({
+    ...options,
+    existingDays: microcycle.days,
+  });
+  const scheduleFatigue = analyzeScheduleFatigue(resolvedDaysForSchedule);
+
   const updatedDays = microcycle.days.map((day) => {
     let dayName = day.day_name || '';
     let workoutType = day.workout_type || '';
     let exercises = Array.isArray(day.exercises) ? [...day.exercises] : [];
+    const isLowCnsDay =
+      day?.fatigue_tier === 'low_cns' ||
+      /active\s+recovery|joint\s+(?:care|restoration|conditioning)|mobility\s*&\s*core/i.test(
+        `${dayName} ${workoutType}`
+      );
 
     // 0. If athlete did NOT choose "Learn Skills", strip skill framing and replace any skills
     if (!wantsSkills) {
@@ -887,14 +899,38 @@ export function sanitizeMicrocycleExclusions(microcycle, options = {}) {
     });
 
     // Cap workout volume cleanly when the user specified a short session budget (e.g. <= 35 mins)
+    // or high-frequency schedule (6-7 days/week) to prevent systemic fatigue / burnout
     if (prefs.sessionMinutes && prefs.sessionMinutes <= 35 && exercises.length > 3) {
       exercises = exercises.slice(0, 3);
     } else if (prefs.sessionMinutes && prefs.sessionMinutes <= 45 && exercises.length > 4) {
       exercises = exercises.slice(0, 4);
+    } else if (scheduleFatigue.isEveryDay && exercises.length > 4) {
+      exercises = exercises.slice(0, 4);
+    } else if (scheduleFatigue.isHighFrequency && exercises.length > 5) {
+      exercises = exercises.slice(0, 5);
+    }
+
+    if (scheduleFatigue.isHighFrequency || isLowCnsDay) {
+      exercises = exercises.map((ex, idx) => {
+        const currentSets = Math.max(1, Number(ex?.sets) || 3);
+        const cap = isLowCnsDay
+          ? 3
+          : idx < 2
+            ? scheduleFatigue.maxSetsPerCompound
+            : scheduleFatigue.maxSetsPerAccessory;
+        if (currentSets > cap) {
+          return {
+            ...ex,
+            sets: cap,
+          };
+        }
+        return ex;
+      });
     }
 
     return {
       ...day,
+      ...(isLowCnsDay ? { fatigue_tier: 'low_cns' } : {}),
       day_name: dayName,
       workout_type: workoutType,
       exercises,

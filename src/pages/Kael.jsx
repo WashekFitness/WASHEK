@@ -61,8 +61,6 @@ import {
 import {
   getServerMessageStats,
   getCachedMessageStats,
-  syncQuotaAcrossApp,
-  getCurrentMonthKey,
   getPlanLimit,
 } from '@/lib/messageLimit';
 import {
@@ -79,13 +77,11 @@ import {
   useKaelStore,
   getMessageChatId,
 } from '@/lib/kaelStore';
-import { supabase } from '@/lib/supabase';
 import { useAuth } from '@/lib/AuthContext';
 import { useMidnightSync } from '@/hooks/useMidnightSync';
 import { getLocalDateKey, getUserTimeZone } from '@/lib/dateUtils';
 import {
   fetchKaelAppContext,
-  parseKaelActions,
   validateKaelRoute,
 } from '@/lib/kaelAppContext';
 
@@ -93,14 +89,7 @@ import {
   useAppSettings,
 } from '@/lib/AppSettingsContext';
 
-import {
-  getKaelSystemPrompt,
-} from '@/lib/trainingTypes';
-
 import MessageBubble from '@/components/kael/MessageBubble';
-
-
-const CONTEXT_MESSAGE_COUNT = 10;
 
 function formatRelativeTime(dateString) {
   if (!dateString) return '';
@@ -118,176 +107,6 @@ function formatRelativeTime(dateString) {
   if (diffDays === 1) return 'Yesterday';
   if (diffDays < 7) return `${diffDays}d ago`;
   return date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-}
-
-
-/*
- * ============================================================
- * TYPEWRITER SETTINGS
- * ============================================================
- *
- * Kael starts displaying the answer as soon as the AI result
- * arrives, then reveals it rapidly in small chunks.
- *
- * Response reveal speed increases with the user's plan:
- *
- * Free        = slowest
- * Progress    = faster
- * Performance = faster
- * Elite       = fastest
- *
- * This only controls how quickly the already-generated answer
- * appears on screen. It does not change AI quality or logic.
- */
-
-const TYPEWRITER_MIN_DELAY = 1;
-const TYPEWRITER_MAX_DELAY = 14;
-
-/*
- * Calculate a typing delay based on plan and text length.
- *
- * Each plan tier noticeably accelerates the response speed:
- * - Free: 11ms (deliberate, steady pacing)
- * - Progress: 6ms (faster, responsive stream)
- * - Performance: 3ms (high-speed delivery)
- * - Elite: 1ms (lightning-fast, near-instant streaming)
- */
-
-function getTypingDelay(
-  textLength,
-  plan = 'free'
-) {
-  const planDelay =
-    plan === 'elite'
-      ? 1
-      : plan === 'performance'
-        ? 3
-        : plan === 'progress'
-          ? 6
-          : 11;
-
-  if (
-    textLength <= 120
-  ) {
-    return planDelay + 1;
-  }
-
-  if (
-    textLength <= 300
-  ) {
-    return planDelay;
-  }
-
-  if (
-    textLength <= 600
-  ) {
-    return Math.max(
-      1,
-      planDelay - 1
-    );
-  }
-
-  return Math.max(
-    1,
-    planDelay - 2
-  );
-}
-
-
-/*
- * Split text into chunks that scale directly with the user's plan.
- * Higher tiers stream multiple characters per tick for noticeably
- * faster and smoother reveals.
- */
-
-function getTypingChunkSize(
-  textLength,
-  plan = 'free'
-) {
-  const baseChunk =
-    plan === 'elite'
-      ? 10
-      : plan === 'performance'
-        ? 6
-        : plan === 'progress'
-          ? 3
-          : 1;
-
-  if (
-    textLength <= 150
-  ) {
-    return baseChunk;
-  }
-
-  if (
-    textLength <= 400
-  ) {
-    return baseChunk + 1;
-  }
-
-  if (
-    textLength <= 900
-  ) {
-    return baseChunk + 2;
-  }
-
-  return baseChunk + 3;
-}
-
-
-/*
- * Small natural pauses after punctuation.
- * Pacing scales with plan so higher tiers reveal even more briskly.
- */
-
-function getPunctuationPause(
-  character,
-  plan = 'free'
-) {
-  if (plan === 'elite') {
-    return 1;
-  }
-
-  if (plan === 'performance') {
-    if (
-      character === '.' ||
-      character === '!' ||
-      character === '?'
-    ) {
-      return 5;
-    }
-    return 2;
-  }
-
-  if (plan === 'progress') {
-    if (
-      character === '.' ||
-      character === '!' ||
-      character === '?'
-    ) {
-      return 9;
-    }
-    return 4;
-  }
-
-  // Free plan: deliberate, natural cadence
-  if (
-    character === '.' ||
-    character === '!' ||
-    character === '?'
-  ) {
-    return 18;
-  }
-
-  if (
-    character === ',' ||
-    character === ';' ||
-    character === ':'
-  ) {
-    return 8;
-  }
-
-  return 0;
 }
 
 
@@ -309,6 +128,7 @@ export default function Kael() {
     messages,
     conversations,
     activeChatId,
+    sendingChatIds,
     isSending: loading,
   } = useKaelStore();
 
@@ -410,13 +230,6 @@ export default function Kael() {
    */
   const inputRef =
     useRef(null);
-
-  /*
-   * Used to cancel a typewriter animation if the user sends
-   * another message or leaves the page while Kael is typing.
-   */
-  const typingCancelledRef =
-    useRef(false);
 
   const lastScrolledChatRef =
     useRef(null);
@@ -606,6 +419,46 @@ export default function Kael() {
   ]);
 
 
+  // Register live UI callbacks so background Kael execution updates this mounted view seamlessly
+  useEffect(() => {
+    return kaelStore.registerUICallbacks({
+      navigate,
+      onQuotaUpdate: (updatedQuota) => {
+        setStats(updatedQuota);
+      },
+      onUserQuotaSync: (newUsed, effectiveMonthKey) => {
+        const syncProfile = (prev) => {
+          if (!prev) return prev;
+          const prevSameMonth =
+            prev.kael_msg_month === effectiveMonthKey && typeof prev.kael_msg_count === 'number'
+              ? prev.kael_msg_count
+              : 0;
+          const finalCount = Math.max(prevSameMonth, newUsed);
+          return {
+            ...prev,
+            kael_msg_count: finalCount,
+            kael_msg_month: effectiveMonthKey,
+          };
+        };
+        setUser(syncProfile);
+        if (setAuthUser) {
+          setAuthUser(syncProfile);
+        }
+      },
+      onContextUpdated: (summaryText) => {
+        if (summaryText) {
+          appContextTextRef.current = summaryText;
+        }
+      },
+      onReplyComplete: () => {
+        window.requestAnimationFrame(() => {
+          inputRef.current?.focus();
+        });
+      },
+    });
+  }, [navigate, setStats, setAuthUser]);
+
+
   /*
    * ==========================================================
    * CONVERSATION ACTIONS
@@ -613,7 +466,6 @@ export default function Kael() {
    */
 
   const handleNewChat = () => {
-    typingCancelledRef.current = true;
     kaelStore.createNewChat();
     setIsHistoryOpen(false);
     setInput('');
@@ -627,7 +479,6 @@ export default function Kael() {
       setIsHistoryOpen(false);
       return;
     }
-    typingCancelledRef.current = true;
     kaelStore.selectChat(chatId);
     setIsHistoryOpen(false);
     setInput('');
@@ -748,8 +599,11 @@ export default function Kael() {
       timeZone: effectiveTz,
     })
       .then((ctx) => {
-        if (active && ctx?.summaryText) {
-          appContextTextRef.current = ctx.summaryText;
+        if (ctx?.summaryText) {
+          kaelStore.setCachedContextText(ctx.summaryText);
+          if (active) {
+            appContextTextRef.current = ctx.summaryText;
+          }
         }
       })
       .catch(() => {});
@@ -854,675 +708,33 @@ export default function Kael() {
 
   /*
    * ==========================================================
-   * BUILD KAEL PROMPT
+   * SEND MESSAGE (BACKGROUND-RESILIENT VIA kaelStore)
    * ==========================================================
    */
 
-  const buildPrompt = (
-    history,
-    liveAppContextText = ''
-  ) => {
-    const isElite =
-      plan === 'elite';
+  const sendMessage = (overrideText = null) => {
+    const candidateText =
+      typeof overrideText === 'string' ? overrideText : input;
+    const trimmed = candidateText.trim();
 
-    const trainingType =
-      user?.training_type ||
-      'calisthenics';
+    if (!trimmed || loading || atLimit) {
+      return;
+    }
 
-    const lang =
-      settings?.language ||
-      'English';
+    if (typeof overrideText !== 'string') {
+      setInput('');
+    }
 
-
-    const langInstruction =
-      lang !== 'English'
-        ? `\n\nCRITICAL: Respond ENTIRELY in ${lang}. Every word of your response must be in ${lang}.`
-        : '';
-
-
-    /*
-     * Response depth, detail, and coaching intelligence scale with plan,
-     * while accuracy, scientific reasoning, and safety are 100% rigorous on all tiers.
-     * All responses are delivered in simple, jargon-free English that beginners easily understand.
-     */
-
-    const clarityMandate = `\n\nCOMMUNICATION STYLE MANDATE: Respond in simple, clear language that any athlete can easily understand regardless of experience. Avoid confusing medical, anatomical, or kinesiology jargon (e.g. explain scapular retraction as pulling shoulders back, eccentric as controlled lowering, CNS fatigue as whole-body burnout). If an intuitive real-world analogy helps clarify a movement or sensation, use one. If not needed, keep it direct. Never talk down to the athlete or sound like you are explaining things to a toddler or baby — keep your mature, seasoned coaching presence while ensuring crystal-clear understanding. Do not shorten responses or change programming.`;
-
-    const responseDepthInstruction =
-      plan === 'elite'
-        ? `${clarityMandate}\n\nRESPONSE DEPTH & INTELLIGENCE — ELITE: Provide the ultimate masterclass coaching answer (roughly 180–320 words when the question benefits from depth, or concise when a direct answer is best). Break down how muscles and joints move in clear, vivid terms, include at least one '🔐 Elite tip:' or '⚡ Secret:' with insider coaching nuance, and include '🛡️ Elite recovery:' or '🔋 Recovery call:' guidance when fatigue/rest is relevant. Never sacrifice accuracy, safety, or necessary context.`
-        : plan === 'performance'
-          ? `${clarityMandate}\n\nRESPONSE DEPTH & INTELLIGENCE — PERFORMANCE: Provide an advanced, highly detailed coaching answer (roughly 130–200 words when the question benefits from depth). Break down movement tempo (concentric/eccentric cadence explained simply as lowering, pausing, and pushing), muscle activation cues, exercise synergy, and practical performance tips. Never sacrifice accuracy, safety, or necessary context.`
-          : plan === 'progress'
-            ? `${clarityMandate}\n\nRESPONSE DEPTH & INTELLIGENCE — PROGRESS: Provide a smart, well-explained coaching answer (roughly 80–140 words when the question benefits from depth). Provide the exact recommendation, the practical 'why' behind it, and clear actionable progression steps. Never sacrifice accuracy, safety, or necessary context.`
-            : `${clarityMandate}\n\nRESPONSE DEPTH & INTELLIGENCE — FREE: Keep responses concise and direct (roughly 40–80 words). Provide the 100% accurate recommendation, essential execution cue, and immediate next action in plain English without filler or long introductions. Remember: Free users receive the exact same 100% scientific and safety accuracy, delivered concisely.`;
-
-
-    const recentHistory =
-      history
-        .slice(
-          -CONTEXT_MESSAGE_COUNT
-        )
-        .map(
-          (message) =>
-            `${
-              message.role ===
-              'user'
-                ? 'User'
-                : 'Kael'
-            }: ${message.content}`
-        )
-        .join('\n\n');
-
-    const contextBlock = liveAppContextText
-      ? `\n\n${liveAppContextText}`
-      : '';
-
-
-    return `${getKaelSystemPrompt(
-      trainingType,
-      firstName,
-      plan
-    )}${responseDepthInstruction}${langInstruction}${contextBlock}\n\nCONVERSATION HISTORY (remember what the user has told you about their capabilities, limitations, and preferences — update your understanding if they say something new or different):\n${recentHistory}\n\nKael:`;
+    kaelStore.sendMessageInBackground({
+      text: trimmed,
+      effectiveUser,
+      plan,
+      settings,
+      timeZone: effectiveTz,
+      cachedContextText: appContextTextRef.current,
+      currentStats: displayStats,
+    });
   };
-
-
-  /*
-   * ==========================================================
-   * TYPE THE ASSISTANT RESPONSE
-   * ==========================================================
-   */
-
-  const typeAssistantResponse =
-    async (
-      fullText,
-      temporaryId
-    ) => {
-
-      typingCancelledRef.current =
-        false;
-
-
-      const text =
-        String(
-          fullText ||
-            ''
-        );
-
-
-      if (!text) {
-        return;
-      }
-
-
-      const textLength =
-        text.length;
-
-
-      /*
-       * Maximum animation duration scales by plan tier so upgraded users
-       * experience tangibly faster answer delivery:
-       * - Free: up to 4.2s (deliberate)
-       * - Progress: up to 2.4s (faster)
-       * - Performance: up to 1.3s (high speed)
-       * - Elite: up to 0.55s (lightning-fast near-instant stream)
-       */
-      const planMaxDuration =
-        plan === 'elite'
-          ? 550
-          : plan === 'performance'
-            ? 1300
-            : plan === 'progress'
-              ? 2400
-              : 4200;
-
-      const baseDelay =
-        Math.min(
-          Math.max(
-            getTypingDelay(
-              textLength,
-              plan
-            ),
-            TYPEWRITER_MIN_DELAY
-          ),
-          TYPEWRITER_MAX_DELAY
-        );
-
-
-      const chunkSize =
-        getTypingChunkSize(
-          textLength,
-          plan
-        );
-
-
-      /*
-       * Safety adjustment:
-       * never allow the typewriter to exceed the plan-specific duration cap.
-       */
-
-      const estimatedDuration =
-        Math.ceil(
-          textLength /
-            chunkSize
-        ) *
-          baseDelay;
-
-
-      const speedMultiplier =
-        estimatedDuration >
-        planMaxDuration
-          ? planMaxDuration /
-            estimatedDuration
-          : 1;
-
-
-      const delay = Math.max(
-        1,
-        Math.round(
-          baseDelay *
-            speedMultiplier
-        )
-      );
-
-
-      let visibleText =
-        '';
-
-
-      for (
-        let index = 0;
-        index < text.length;
-      ) {
-
-        if (
-          typingCancelledRef.current
-        ) {
-          return;
-        }
-
-
-        const nextIndex =
-          Math.min(
-            text.length,
-            index +
-              chunkSize
-          );
-
-
-        const chunk =
-          text.slice(
-            index,
-            nextIndex
-          );
-
-
-        visibleText +=
-          chunk;
-
-
-        kaelStore.updateStreamingMessage(
-          temporaryId,
-          visibleText
-        );
-
-
-        index =
-          nextIndex;
-
-
-        const lastCharacter =
-          chunk[
-            chunk.length - 1
-          ];
-
-
-        const punctuationPause =
-          getPunctuationPause(
-            lastCharacter,
-            plan
-          );
-
-
-        await new Promise(
-          (resolve) =>
-            window.setTimeout(
-              resolve,
-              delay +
-                punctuationPause
-            )
-        );
-      }
-    };
-
-
-  /*
-   * ==========================================================
-   * SEND MESSAGE
-   * ==========================================================
-   */
-
-  const sendMessage =
-    async (overrideText = null) => {
-
-      const candidateText =
-        typeof overrideText === 'string' ? overrideText : input;
-      const trimmed =
-        candidateText.trim();
-
-
-      if (
-        !trimmed ||
-        loading ||
-        atLimit
-      ) {
-        return;
-      }
-
-      typingCancelledRef.current =
-        true;
-
-      // Memory is strictly scoped to this active conversation thread
-      const previousMessages =
-        [...activeMessages];
-
-      const {
-        chatId: currentChatId,
-        userMessage,
-        assistantId: temporaryId,
-      } = kaelStore.startMessageExchange(trimmed);
-
-      if (typeof overrideText !== 'string') {
-        setInput('');
-      }
-
-      try {
-        let freshContextText = appContextTextRef.current;
-        try {
-          const ctx = await fetchKaelAppContext({
-            user: effectiveUser,
-            settings,
-            timeZone: effectiveTz,
-          });
-          if (ctx?.summaryText) {
-            freshContextText = ctx.summaryText;
-            appContextTextRef.current = ctx.summaryText;
-          }
-        } catch {
-          // use cached snapshot if refresh fails
-        }
-
-        const prompt =
-          buildPrompt(
-            [
-              ...previousMessages,
-              userMessage,
-            ],
-            freshContextText
-          );
-
-        /*
-         * SERVER-SIDE QUOTA ENFORCEMENT
-         */
-        let streamedSoFar = '';
-        const result =
-          await supabaseApi.ai.stream(
-            {
-              prompt,
-              type:
-                'kael',
-              plan:
-                plan ||
-                'free',
-              onChunk: (_chunk, accumulated) => {
-                streamedSoFar = accumulated;
-                kaelStore.updateStreamingMessage(temporaryId, accumulated);
-              },
-            }
-          );
-
-        if (
-          result &&
-          result.__ai_error
-        ) {
-          if (
-            result.code ===
-            'KAEL_LIMIT_REACHED'
-          ) {
-            if (
-              result.details
-                ?.quota
-            ) {
-              setStats(
-                result.details
-                  .quota
-              );
-              if (typeof window !== 'undefined') {
-                window.dispatchEvent(
-                  new CustomEvent('kael-quota-updated', { detail: result.details.quota })
-                );
-              }
-            }
-
-            throw new Error(
-              'You have reached your monthly Kael message limit.'
-            );
-          }
-
-          throw new Error(
-            result.message ||
-              'Kael returned an empty response.'
-          );
-        }
-
-        const responseText =
-          streamedSoFar ||
-          (typeof result === 'string'
-            ? result
-            : result?.result ||
-              result?.content ||
-              result?.response ||
-              result?.text ||
-              result?.message ||
-              '');
-
-        if (!responseText) {
-          throw new Error(
-            'Kael returned an empty response.'
-          );
-        }
-
-        /*
-         * COUNTDOWN & SYNC AS KAEL RESPONDS
-         */
-        const currentLimit = displayStats?.limit || 100;
-        const currentUsed = typeof displayStats?.used === 'number' ? displayStats.used : 0;
-        const currentMonthKey = displayStats?.monthKey || getCurrentMonthKey(new Date(), effectiveTz);
-        const serverMonthKey = result?.quota?.monthKey;
-        const isMonthRollover = Boolean(
-          serverMonthKey && /^\d{4}-\d{2}$/.test(serverMonthKey) && serverMonthKey !== currentMonthKey
-        );
-        const serverUsed = result?.quota && typeof result.quota.used === 'number' ? result.quota.used : null;
-        const effectiveMonthKey = isMonthRollover ? serverMonthKey : currentMonthKey;
-        const newUsed = isMonthRollover
-          ? Math.max(1, Number(serverUsed ?? 1))
-          : (serverUsed !== null ? Math.max(serverUsed, currentUsed + 1) : currentUsed + 1);
-        const newRemaining = Math.max(0, currentLimit - newUsed);
-
-        const updatedQuota = {
-          allowed: newRemaining > 0,
-          used: newUsed,
-          limit: currentLimit,
-          remaining: newRemaining,
-          monthKey: effectiveMonthKey,
-          plan: plan || 'free',
-          timezone: effectiveTz,
-          userId: user?.id || authUser?.id || null,
-          userEmail: (user?.email || authUser?.email) ? String(user?.email || authUser?.email).toLowerCase().trim() : null,
-        };
-
-        // 1. Immediately update UI state, React Query cache, localStorage & broadcast across Profile/app
-        setStats(updatedQuota);
-        syncQuotaAcrossApp(updatedQuota);
-
-        // 3. Keep local and global user profiles in sync monotonically within the same calendar month
-        const syncProfile = (prev) => {
-          if (!prev) return prev;
-          const prevSameMonth =
-            prev.kael_msg_month === effectiveMonthKey && typeof prev.kael_msg_count === 'number'
-              ? prev.kael_msg_count
-              : 0;
-          const finalCount = Math.max(prevSameMonth, newUsed);
-          const next = {
-            ...prev,
-            kael_msg_count: finalCount,
-            kael_msg_month: effectiveMonthKey,
-          };
-          try {
-            localStorage.setItem('washek_user', JSON.stringify(next));
-          } catch (_saveErr) {
-            // LocalStorage write ignored
-          }
-          return next;
-        };
-        setUser(syncProfile);
-        if (setAuthUser) {
-          setAuthUser(syncProfile);
-        }
-
-        // 4. Persist updated count to server / database in background
-        const userIdToSync = user?.id || authUser?.id;
-        const userEmailToSync = user?.email || authUser?.email;
-        const isUUID = typeof userIdToSync === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(userIdToSync.trim());
-        const countPayload = {
-          kael_msg_count: newUsed,
-          kael_msg_month: effectiveMonthKey,
-          timezone: effectiveTz,
-        };
-
-        ;(async () => {
-          try {
-            if (isUUID) {
-              const { error: syncErr } = await supabase
-                .from('profiles')
-                .update(countPayload)
-                .eq('id', userIdToSync);
-              if (syncErr && userEmailToSync) {
-                await supabase.from('profiles').update(countPayload).ilike('email', userEmailToSync);
-              }
-            } else if (userEmailToSync) {
-              await supabase
-                .from('profiles')
-                .update(countPayload)
-                .ilike('email', userEmailToSync);
-            }
-          } catch (err) {
-            console.warn('[KAEL] Background profile count sync note:', err);
-          }
-        })();
-
-        if (!streamedSoFar) {
-          await typeAssistantResponse(
-            responseText,
-            temporaryId
-          );
-        }
-
-        typingCancelledRef.current =
-          false;
-
-        await kaelStore.finalizeAssistantMessage(
-          currentChatId,
-          temporaryId,
-          responseText,
-          trimmed
-        );
-
-        const parsedActions = parseKaelActions(responseText, effectiveUser || plan).actions;
-        if (parsedActions.length > 0) {
-          const lastAssistant = [...previousMessages].reverse().find((m) => m?.role === 'assistant');
-          const prevAssistantContent = String(lastAssistant?.content || '').toLowerCase();
-
-          const isExplicitNavigationAuthorized = (route) => {
-            const rawTxt = String(trimmed || '').trim().toLowerCase();
-            if (!rawTxt) return false;
-
-            // Block explicit negations or instructions to stay in chat
-            if (
-              /\b(don't|do not|dont|never|no need to|without|stop)\s+(take|bring|send|go|navigate|open|switch|pull)\b/i.test(rawTxt) ||
-              /\b(stay here|keep me here|just tell me|just answer|just explain|in chat only)\b/i.test(rawTxt)
-            ) {
-              return false;
-            }
-
-            const baseRoute = String(route || '').split('?')[0].trim();
-
-            // Allow short affirmative confirmation ONLY if Kael just offered to navigate to a page
-            const isShortAffirmative =
-              /^(yes|yeah|yep|yup|sure|ok|okay|please|please do|do it|go ahead|sounds good|take me there|open it|yes please|sure thing)[.!?\s]*$/i.test(rawTxt);
-            const prevOfferedNav =
-              prevAssistantContent.includes('?') &&
-              (/\b(want me to|would you like me to|should i|shall i)\s+(take you|bring you|open|go to|navigate|send you)\b/i.test(prevAssistantContent) ||
-                /\[ACTION:(?:go|navigate):/i.test(String(lastAssistant?.content || '')));
-            if (isShortAffirmative && prevOfferedNav) {
-              return true;
-            }
-
-            // Strip conversational idioms that are NOT page navigation commands
-            const navTxt = rawTxt
-              .replace(/\b(go over|go ahead|going to|let's go|lets go|keep going|on the go|go to sleep|go to bed|go to the gym|go for a run|take me through|walk me through|open up about|open up)\b/gi, ' ')
-              .replace(/\s+/g, ' ')
-              .trim();
-
-            const hasExplicitNavVerb =
-              /\b(take|bring|send)\s+me\s+(?:back\s+)?(?:to|over\s+to)\b/i.test(navTxt) ||
-              /\b(take|bring|send)\s+me\s+(?:back\s+)?home\b/i.test(navTxt) ||
-              /\b(go|head|jump|switch|redirect|navigate)\s+(?:back\s+)?(?:to|over\s+to)\b/i.test(navTxt) ||
-              /\bgo\s+(?:back\s+)?home\b/i.test(navTxt) ||
-              /\bnavigate\b/i.test(navTxt) ||
-              /\b(open|pull up|bring up|launch|visit)\s+(?:the\s+|my\s+)?(?:page|tab|screen|view|dashboard|home|program|schedule|workout|live\s*workout|nutrition|food\s*log|macros|progress|photos|form\s*lab|formlab|heatmap|muscle\s*heatmap|profile|settings|plans?|pricing|billing|onboarding|setup|about|contact|support|terms|tos|privacy)\b/i.test(navTxt) ||
-              /(?:^|[.!?;]\s*)(?:please\s+)?start\s+(?:my\s+|today'?s\s+)?(?:live\s+)?workout\b/i.test(navTxt);
-
-            if (!hasExplicitNavVerb) {
-              return false;
-            }
-
-            const ROUTE_KEYWORDS = {
-              '/': /\b(dashboard|home|main\s*page|home\s*page|overview)\b/i,
-              '/program': /\b(program|schedule|routine|weekly|plan)\b/i,
-              '/live-workout': /\b(live\s*workout|workout|session|training|tracker|start)\b/i,
-              '/nutrition': /\b(nutrition|food|macro|macros|calorie|calories|meal|diet)\b/i,
-              '/progress': /\b(progress|analytics|stats|chart|graph|milestones?)\b/i,
-              '/photos': /\b(photo|photos|weight|weigh|body\s*fat|physique)\b/i,
-              '/formlab': /\b(form\s*lab|formlab|form\s*check|video|form|technique)\b/i,
-              '/muscle-heatmap': /\b(heatmap|heat\s*map|muscle\s*map|muscles?|muscle\s*balance)\b/i,
-              '/profile': /\b(profile|settings|account|plans?|pricing|subscription|upgrade|billing)\b/i,
-              '/onboarding': /\b(onboarding|setup|wizard|new\s*program|create\s*program)\b/i,
-              '/about': /\b(about|story|mission|what\s+is\s+washek)\b/i,
-              '/contact': /\b(contact|support|help|email|reach\s+out)\b/i,
-              '/terms': /\b(terms|tos|terms\s+of\s+service|legal|conditions)\b/i,
-              '/privacy': /\b(privacy|privacy\s+policy|data\s+policy)\b/i,
-              '/kael': /\b(kael|chat)\b/i,
-            };
-
-            if (/^\/program\/day\/\d+$/.test(baseRoute)) {
-              return /\b(day|program|workout|schedule|session)\b/i.test(navTxt);
-            }
-
-            const matcher = ROUTE_KEYWORDS[baseRoute];
-            return matcher ? matcher.test(navTxt) : true;
-          };
-
-          const isExplicitMutationAuthorized = (actionType) => {
-            const txt = String(trimmed || '').trim().toLowerCase();
-            if (!txt) return false;
-            const negated = /\b(don't|do not|didn't|did not|not yet|never|stop)\s+(log|add|record|track|save|enter|mark|set)\b/i.test(txt);
-            if (negated) return false;
-
-            const isShortAffirmative =
-              /^(yes|yeah|yep|yup|sure|ok|okay|please|please do|do it|go ahead|sounds good|confirm|log it|add it|mark it|yes please|sure thing|that works)[.!?\s]*$/i.test(txt) ||
-              /\b(yes|yeah|yep|go ahead|please do|do it|log it|add it|mark it)\b/i.test(txt);
-
-            if (actionType === 'log_food') {
-              const explicitFoodCmd = /\b(log|add|record|track|save|put|enter)\b/i.test(txt);
-              const prevAskedFood =
-                prevAssistantContent.includes('?') &&
-                (/\bfood log\b|\blog (that|it|this|them|the)\b|\badd (that|it|this)\b|\bwant me to log\b|\bwould you like me to log\b|\bshould i log\b/i.test(prevAssistantContent) ||
-                  /\[ACTION:ask_log_food:/i.test(String(lastAssistant?.content || '')));
-              return explicitFoodCmd || (isShortAffirmative && prevAskedFood);
-            }
-
-            if (actionType === 'log_rest_day') {
-              const explicitRestCmd =
-                /\b(mark|set|log|make|switch|change|turn)\b[\w\s]{0,24}\brest\s*day\b/i.test(txt) ||
-                /\brest\s*day\b[\w\s]{0,24}\b(mark|set|log)\b/i.test(txt);
-              const prevAskedRest =
-                prevAssistantContent.includes('?') &&
-                (/\brest day\b/i.test(prevAssistantContent) ||
-                  /\[ACTION:ask_log_rest_day/i.test(String(lastAssistant?.content || '')));
-              return explicitRestCmd || (isShortAffirmative && prevAskedRest);
-            }
-
-            return false;
-          };
-
-          for (const action of parsedActions) {
-            if (action.type === 'go' && isExplicitNavigationAuthorized(action.route)) {
-              executeKaelAction(action, { isAuto: true, messageId: temporaryId });
-            } else if (
-              (action.type === 'log_food' || action.type === 'log_rest_day') &&
-              isExplicitMutationAuthorized(action.type)
-            ) {
-              executeKaelAction(action, { isAuto: true, messageId: temporaryId });
-            }
-          }
-        }
-
-        getServerMessageStats(timeZone)
-          .then(
-            (serverStats) => {
-              if (serverStats) {
-                setStats(
-                  (prev) => {
-                    if (
-                      prev &&
-                      typeof prev.used === 'number' &&
-                      typeof serverStats.used === 'number' &&
-                      serverStats.used < prev.used
-                    ) {
-                      return prev;
-                    }
-                    return serverStats;
-                  }
-                );
-              }
-            }
-          )
-          .catch(
-            (statsError) => {
-              console.error(
-                '[KAEL] Failed to refresh usage after send:',
-                statsError
-              );
-            }
-          );
-
-      } catch (error) {
-
-        console.error(
-          '[KAEL] Failed to send message:',
-          error
-        );
-
-        const isLimitError =
-          error?.message?.includes('monthly') ||
-          error?.message?.includes('limit') ||
-          error?.message?.includes('KAEL_LIMIT_REACHED');
-
-        const errorMessageText = isLimitError
-          ? 'You have reached your monthly message limit for Coach Kael. Upgrade your plan to continue chatting with advanced guidance.'
-          : 'Sorry — I had trouble generating that response. Please try again.';
-
-        kaelStore.failAssistantMessage(temporaryId, errorMessageText);
-
-        if (isLimitError) {
-          getServerMessageStats(timeZone).then((serverStats) => {
-            if (serverStats) setStats(serverStats);
-          }).catch(() => {});
-        }
-
-      } finally {
-
-        typingCancelledRef.current =
-          false;
-
-        kaelStore.setSending(false);
-
-        window.requestAnimationFrame(() => {
-          inputRef.current?.focus();
-        });
-      }
-    };
 
 
   /*
@@ -2142,6 +1354,11 @@ export default function Kael() {
                             {isActive && (
                               <span className="text-[9px] font-bold uppercase tracking-wider text-primary px-1.5 py-0.2 rounded-full bg-primary/20">
                                 Active
+                              </span>
+                            )}
+                            {sendingChatIds?.[chat.id] && (
+                              <span className="text-[9px] font-semibold uppercase tracking-wider text-accent px-1.5 py-0.2 rounded-full bg-accent/15">
+                                Replying…
                               </span>
                             )}
                           </div>

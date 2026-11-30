@@ -141,7 +141,21 @@ export default function Profile() {
 
       // Guarantee that if the user does not have a custom picture, the logo is NEVER filled in!
       if (candidate && !isLogo(candidate)) {
-        setAvatarUrl(candidate);
+        const isRawStoragePath =
+          !String(candidate).startsWith('data:') &&
+          !String(candidate).startsWith('blob:') &&
+          !String(candidate).startsWith('http://') &&
+          !String(candidate).startsWith('https://');
+        if (isRawStoragePath) {
+          supabaseApi.storage
+            .resolveMediaUrl(candidate, 3600)
+            .then((resolved) => {
+              if (resolved) setAvatarUrl(resolved);
+            })
+            .catch(() => setAvatarUrl(candidate));
+        } else {
+          setAvatarUrl(candidate);
+        }
       } else {
         // If candidate was a logo, cleanse it immediately across all storage layers so it never returns!
         if (candidate && isLogo(candidate)) {
@@ -160,7 +174,7 @@ export default function Profile() {
           }
 
           if (user?.id) {
-            supabase.from('profiles').update({ avatar_url: null, photo_url: null }).eq('id', user.id).then(() => {}).catch(() => {});
+            supabaseApi.auth.updateMe({ avatar_url: null }).catch(() => {});
           }
         }
         setAvatarUrl(null);
@@ -196,7 +210,7 @@ export default function Profile() {
     e.target.value = '';
   };
 
-  const handleSaveAdjustedAvatar = (croppedDataUrl) => {
+  const handleSaveAdjustedAvatar = async (croppedDataUrl) => {
     const userKey = user?.id || user?.email || 'default';
     try {
       localStorage.removeItem('washek_avatar_explicitly_removed');
@@ -213,12 +227,7 @@ export default function Profile() {
       console.warn('LocalStorage error storing avatar:', storageErr);
     }
 
-
-    if (user?.id) {
-      supabase.from('profiles').update({ avatar_url: croppedDataUrl, photo_url: croppedDataUrl }).eq('id', user.id).then(() => {}).catch(() => {});
-    }
-
-    // Update in-memory user states
+    // Update in-memory user states immediately
     setUser((prev) => (prev ? { ...prev, avatar_url: croppedDataUrl, photo_url: croppedDataUrl } : prev));
     if (setAuthUser) {
       setAuthUser((prev) => (prev ? { ...prev, avatar_url: croppedDataUrl, photo_url: croppedDataUrl } : prev));
@@ -228,11 +237,30 @@ export default function Profile() {
     setAdjustModalOpen(false);
     setImageToAdjust(null);
     window.dispatchEvent(new CustomEvent('washek_avatar_changed', { detail: { avatarUrl: croppedDataUrl } }));
+
+    // Upload avatar to Supabase Storage and persist path to profiles table
+    try {
+      const blobRes = await fetch(croppedDataUrl);
+      const blob = await blobRes.blob();
+      const ext = (blob.type || 'image/jpeg').includes('png') ? 'png' : 'jpg';
+      const avatarFile = new File([blob], `avatar.${ext}`, { type: blob.type || 'image/jpeg' });
+      const uploaded = await supabaseApi.storage.uploadFile({
+        file: avatarFile,
+        folder: 'avatars',
+      });
+      const remoteAvatarValue = uploaded?.path || uploaded?.file_url;
+      if (remoteAvatarValue) {
+        await supabaseApi.auth.updateMe({ avatar_url: remoteAvatarValue }).catch(() => {});
+      }
+    } catch (uploadErr) {
+      console.warn('[Profile] Remote avatar upload note:', uploadErr?.message || uploadErr);
+    }
   };
 
   const handleRemoveAvatar = (e) => {
     e?.stopPropagation();
     const userKey = user?.id || user?.email || 'default';
+    const previousAvatar = user?.avatar_url;
     try {
       localStorage.setItem('washek_avatar_explicitly_removed', 'true');
       localStorage.removeItem(`washek_custom_avatar_${userKey}`);
@@ -248,9 +276,12 @@ export default function Profile() {
       console.warn('LocalStorage remove error:', err);
     }
 
+    if (previousAvatar && !String(previousAvatar).startsWith('data:') && !String(previousAvatar).startsWith('blob:')) {
+      supabaseApi.storage.deleteFile?.(previousAvatar).catch(() => {});
+    }
 
     if (user?.id) {
-      supabase.from('profiles').update({ avatar_url: null, photo_url: null }).eq('id', user.id).then(() => {}).catch(() => {});
+      supabaseApi.auth.updateMe({ avatar_url: null }).catch(() => {});
     }
 
     // Update local and auth states

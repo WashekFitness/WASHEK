@@ -229,26 +229,26 @@
   }
 
 
-  /* Explicit light mode: Athletic Luxury with Colored Light Base */
+  /* Explicit light mode: Crisp, Bright Porcelain White & Cobalt Accents */
 
   html.light {
     --background:
-      218 38% 91.5%;
+      210 33% 99%;
 
     --foreground:
-      222 52% 11%;
+      222 47% 11%;
 
     --card:
-      218 42% 96.8%;
+      0 0% 100%;
 
     --card-foreground:
-      222 52% 11%;
+      222 47% 11%;
 
     --popover:
-      218 42% 96.8%;
+      0 0% 100%;
 
     --popover-foreground:
-      222 52% 11%;
+      222 47% 11%;
 
     --primary:
       221 92% 52%;
@@ -257,19 +257,19 @@
       0 0% 100%;
 
     --secondary:
-      218 36% 87%;
+      210 35% 96.5%;
 
     --secondary-foreground:
-      222 55% 15%;
+      222 47% 14%;
 
     --muted:
-      218 32% 87%;
+      210 30% 96%;
 
     --muted-foreground:
-      219 28% 38%;
+      215 18% 43%;
 
     --accent:
-      158 86% 36%;
+      158 84% 37%;
 
     --accent-foreground:
       0 0% 100%;
@@ -278,13 +278,13 @@
       0 82% 52%;
 
     --destructive-foreground:
-      0 0% 98%;
+      0 0% 100%;
 
     --border:
-      218 32% 81%;
+      214 26% 90.5%;
 
     --input:
-      218 32% 81%;
+      214 26% 89.5%;
 
     --ring:
       221 92% 52%;
@@ -293,7 +293,7 @@
       221 92% 52%;
 
     --chart-2:
-      158 86% 36%;
+      158 84% 37%;
 
     --chart-3:
       270 75% 55%;
@@ -305,10 +305,10 @@
       0 82% 52%;
 
     --sidebar-background:
-      218 40% 94%;
+      0 0% 100%;
 
     --sidebar-foreground:
-      222 52% 11%;
+      222 47% 11%;
 
     --sidebar-primary:
       221 92% 52%;
@@ -317,13 +317,13 @@
       0 0% 100%;
 
     --sidebar-accent:
-      218 34% 88%;
+      214 45% 96.5%;
 
     --sidebar-accent-foreground:
-      222 52% 11%;
+      222 47% 11%;
 
     --sidebar-border:
-      218 32% 81%;
+      214 26% 91%;
 
     --sidebar-ring:
       221 92% 52%;
@@ -425,41 +425,39 @@
   }
 
   html.light body {
-    background-color: hsl(var(--background));
+    background-color: hsl(210 33% 99%);
     background-image:
-      radial-gradient(ellipse 120% 65% at 50% -12%, hsl(221 92% 56% / 0.22), transparent 70%),
-      radial-gradient(ellipse 95% 55% at 98% 18%, hsl(158 86% 40% / 0.16), transparent 60%),
-      radial-gradient(ellipse 90% 60% at 2% 65%, hsl(221 88% 54% / 0.15), transparent 55%),
-      radial-gradient(ellipse 80% 50% at 85% 85%, hsl(268 85% 62% / 0.11), transparent 50%),
-      radial-gradient(ellipse 70% 45% at 20% 95%, hsl(38 95% 54% / 0.11), transparent 48%);
+      radial-gradient(ellipse 110% 55% at 50% -10%, hsl(217 100% 62% / 0.06), transparent 65%),
+      radial-gradient(ellipse 80% 45% at 96% 12%, hsl(158 86% 48% / 0.04), transparent 55%),
+      radial-gradient(ellipse 75% 45% at 4% 75%, hsl(221 92% 60% / 0.04), transparent 55%);
     background-attachment: fixed;
   }
 
   html.light .bg-card {
-    background-image: linear-gradient(180deg, hsl(0 0% 100% / 0.96) 0%, hsl(218 45% 96.5% / 0.96) 100%);
-    border-color: hsl(218 36% 82% / 0.9);
+    background-color: #ffffff;
+    background-image: linear-gradient(180deg, #ffffff 0%, hsl(210 40% 99.4%) 100%);
+    border-color: hsl(214 28% 90%);
     box-shadow:
-      0 8px 30px -6px rgba(30, 58, 138, 0.10),
-      0 2px 6px -1px rgba(15, 23, 42, 0.05),
-      inset 0 1px 0 rgba(255, 255, 255, 0.95);
+      0 6px 24px -6px rgba(15, 23, 42, 0.05),
+      0 1px 3px rgba(15, 23, 42, 0.03);
   }
 
   html.light aside {
-    background: linear-gradient(180deg, hsl(218 42% 96%) 0%, hsl(218 38% 92.5%) 100%);
-    border-right-color: hsl(218 34% 81%);
-    box-shadow: 4px 0 24px rgba(30, 58, 138, 0.06);
+    background: linear-gradient(180deg, #ffffff 0%, hsl(210 35% 98.8%) 100%);
+    border-right-color: hsl(214 26% 90%);
+    box-shadow: 4px 0 20px rgba(15, 23, 42, 0.03);
   }
 
   html.light nav.fixed.bottom-0 {
-    background: hsl(0 0% 100% / 0.92);
-    border-top-color: hsl(218 34% 81%);
-    box-shadow: 0 -8px 32px rgba(30, 58, 138, 0.10);
+    background: hsl(0 0% 100% / 0.96);
+    border-top-color: hsl(214 26% 90%);
+    box-shadow: 0 -4px 20px rgba(15, 23, 42, 0.05);
   }
 
   html.light header.fixed.top-0 {
-    background: hsl(0 0% 100% / 0.92);
-    border-bottom-color: hsl(218 34% 81%);
-    box-shadow: 0 4px 20px rgba(30, 58, 138, 0.07);
+    background: hsl(0 0% 100% / 0.96);
+    border-bottom-color: hsl(214 26% 90%);
+    box-shadow: 0 2px 14px rgba(15, 23, 42, 0.04);
   }
 
 
@@ -956,12 +954,11 @@ html.dark .glass-card {
 
 /* Luminous Cyber Athletics Surfaces */
 .card-luminous {
-  background: hsl(var(--card) / 0.95);
-  border: 1px solid hsl(var(--border) / 0.9);
+  background: #ffffff;
+  border: 1px solid hsl(214 28% 90%);
   box-shadow:
-    0 10px 35px -5px rgba(0, 0, 0, 0.35),
-    0 0 35px -8px rgba(37, 99, 235, 0.18),
-    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    0 6px 24px -6px rgba(15, 23, 42, 0.06),
+    0 1px 3px rgba(15, 23, 42, 0.03);
 }
 
 html.dark .card-luminous {
@@ -974,6 +971,13 @@ html.dark .card-luminous {
 }
 
 .card-luminous:hover {
+  border-color: hsl(var(--primary) / 0.35);
+  box-shadow:
+    0 10px 28px -6px rgba(37, 99, 235, 0.10),
+    0 2px 6px rgba(15, 23, 42, 0.04);
+}
+
+html.dark .card-luminous:hover {
   border-color: hsl(var(--primary) / 0.45);
   box-shadow:
     0 20px 50px -6px rgba(0, 0, 0, 0.7),

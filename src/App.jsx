@@ -392,8 +392,18 @@ function SubscriptionWatcher() {
 }
 
 function AuthenticatedApp() {
-  const { isLoadingAuth, isAuthenticated } = useAuth();
+  const { isLoadingAuth, isAuthenticated, signupOnboardingPending } = useAuth();
   const location = useLocation();
+  const isCheckoutOrReturnRoute =
+    location.pathname === '/subscription-return' ||
+    location.pathname === '/subscription/return' ||
+    location.pathname === '/subscription-success' ||
+    location.pathname === '/checkout/success' ||
+    location.pathname === '/checkout/return' ||
+    location.pathname === '/success';
+  const isOnboardingRequired = Boolean(
+    isAuthenticated && signupOnboardingPending && !isCheckoutOrReturnRoute
+  );
 
   if (isLoadingAuth && !isAuthenticated) {
     return <PageLoader />;
@@ -403,12 +413,7 @@ function AuthenticatedApp() {
     !isAuthenticated &&
     location.pathname !== '/login' &&
     location.pathname !== '/reset-password' &&
-    location.pathname !== '/subscription-return' &&
-    location.pathname !== '/subscription/return' &&
-    location.pathname !== '/subscription-success' &&
-    location.pathname !== '/checkout/success' &&
-    location.pathname !== '/checkout/return' &&
-    location.pathname !== '/success' &&
+    !isCheckoutOrReturnRoute &&
     location.pathname !== '/welcome' &&
     location.pathname !== '/terms' &&
     location.pathname !== '/privacy'
@@ -420,17 +425,26 @@ function AuthenticatedApp() {
     isAuthenticated &&
     location.pathname === '/login'
   ) {
-    return <Navigate to="/" replace />;
+    return <Navigate to={isOnboardingRequired ? '/onboarding' : '/'} replace />;
+  }
+
+  if (
+    isOnboardingRequired &&
+    location.pathname !== '/onboarding' &&
+    location.pathname !== '/terms' &&
+    location.pathname !== '/privacy'
+  ) {
+    return <Navigate to="/onboarding" replace />;
   }
 
   return (
     <>
       <OfflineIndicator />
       <SubscriptionWatcher />
-      {isAuthenticated && <ProfileLanguageSync />}
-      {isAuthenticated && <GlobalMidnightWatcher />}
-      {isAuthenticated && <ProgramWeekBootstrap />}
-      {isAuthenticated && <QuickStartTutorialModal />}
+      {isAuthenticated && !isOnboardingRequired && <ProfileLanguageSync />}
+      {isAuthenticated && !isOnboardingRequired && <GlobalMidnightWatcher />}
+      {isAuthenticated && !isOnboardingRequired && <ProgramWeekBootstrap />}
+      {isAuthenticated && !isOnboardingRequired && <QuickStartTutorialModal />}
 
       <ErrorBoundary>
         <Suspense fallback={<PageLoader />}>

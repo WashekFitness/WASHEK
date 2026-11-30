@@ -7,6 +7,7 @@ import {
   refreshSupabaseSessionLocked,
 } from '@/lib/supabase';
 import { getUserTimeZone, getCurrentMonthKey } from '@/lib/dateUtils';
+import { queryClientInstance } from '@/lib/query-client';
 import { syncQuotaAcrossApp, getCachedMessageStats } from '@/lib/messageLimit';
 import { isLogo } from '@/lib/avatarUtils';
 import {
@@ -118,6 +119,66 @@ export function isUserMarkedOnboarded(userId, email) {
     // ignore parse error
   }
   return false;
+}
+
+export function clearUserOnboardedMark(userId, email) {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    const raw = localStorage.getItem(ONBOARDED_ACCOUNTS_KEY);
+    if (!raw) return;
+    const map = JSON.parse(raw);
+    if (userId) delete map[`id:${String(userId).trim()}`];
+    if (email) delete map[`email:${String(email).trim().toLowerCase()}`];
+    localStorage.setItem(ONBOARDED_ACCOUNTS_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage write error
+  }
+}
+
+const SIGNUP_ONBOARDING_PENDING_KEY = 'washek_signup_onboarding_pending';
+
+export function setSignupOnboardingPending(userId, email) {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(
+      SIGNUP_ONBOARDING_PENDING_KEY,
+      JSON.stringify({
+        pending: true,
+        userId: userId ? String(userId).trim() : null,
+        email: email ? String(email).trim().toLowerCase() : null,
+        ts: Date.now(),
+      })
+    );
+  } catch {
+    // ignore storage write error
+  }
+}
+
+export function clearSignupOnboardingPending() {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.removeItem(SIGNUP_ONBOARDING_PENDING_KEY);
+  } catch {
+    // ignore storage remove error
+  }
+}
+
+export function isSignupOnboardingPending(user = null) {
+  if (typeof localStorage === 'undefined') return false;
+  try {
+    const raw = localStorage.getItem(SIGNUP_ONBOARDING_PENDING_KEY);
+    if (!raw) return false;
+    const parsed = JSON.parse(raw);
+    if (!parsed?.pending) return false;
+    if (!user) return true;
+    const userEmail = user?.email ? String(user.email).trim().toLowerCase() : '';
+    const userId = user?.id ? String(user.id).trim() : '';
+    if (parsed.email && userEmail && parsed.email !== userEmail) return false;
+    if (parsed.userId && userId && parsed.userId !== userId && !userEmail) return false;
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /*
@@ -300,6 +361,7 @@ function normalizeUser(authUser, profile = {}) {
     id: authUser.id,
     email: authUser.email,
     role: safeProfile.role || authUser.user_metadata?.role || 'user',
+    onboarded: safeProfile.onboarded ?? false,
     subscription_plan: safeProfile.subscription_plan || safeProfile.plan || 'free',
     subscription_status: safeProfile.subscription_status || 'inactive',
     avatar_url: cleansedAvatar,
@@ -328,6 +390,83 @@ const PAID_BG_VERIFY_TTL_MS = 60000;
 export function invalidateCurrentUserCache() {
   lastMeFetchedAt = 0;
   lastMeResult = null;
+}
+
+export function resetClientAccountState() {
+  if (typeof localStorage !== 'undefined') {
+    try {
+      const exactKeys = new Set([
+        'washek_active_program',
+        'washek_active_meal',
+        'washek_workout_logs',
+        'washek_nutrition_entries',
+        'washek_saved_meals',
+        'washek_permanent_saved_meals',
+        'washek_deleted_saved_meal_ids',
+        'washek_food_memory',
+        'washek_last_program_generated_at',
+        'washek_collapsed_photo_analyses',
+        'washek_avatar_explicitly_removed',
+        'washek_custom_avatar',
+        'washek_subscription_plan',
+        'washek_subscription_status',
+        'washek_subscription_grace_until',
+        'washek_subscription_cancelled_at',
+        'washek_just_canceled',
+        'washek_has_used_trial',
+        'washek_redirect_upgrade_receipt',
+        'washek_recent_upgrade',
+        'washek_pending_checkout_plan',
+        'washek_pending_checkout_session_id',
+        'washek_pending_checkout_started_at',
+        'washek_subscription_success_event',
+        'washek_quick_start_pending',
+        'washek_quick_start_ready',
+        'washek_quick_start_completed',
+        'washek_signup_onboarding_pending',
+        'washek_user',
+        'washek_auth_token',
+        'washek_refresh_token',
+        'washek_srv_session',
+      ]);
+      const prefixKeys = [
+        'washek_entity_',
+        'washek_kael_messages_',
+        'washek_kael_active_chat_',
+        'washek_kael_chats_',
+        'washek_kael_deleted_chats_',
+        'washek_kael_quota',
+        'washek_cached_',
+        'washek_custom_avatar_',
+        'washek_prog_',
+        'washek_programs_list_',
+        'washek_logs_',
+        'washek_last_workout_',
+        'washek_streak_',
+        'washek_stats_',
+        'washek_nutrition_',
+        'washek_saved_meals_',
+        'washek_photo_',
+      ];
+      const keysToRemove = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (!k) continue;
+        if (exactKeys.has(k) || prefixKeys.some((prefix) => k.startsWith(prefix))) {
+          keysToRemove.push(k);
+        }
+      }
+      keysToRemove.forEach((k) => localStorage.removeItem(k));
+    } catch {
+      // ignore
+    }
+  }
+  try {
+    queryClientInstance.clear();
+  } catch {
+    // ignore
+  }
+  invalidateCurrentUserCache();
 }
 
 if (typeof window !== 'undefined') {
@@ -479,6 +618,7 @@ async function currentUser(forceFresh = false) {
             user.email ||
             'Athlete',
           role: user.user_metadata?.role || 'athlete',
+          onboarded: storedMatchesUser && storedProfile?.onboarded !== undefined ? storedProfile.onboarded : false,
           training_type: user.user_metadata?.training_type || 'calisthenics',
           fitness_level: user.user_metadata?.fitness_level || 'intermediate',
           subscription_plan: storedMatchesUser && storedProfile?.subscription_plan ? storedProfile.subscription_plan : 'free',
@@ -671,11 +811,16 @@ async function currentUser(forceFresh = false) {
     if (normalized.onboarded === true) {
       markUserOnboarded(user.id, user.email);
     } else {
+      const expectedUuid = ensureValidUuid(user.id);
+      const localProgramsForUser = getLocalEntityRecords('workout_programs', expectedUuid);
+      const cachedProgramsForUser = getCachedProgramsList(user.email || user.id).filter(
+        (prog) => !prog?.user_id || ensureValidUuid(prog.user_id) === expectedUuid
+      );
       let hasExistingHistory =
         isUserMarkedOnboarded(user.id, user.email) ||
         Boolean(normalized.active_program_id || normalized.last_program_generated_at) ||
-        getLocalEntityRecords('workout_programs', user.id).length > 0 ||
-        getCachedProgramsList(user.email || user.id).length > 0;
+        localProgramsForUser.length > 0 ||
+        cachedProgramsForUser.length > 0;
 
       if (!hasExistingHistory && user.id && !isLocalVault) {
         try {
@@ -818,12 +963,14 @@ function getLocalEntityRecords(table, userId) {
   if (typeof localStorage === 'undefined') return [];
   const results = [];
   const seen = new Set();
-  const keys = [
-    getEntityStorageKey(table, userId),
-    getEntityStorageKey(table, 'guest'),
-    getEntityStorageKey(table, 'athlete'),
-    `washek_entity_${table}_all`,
-  ];
+  const expectedUuid = userId ? ensureValidUuid(userId) : null;
+  const keys = userId
+    ? [getEntityStorageKey(table, userId)]
+    : [
+        getEntityStorageKey(table, 'guest'),
+        getEntityStorageKey(table, 'athlete'),
+        `washek_entity_${table}_all`,
+      ];
 
   for (const key of keys) {
     try {
@@ -833,6 +980,9 @@ function getLocalEntityRecords(table, userId) {
         if (Array.isArray(parsed)) {
           for (const item of parsed) {
             if (item && item.id && !seen.has(item.id)) {
+              if (expectedUuid && item.user_id && ensureValidUuid(item.user_id) !== expectedUuid) {
+                continue;
+              }
               seen.add(item.id);
               results.push(item);
             }
@@ -940,17 +1090,30 @@ function saveLocalEntityRecord(table, userId, record) {
 
 function removeLocalEntityRecord(table, userId, recordId) {
   if (typeof localStorage === 'undefined' || !recordId) return;
-  const keys = [
+  const idStr = String(recordId);
+  const keys = new Set([
     getEntityStorageKey(table, userId),
     getEntityStorageKey(table, 'guest'),
     getEntityStorageKey(table, 'athlete'),
     `washek_entity_${table}_all`,
-  ];
+  ]);
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(`washek_entity_${table}_`)) {
+        keys.add(k);
+      }
+    }
+  } catch {
+    // ignore key enumeration errors
+  }
   for (const key of keys) {
     try {
       const existing = JSON.parse(localStorage.getItem(key) || '[]');
-      const filtered = existing.filter((item) => item?.id !== recordId);
-      writeCompactLocalArray(key, filtered, table);
+      if (Array.isArray(existing)) {
+        const filtered = existing.filter((item) => item && String(item.id) !== idStr);
+        writeCompactLocalArray(key, filtered, table);
+      }
     } catch (_err) {
       // Ignore
     }
@@ -1138,6 +1301,89 @@ async function ensureSupabaseSessionReady() {
   return null;
 }
 
+const SERVER_SYNC_TABLES = new Set(['progress_photos', 'form_analyses', 'saved_meals', 'profiles']);
+
+async function getAuthenticatedServerHeaders(extra = {}) {
+  let token = '';
+  let srvTok = '';
+  try {
+    token = (typeof localStorage !== 'undefined' ? localStorage.getItem('washek_auth_token') : '') || '';
+    srvTok = (typeof localStorage !== 'undefined' ? localStorage.getItem('washek_srv_session') : '') || '';
+  } catch {
+    // ignore storage errors
+  }
+  if (!token || isVaultTokenString(token)) {
+    try {
+      const { data } = await supabase.auth.getSession();
+      if (data?.session?.access_token) {
+        token = data.session.access_token;
+      }
+    } catch {
+      // ignore session check
+    }
+  }
+  return {
+    'Content-Type': 'application/json',
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    ...(srvTok ? { 'x-washek-server-session': srvTok } : {}),
+    ...extra,
+  };
+}
+
+function fileToDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    try {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        if (typeof reader.result === 'string' && reader.result.startsWith('data:')) {
+          resolve(reader.result);
+        } else {
+          reject(new Error('Could not read file as data URL.'));
+        }
+      };
+      reader.onerror = () => reject(new Error('Failed to read upload file.'));
+      reader.readAsDataURL(file);
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
+async function callServerEntitySync(table, operation, { id, payload, limit } = {}) {
+  if (!SERVER_SYNC_TABLES.has(table)) return null;
+  try {
+    let storedUserId = null;
+    try {
+      const raw = typeof localStorage !== 'undefined' ? localStorage.getItem('washek_user') : null;
+      const parsed = raw ? JSON.parse(raw) : null;
+      storedUserId = parsed?.id || null;
+    } catch {
+      // ignore
+    }
+    const headers = await getAuthenticatedServerHeaders();
+    const res = await fetch('/api/entity/sync', {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+      body: JSON.stringify({
+        table,
+        operation,
+        id,
+        payload,
+        limit,
+        userId: storedUserId,
+      }),
+    });
+    const json = await res.json().catch(() => null);
+    if (res.ok && json?.success) {
+      return json;
+    }
+  } catch (err) {
+    console.debug(`[supabaseApi] /api/entity/sync fallback note (${table}.${operation}):`, err?.message || err);
+  }
+  return null;
+}
+
 function entity(table) {
   return {
     async list(sort = '-created_at', limit = 100) {
@@ -1169,6 +1415,7 @@ function entity(table) {
       }
 
       let remoteRecords = [];
+      let directRemoteFetched = false;
 
       if (!user?._isLocalVault) {
         try {
@@ -1188,10 +1435,19 @@ function entity(table) {
           const { data, error } = await q;
           if (!error && Array.isArray(data)) {
             remoteRecords = data;
+            directRemoteFetched = true;
             remoteRecords.forEach((item) => saveLocalEntityRecord(table, validUserId, item));
           }
         } catch (_dbErr) {
-          // Fallback to local and Firestore
+          // Fallback to local and server sync
+        }
+      }
+
+      if (!directRemoteFetched && SERVER_SYNC_TABLES.has(table)) {
+        const synced = await callServerEntitySync(table, 'list', { limit });
+        if (synced && Array.isArray(synced.data)) {
+          remoteRecords = synced.data;
+          remoteRecords.forEach((item) => saveLocalEntityRecord(table, validUserId, item));
         }
       }
 
@@ -1293,6 +1549,7 @@ function entity(table) {
       });
 
       let remoteRecords = [];
+      let directRemoteFetched = false;
       if (!user?._isLocalVault) {
         try {
           const activeSession = await ensureSupabaseSessionReady();
@@ -1307,10 +1564,34 @@ function entity(table) {
           const { data, error } = await q;
           if (!error && Array.isArray(data)) {
             remoteRecords = data;
+            directRemoteFetched = true;
             remoteRecords.forEach((item) => saveLocalEntityRecord(table, validUserId, item));
           }
         } catch (_dbErr) {
           // Supabase error fallback
+        }
+      }
+
+      if (!directRemoteFetched && SERVER_SYNC_TABLES.has(table)) {
+        const synced = await callServerEntitySync(table, 'list', { limit });
+        if (synced && Array.isArray(synced.data)) {
+          remoteRecords = synced.data.filter((item) => {
+            for (const [key, value] of Object.entries(filters || {})) {
+              if (value === undefined || value === null || key === 'created_by') continue;
+              if (key === 'date') {
+                const itemDate = item.date || item.created_date || (typeof item.created_at === 'string' ? item.created_at.slice(0, 10) : null);
+                if (itemDate !== value) return false;
+                continue;
+              }
+              if (Array.isArray(value)) {
+                if (!value.includes(item[key])) return false;
+              } else if (item[key] !== value) {
+                return false;
+              }
+            }
+            return true;
+          });
+          remoteRecords.forEach((item) => saveLocalEntityRecord(table, validUserId, item));
         }
       }
 
@@ -1459,42 +1740,64 @@ function entity(table) {
       // 3. Persist to Firestore (await to ensure consistency)
       await syncToFirestore(table, row, 'set');
 
-      // 4. Attempt Supabase insert with schema-safe columns and automatic unknown-column retry
+      // 4. Attempt Supabase insert with schema-safe columns and automatic unknown-column retry,
+      //    with verified backend /api/entity/sync fallback if client session is unavailable or vault-bridged.
+      let directInserted = false;
+      let candidatePayload = sanitizeForSupabase(table, {
+        ...row,
+        ...(validUserId ? { user_id: validUserId } : {}),
+      });
+
       if (!user?._isLocalVault) {
         try {
           const activeSession = await ensureSupabaseSessionReady();
           const authUid = activeSession?.user?.id || validUserId;
-          let candidatePayload = sanitizeForSupabase(table, {
+          candidatePayload = sanitizeForSupabase(table, {
             ...row,
             ...(authUid ? { user_id: authUid } : {}),
           });
 
-          for (let attempt = 0; attempt < 6; attempt++) {
-            const { data, error } = await supabase
-              .from(table)
-              .insert(candidatePayload)
-              .select()
-              .single();
-            if (!error && data) {
-              const merged = { ...row, ...data };
-              if (table === 'progress_photos') {
-                await storePhotoRecord(merged);
+          if (activeSession?.user?.id) {
+            for (let attempt = 0; attempt < 6; attempt++) {
+              const { data, error } = await supabase
+                .from(table)
+                .insert(candidatePayload)
+                .select()
+                .single();
+              if (!error && data) {
+                directInserted = true;
+                const merged = { ...row, ...data };
+                if (table === 'progress_photos') {
+                  await storePhotoRecord(merged);
+                }
+                saveLocalEntityRecord(table, validUserId, merged);
+                return merged;
               }
-              saveLocalEntityRecord(table, validUserId, merged);
-              return merged;
-            }
-            if (error) {
-              const unknownCol = extractUnknownColumnName(error);
-              if (unknownCol && unknownCol in candidatePayload) {
-                delete candidatePayload[unknownCol];
-                continue;
+              if (error) {
+                const unknownCol = extractUnknownColumnName(error);
+                if (unknownCol && unknownCol in candidatePayload) {
+                  delete candidatePayload[unknownCol];
+                  continue;
+                }
+                console.warn(`[supabaseApi] Supabase insert note on ${table}:`, error.message);
+                break;
               }
-              console.warn(`[supabaseApi] Supabase insert note on ${table}:`, error.message);
-              break;
             }
           }
         } catch (err) {
           console.warn(`[supabaseApi] Supabase insert network note on ${table}:`, err?.message || err);
+        }
+      }
+
+      if (!directInserted && SERVER_SYNC_TABLES.has(table)) {
+        const synced = await callServerEntitySync(table, 'insert', { payload: candidatePayload });
+        if (synced?.data) {
+          const merged = { ...row, ...synced.data };
+          if (table === 'progress_photos') {
+            await storePhotoRecord(merged);
+          }
+          saveLocalEntityRecord(table, validUserId, merged);
+          return merged;
         }
       }
 
@@ -1574,42 +1877,59 @@ function entity(table) {
       // 2. Update in Firestore with merge (awaited so immediate invalidations read the fresh state)
       await syncToFirestore(table, row, 'set');
 
-      // 3. Attempt Supabase update with schema-safe columns
+      // 3. Attempt Supabase update with schema-safe columns and verified backend fallback
+      let directUpdated = false;
+      let cleanForDb = sanitizeForSupabase(table, row);
+      delete cleanForDb.id;
+      delete cleanForDb.user_id;
+
       if (!user?._isLocalVault) {
         try {
-          await ensureSupabaseSessionReady();
-          let cleanForDb = sanitizeForSupabase(table, row);
-          delete cleanForDb.id;
-          delete cleanForDb.user_id;
+          const activeSession = await ensureSupabaseSessionReady();
+          const queryUserId = activeSession?.user?.id || validUserId;
 
-          for (let attempt = 0; attempt < 6; attempt++) {
-            const { data, error } = await supabase
-              .from(table)
-              .update(cleanForDb)
-              .eq('id', id)
-              .select()
-              .maybeSingle();
-            if (!error && data) {
-              const merged = { ...row, ...data };
-              if (table === 'progress_photos') {
-                await storePhotoRecord(merged);
+          if (activeSession?.user?.id) {
+            for (let attempt = 0; attempt < 6; attempt++) {
+              let q = supabase.from(table).update(cleanForDb).eq('id', id);
+              if (queryUserId) {
+                q = q.eq('user_id', queryUserId);
               }
-              saveLocalEntityRecord(table, validUserId, merged);
-              return merged;
-            }
-            if (error) {
-              const unknownCol = extractUnknownColumnName(error);
-              if (unknownCol && unknownCol in cleanForDb) {
-                delete cleanForDb[unknownCol];
-                continue;
+              const { data, error } = await q.select().maybeSingle();
+              if (!error && data) {
+                directUpdated = true;
+                const merged = { ...row, ...data };
+                if (table === 'progress_photos') {
+                  await storePhotoRecord(merged);
+                }
+                saveLocalEntityRecord(table, validUserId, merged);
+                return merged;
               }
-              console.warn(`[supabaseApi] Supabase update note on ${table}:`, error.message);
+              if (error) {
+                const unknownCol = extractUnknownColumnName(error);
+                if (unknownCol && unknownCol in cleanForDb) {
+                  delete cleanForDb[unknownCol];
+                  continue;
+                }
+                console.warn(`[supabaseApi] Supabase update note on ${table}:`, error.message);
+                break;
+              }
               break;
             }
-            break;
           }
         } catch (err) {
           console.warn(`[supabaseApi] Supabase update note on ${table}:`, err?.message || err);
+        }
+      }
+
+      if (!directUpdated && SERVER_SYNC_TABLES.has(table)) {
+        const synced = await callServerEntitySync(table, 'update', { id, payload: cleanForDb });
+        if (synced?.data) {
+          const merged = { ...row, ...synced.data };
+          if (table === 'progress_photos') {
+            await storePhotoRecord(merged);
+          }
+          saveLocalEntityRecord(table, validUserId, merged);
+          return merged;
         }
       }
 
@@ -1635,19 +1955,29 @@ function entity(table) {
       // 2. Remove from Firestore
       await syncToFirestore(table, { id }, 'delete');
 
-      // 3. Attempt Supabase delete
+      // 3. Attempt Supabase delete + verified backend fallback
+      let directDeleted = false;
       if (!user?._isLocalVault) {
         try {
           const activeSession = await ensureSupabaseSessionReady();
           const queryUserId = activeSession?.user?.id || validUserId;
-          let q = supabase.from(table).delete().eq('id', id);
-          if (queryUserId) {
-            q = q.eq('user_id', queryUserId);
+          if (activeSession?.user?.id) {
+            let q = supabase.from(table).delete().eq('id', id);
+            if (queryUserId) {
+              q = q.eq('user_id', queryUserId);
+            }
+            const { error } = await q;
+            if (!error) {
+              directDeleted = true;
+            }
           }
-          await q;
         } catch (err) {
           console.warn(`[supabaseApi] Supabase delete note on ${table}:`, err?.message || err);
         }
+      }
+
+      if (!directDeleted && SERVER_SYNC_TABLES.has(table)) {
+        await callServerEntitySync(table, 'delete', { id });
       }
 
       return true;
@@ -1714,21 +2044,44 @@ async function createSignedUrl(value, expiresIn = 3600) {
   );
   let lastErr = null;
 
-  for (const bucket of bucketsToTry) {
-    try {
-      // Clean path if it accidentally includes bucket prefix
-      let clean = path;
-      if (clean.startsWith(`${bucket}/`)) {
-        clean = clean.slice(bucket.length + 1);
+  try {
+    const activeSession = await ensureSupabaseSessionReady();
+    if (activeSession?.user?.id) {
+      for (const bucket of bucketsToTry) {
+        try {
+          let clean = path;
+          if (clean.startsWith(`${bucket}/`)) {
+            clean = clean.slice(bucket.length + 1);
+          }
+          const { data, error } = await supabase.storage.from(bucket).createSignedUrl(clean, expiresIn);
+          if (!error && data?.signedUrl) {
+            return data.signedUrl;
+          }
+          if (error) lastErr = error;
+        } catch (err) {
+          lastErr = err;
+        }
       }
-      const { data, error } = await supabase.storage.from(bucket).createSignedUrl(clean, expiresIn);
-      if (!error && data?.signedUrl) {
-        return data.signedUrl;
-      }
-      if (error) lastErr = error;
-    } catch (err) {
-      lastErr = err;
     }
+  } catch {
+    // ignore client session check and try backend signer below
+  }
+
+  // Fallback: verified server route handles vault sessions and service-role signing
+  try {
+    const headers = await getAuthenticatedServerHeaders();
+    const res = await fetch('/api/storage/signed-url', {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+      body: JSON.stringify({ path, expiresIn }),
+    });
+    const json = await res.json().catch(() => null);
+    if (res.ok && json?.signedUrl) {
+      return json.signedUrl;
+    }
+  } catch (srvErr) {
+    lastErr = srvErr;
   }
 
   // Fallback: public URL across primary buckets
@@ -1748,7 +2101,7 @@ async function createSignedUrl(value, expiresIn = 3600) {
   }
 
   if (lastErr) throw errorFrom(lastErr, 'Unable to create a secure media URL.');
-  return `https://edvvwnaxmjuvwnxineph.supabase.co/storage/v1/object/public/${MEDIA_BUCKET}/${path.replace(/^\/+/, '')}`;
+  return `${supabaseUrl.replace(/\/+$/, '')}/storage/v1/object/public/${MEDIA_BUCKET}/${path.replace(/^\/+/, '')}`;
 }
 
 async function createSignedUrls(values = [], expiresIn = 3600) {
@@ -1785,14 +2138,12 @@ async function resolveMediaUrl(value, expiresIn = 3600) {
   }
 
   try {
-    await ensureSupabaseSessionReady();
     return await createSignedUrl(path, expiresIn);
   } catch (err) {
     console.debug('[Storage] Signed URL fallback for path:', path, err?.message || err);
-    // If raw was a full URL and signing failed, return raw
     if (raw.startsWith('http://') || raw.startsWith('https://')) return raw;
     const clean = path.replace(/^\/+/, '');
-    return `https://edvvwnaxmjuvwnxineph.supabase.co/storage/v1/object/public/${MEDIA_BUCKET}/${clean}`;
+    return `${supabaseUrl.replace(/\/+$/, '')}/storage/v1/object/public/${MEDIA_BUCKET}/${clean}`;
   }
 }
 
@@ -1802,12 +2153,8 @@ async function uploadFile(input, folder = 'uploads') {
   if (!file) throw new Error('No file was provided.');
 
   const user = await requireUser();
-  if (user?._isLocalVault) {
-    throw new Error('Remote storage upload skipped for local session.');
-  }
-
-  const activeSession = await ensureSupabaseSessionReady();
-  const ownerId = activeSession?.user?.id || user.id;
+  const activeSession = user?._isLocalVault ? null : await ensureSupabaseSessionReady();
+  const ownerId = activeSession?.user?.id || ensureValidUuid(user?.id) || user?.id || 'athlete';
   const safeName = String(file.name || 'upload').replace(/[^a-zA-Z0-9._-]/g, '_');
   const path = `${ownerId}/${actualFolder}/${crypto.randomUUID()}-${safeName}`;
 
@@ -1818,25 +2165,60 @@ async function uploadFile(input, folder = 'uploads') {
   let uploadErr = null;
   let uploadedBucket = null;
 
-  for (const bucket of bucketsToTry) {
+  // 1. Direct browser upload when an active Supabase auth session matches
+  if (!user?._isLocalVault && activeSession?.user?.id) {
+    for (const bucket of bucketsToTry) {
+      try {
+        const { error } = await supabase.storage.from(bucket).upload(path, file, {
+          upsert: false,
+          contentType: file.type || 'application/octet-stream',
+        });
+        if (!error) {
+          uploadedBucket = bucket;
+          uploadErr = null;
+          break;
+        }
+        uploadErr = error;
+        const msg = String(error.message || '').toLowerCase();
+        if (!msg.includes('bucket') && !msg.includes('not found') && error.statusCode !== '404' && error.status !== 404) {
+          break;
+        }
+      } catch (err) {
+        uploadErr = err;
+      }
+    }
+  }
+
+  // 2. Reliable backend proxy upload (handles vault sessions, expired JWTs, and auto-provisions bucket)
+  if (!uploadedBucket) {
     try {
-      const { error } = await supabase.storage.from(bucket).upload(path, file, {
-        upsert: false,
-        contentType: file.type || 'application/octet-stream',
+      const fileDataUrl = await fileToDataUrl(file);
+      const headers = await getAuthenticatedServerHeaders();
+      const res = await fetch('/api/storage/upload', {
+        method: 'POST',
+        credentials: 'include',
+        headers,
+        body: JSON.stringify({
+          fileDataUrl,
+          fileName: safeName,
+          contentType: file.type || 'application/octet-stream',
+          folder: actualFolder,
+          userId: user?.id || ownerId,
+        }),
       });
-      if (!error) {
-        uploadedBucket = bucket;
-        uploadErr = null;
-        break;
+      const json = await res.json().catch(() => null);
+      if (res.ok && json?.success && json?.path) {
+        return {
+          file_url: json.file_url || null,
+          path: json.path,
+          bucket: json.bucket || MEDIA_BUCKET,
+        };
       }
-      uploadErr = error;
-      const msg = String(error.message || '').toLowerCase();
-      // Only retry next bucket if this bucket does not exist
-      if (!msg.includes('bucket') && !msg.includes('not found') && error.statusCode !== '404' && error.status !== 404) {
-        break;
+      if (json?.error) {
+        uploadErr = new Error(json.error);
       }
-    } catch (err) {
-      uploadErr = err;
+    } catch (srvErr) {
+      uploadErr = uploadErr || srvErr;
     }
   }
 
@@ -1867,18 +2249,40 @@ async function deleteFile(value) {
     new Set([MEDIA_BUCKET, 'user-media', 'washek-media', 'media'].filter(Boolean))
   );
 
-  for (const bucket of bucketsToTry) {
-    try {
-      let clean = path;
-      if (clean.startsWith(`${bucket}/`)) {
-        clean = clean.slice(bucket.length + 1);
+  try {
+    const activeSession = await ensureSupabaseSessionReady();
+    if (activeSession?.user?.id) {
+      for (const bucket of bucketsToTry) {
+        try {
+          let clean = path;
+          if (clean.startsWith(`${bucket}/`)) {
+            clean = clean.slice(bucket.length + 1);
+          }
+          const { error } = await supabase.storage.from(bucket).remove([clean]);
+          if (!error) return true;
+        } catch {
+          // try next bucket
+        }
       }
-      const { error } = await supabase.storage.from(bucket).remove([clean]);
-      if (!error) return true;
-    } catch {
-      // try next bucket
     }
+  } catch {
+    // fall through to server delete
   }
+
+  try {
+    const headers = await getAuthenticatedServerHeaders();
+    const res = await fetch('/api/storage/delete', {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+      body: JSON.stringify({ path }),
+    });
+    const json = await res.json().catch(() => null);
+    if (res.ok && json?.success) return true;
+  } catch {
+    // ignore server delete error
+  }
+
   return false;
 }
 
@@ -2723,10 +3127,55 @@ export const supabaseApi = {
       delete safePatch.subscription_cancelled_at;
       delete safePatch.subscription_updated_at;
 
-      const { data, error } = await supabase.from('profiles').update(safePatch).eq('id', user.id).select().single();
-      if (error) throw errorFrom(error, 'Unable to update your profile.');
-      if (!data) throw new Error('Your profile could not be found.');
-      const updatedUser = normalizeUser(user, data);
+      let data = null;
+      let directErr = null;
+      if (!user?._isLocalVault) {
+        const activeSession = await ensureSupabaseSessionReady();
+        if (activeSession?.user?.id) {
+          let attemptPatch = { ...safePatch };
+          for (let attempt = 0; attempt < 6; attempt++) {
+            const res = await supabase
+              .from('profiles')
+              .update(attemptPatch)
+              .eq('id', activeSession.user.id)
+              .select()
+              .maybeSingle();
+            if (!res.error) {
+              data = res.data;
+              directErr = null;
+              break;
+            }
+            const unknownCol = extractUnknownColumnName(res.error);
+            if (unknownCol && unknownCol in attemptPatch) {
+              delete attemptPatch[unknownCol];
+              continue;
+            }
+            directErr = res.error;
+            break;
+          }
+        }
+      }
+
+      if (!data) {
+        const synced = await callServerEntitySync('profiles', 'update', {
+          id: user.id,
+          payload: safePatch,
+        });
+        if (synced?.data) {
+          data = synced.data;
+        } else if (directErr && !user?._isLocalVault) {
+          throw errorFrom(directErr, 'Unable to update your profile.');
+        }
+      }
+
+      const storedPrev = (() => {
+        try {
+          return JSON.parse(localStorage.getItem('washek_user') || 'null') || {};
+        } catch {
+          return {};
+        }
+      })();
+      const updatedUser = normalizeUser(user, { ...storedPrev, ...safePatch, ...(data || {}) });
       if (updatedUser.onboarded) {
         markUserOnboarded(user.id, user.email);
       }
@@ -2756,28 +3205,61 @@ export const supabaseApi = {
       ...entity('saved_meals'),
 
       async list(sort = '-created_at', limit = 200) {
-        // 1. Get cached meals immediately (0ms)
-        const local = getCachedSavedMeals();
+        let validUserId = null;
+        let user = null;
+        try {
+          user = await requireUser();
+          validUserId = ensureValidUuid(user.id);
+        } catch (_err) {
+          // ignore
+        }
+        const userKey = user?.email || user?.id || null;
+        let queryUserId = validUserId;
+        let activeSession = null;
+        try {
+          activeSession = user?._isLocalVault ? null : await ensureSupabaseSessionReady();
+          queryUserId = activeSession?.user?.id || validUserId;
+        } catch (_err) {
+          // ignore
+        }
+
+        // 1. Get cached meals immediately (0ms), pre-filtered by deleted IDs
+        const local = getCachedSavedMeals(userKey);
         let remote = [];
 
         // 2. Fetch from Firestore if available
         try {
           const fsRecords = await fetchFromFirestore('saved_meals');
           if (Array.isArray(fsRecords) && fsRecords.length > 0) {
-            remote = fsRecords;
+            remote = fsRecords.filter((m) => !queryUserId || !m.user_id || m.user_id === queryUserId);
           }
         } catch (fsErr) {
           console.debug('[SavedMeal.list] Firestore fetch note:', fsErr);
         }
 
-        // 3. Fetch from Supabase if available
-        try {
-          const { data, error } = await supabase.from('saved_meals').select('*').limit(limit);
-          if (!error && Array.isArray(data) && data.length > 0) {
-            remote = [...remote, ...data];
+        // 3. Fetch from Supabase with explicit user_id filter (or verified server fallback)
+        let directFetched = false;
+        if (!user?._isLocalVault && activeSession?.user?.id) {
+          try {
+            let q = supabase.from('saved_meals').select('*');
+            if (queryUserId) {
+              q = q.eq('user_id', queryUserId);
+            }
+            const { data, error } = await q.limit(limit);
+            if (!error && Array.isArray(data)) {
+              directFetched = true;
+              remote = [...remote, ...data];
+            }
+          } catch (_sbErr) {
+            // Ignore
           }
-        } catch (_sbErr) {
-          // Ignore
+        }
+
+        if (!directFetched) {
+          const synced = await callServerEntitySync('saved_meals', 'list', { limit });
+          if (synced && Array.isArray(synced.data)) {
+            remote = [...remote, ...synced.data];
+          }
         }
 
         const deletedIds = getDeletedSavedMealIds();
@@ -2805,26 +3287,45 @@ export const supabaseApi = {
           return String(tB).localeCompare(String(tA));
         });
 
-        if (merged.length > 0) {
-          setCachedSavedMeals(merged);
-        }
+        setCachedSavedMeals(merged, userKey, merged.length === 0);
 
         return merged.slice(0, limit);
       },
 
       async filter(_filters = {}, sort = '-created_at', limit = 200) {
-        // Saved meals belong to the user's permanent meal library on their account.
-        // Never filter out meals based on arbitrary created_by variations ('athlete' vs email vs uid).
         return this.list(sort, limit);
       },
 
       async create(payload = {}) {
-        const generatedId = payload.id || `meal_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+        let validUserId = null;
+        let user = null;
+        try {
+          user = await requireUser();
+          validUserId = ensureValidUuid(user?.id);
+        } catch (_err) {
+          // ignore
+        }
+        const userKey = user?.email || user?.id || payload.created_by || null;
+        let queryUserId = validUserId;
+        let activeSession = null;
+        try {
+          activeSession = user?._isLocalVault ? null : await ensureSupabaseSessionReady();
+          queryUserId = activeSession?.user?.id || validUserId;
+        } catch (_err) {
+          // ignore
+        }
+
+        const generatedId =
+          payload.id ||
+          (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : `meal_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`);
         const nowIso = new Date().toISOString();
 
         const row = {
           ...payload,
           id: generatedId,
+          user_id: queryUserId || payload.user_id || '00000000-0000-4000-a000-000000000000',
           name: payload.name || payload.food_name || 'My Saved Meal',
           food_name: payload.name || payload.food_name || 'My Saved Meal',
           meal_type: payload.meal_type || 'snack',
@@ -2839,19 +3340,26 @@ export const supabaseApi = {
         };
 
         // 1. Immediately cache locally so user sees it in 0ms
-        const currentMeals = getCachedSavedMeals();
+        const currentMeals = getCachedSavedMeals(userKey);
         const updatedMeals = [row, ...currentMeals.filter((m) => String(m.id) !== String(row.id))];
-        setCachedSavedMeals(updatedMeals);
+        setCachedSavedMeals(updatedMeals, userKey);
 
         // 2. Sync to Firestore in background
         syncToFirestore('saved_meals', row, 'set').catch((e) => console.debug('[SavedMeal.create] FS sync note:', e));
 
-        // 3. Sync to Supabase in background
-        try {
-          const clean = sanitizeForSupabase('saved_meals', row);
-          await supabase.from('saved_meals').insert(clean);
-        } catch (_err) {
-          // Ignore
+        // 3. Sync to Supabase (with verified backend fallback)
+        let directSaved = false;
+        const clean = sanitizeForSupabase('saved_meals', row);
+        if (!user?._isLocalVault && activeSession?.user?.id) {
+          try {
+            const { error } = await supabase.from('saved_meals').insert(clean);
+            if (!error) directSaved = true;
+          } catch (_err) {
+            // fallback below
+          }
+        }
+        if (!directSaved) {
+          await callServerEntitySync('saved_meals', 'insert', { payload: clean });
         }
 
         return row;
@@ -2859,15 +3367,33 @@ export const supabaseApi = {
 
       async update(id, patch = {}) {
         if (!id) throw new Error('Meal ID required for update');
-        const nowIso = new Date().toISOString();
+        let validUserId = null;
+        let user = null;
+        try {
+          user = await requireUser();
+          validUserId = ensureValidUuid(user?.id);
+        } catch (_err) {
+          // ignore
+        }
+        const userKey = user?.email || user?.id || null;
+        let queryUserId = validUserId;
+        let activeSession = null;
+        try {
+          activeSession = user?._isLocalVault ? null : await ensureSupabaseSessionReady();
+          queryUserId = activeSession?.user?.id || validUserId;
+        } catch (_err) {
+          // ignore
+        }
 
-        const currentMeals = getCachedSavedMeals();
+        const nowIso = new Date().toISOString();
+        const currentMeals = getCachedSavedMeals(userKey);
         const existing = currentMeals.find((m) => String(m.id) === String(id)) || {};
 
         const updatedRow = {
           ...existing,
           ...patch,
           id,
+          user_id: queryUserId || existing.user_id,
           name: patch.name || patch.food_name || existing.name || 'Saved Meal',
           food_name: patch.name || patch.food_name || existing.food_name || existing.name || 'Saved Meal',
           calories: patch.calories !== undefined ? Number(patch.calories) : existing.calories,
@@ -2882,17 +3408,28 @@ export const supabaseApi = {
         if (!nextMeals.some((m) => String(m.id) === String(id))) {
           nextMeals.unshift(updatedRow);
         }
-        setCachedSavedMeals(nextMeals);
+        setCachedSavedMeals(nextMeals, userKey);
 
         // 2. Sync to Firestore
         syncToFirestore('saved_meals', updatedRow, 'set').catch((e) => console.debug('[SavedMeal.update] FS sync note:', e));
 
-        // 3. Sync to Supabase
-        try {
-          const clean = sanitizeForSupabase('saved_meals', updatedRow);
-          await supabase.from('saved_meals').update(clean).eq('id', id);
-        } catch (_err) {
-          // Ignore
+        // 3. Sync to Supabase with user_id enforcement
+        let directUpdated = false;
+        const clean = sanitizeForSupabase('saved_meals', updatedRow);
+        if (!user?._isLocalVault && activeSession?.user?.id) {
+          try {
+            let q = supabase.from('saved_meals').update(clean).eq('id', id);
+            if (queryUserId) {
+              q = q.eq('user_id', queryUserId);
+            }
+            const { error } = await q;
+            if (!error) directUpdated = true;
+          } catch (_err) {
+            // fallback below
+          }
+        }
+        if (!directUpdated) {
+          await callServerEntitySync('saved_meals', 'update', { id, payload: clean });
         }
 
         return updatedRow;
@@ -2900,18 +3437,47 @@ export const supabaseApi = {
 
       async delete(id) {
         if (!id) return true;
+        let validUserId = null;
+        let user = null;
+        try {
+          user = await requireUser();
+          validUserId = ensureValidUuid(user?.id);
+        } catch (_err) {
+          // ignore
+        }
+        const userKey = user?.email || user?.id || null;
+        let queryUserId = validUserId;
+        let activeSession = null;
+        try {
+          activeSession = user?._isLocalVault ? null : await ensureSupabaseSessionReady();
+          queryUserId = activeSession?.user?.id || validUserId;
+        } catch (_err) {
+          // ignore
+        }
 
-        // 1. Mark deliberately deleted and remove from local storage
-        removeCachedSavedMeal(id);
+        // 1. Mark deliberately deleted and remove from all local storage saved-meal + entity keys immediately
+        removeCachedSavedMeal(id, userKey);
+        removeLocalEntityRecord('saved_meals', validUserId, id);
 
         // 2. Delete from Firestore
         syncToFirestore('saved_meals', { id }, 'delete').catch((e) => console.debug('[SavedMeal.delete] FS sync note:', e));
 
-        // 3. Delete from Supabase
-        try {
-          await supabase.from('saved_meals').delete().eq('id', id);
-        } catch (_err) {
-          // Ignore
+        // 3. Delete from Supabase with user_id enforcement (and server sync fallback)
+        let directDeleted = false;
+        if (!user?._isLocalVault && activeSession?.user?.id) {
+          try {
+            let q = supabase.from('saved_meals').delete().eq('id', id);
+            if (queryUserId) {
+              q = q.eq('user_id', queryUserId);
+            }
+            const { error } = await q;
+            if (!error) directDeleted = true;
+          } catch (_err) {
+            // Ignore & try server fallback below
+          }
+        }
+        if (!directDeleted) {
+          await callServerEntitySync('saved_meals', 'delete', { id });
         }
 
         return true;

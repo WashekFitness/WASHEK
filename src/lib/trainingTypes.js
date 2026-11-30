@@ -1,5 +1,5 @@
 import { hasLearnSkillsGoal } from './programExclusions.js';
-import { resolveWorkoutDays } from './workoutSchedule.js';
+import { resolveWorkoutDays, analyzeScheduleFatigue } from './workoutSchedule.js';
 
 // Training type configurations
 export const TRAINING_TYPES = [
@@ -147,12 +147,35 @@ function buildContext(data = {}, wantsSkills = true) {
   } = data;
 
   const workoutDays = resolveWorkoutDays(data);
+  const scheduleFatigue = analyzeScheduleFatigue(workoutDays);
   const parts = [buildAthleteProfile(data)];
 
   parts.push(`TRAINING MODALITY: ${trainingType || 'calisthenics'}`);
   parts.push(
     `EXACT WORKOUT DAYS (${workoutDays.length} days/week): ${workoutDays.join(', ')}. You MUST create EXACTLY ${workoutDays.length} workout day(s) per week in chronological order, and each day_name MUST start with the exact weekday name (e.g., "${workoutDays[0]} - Upper Push Hypertrophy"). NEVER write "Day 1", "Day 2", etc.`
   );
+
+  if (scheduleFatigue.isEveryDay) {
+    parts.push(
+      `DAILY / 7-DAY-PER-WEEK FATIGUE MANAGEMENT (CRITICAL): The athlete selected ALL 7 DAYS per week (every day, zero full rest days). You MUST engineer the split so they can train all 7 days safely WITHOUT overtraining, joint overuse, or CNS burnout:
+- NEVER hit the same primary muscle group heavily on consecutive days (guarantee 48–72 hours recovery between heavy sessions for chest, back, shoulders, and legs).
+- NEVER place heavy spinal/axial loading (squats, deadlifts, heavy barbell rows) on back-to-back days.
+- Cap working sets per exercise at 2–3 focused sets (3–4 exercises max per day) so total weekly volume stays inside Maximum Recoverable Volume.
+- Make 2 non-consecutive days (e.g. Day 4 / Thursday and Day 7 / Sunday) LOW-CNS ACTIVE-RECOVERY & JOINT-CARE DAYS (2–3 RIR, zero failure, focusing on core stability, scapular/rotator-cuff resilience, mobility, light blood-flow conditioning, or crisp low-fatigue skill technique if skills are requested).
+- Enforce 1–2 RIR on primary training days and 2–3 RIR on recovery-modulated days.`
+    );
+  } else if (scheduleFatigue.isHighFrequency) {
+    parts.push(
+      `HIGH-FREQUENCY / CONSECUTIVE-DAY FATIGUE MANAGEMENT (CRITICAL): The athlete trains ${scheduleFatigue.daysPerWeek} days/week (up to ${scheduleFatigue.maxConsecutiveDays} consecutive days).
+- Rotate muscle groups intelligently (e.g., Push / Pull / Legs / Active Conditioning or Upper / Lower / Weak-Point) so no primary muscle group is trained heavily back-to-back.
+- Cap working sets at 3 sets per exercise (3–4 exercises/day) to control systemic fatigue and tendon load across consecutive days.
+- Include at least one lower-CNS conditioning/mobility/core-focused session when 5+ consecutive days are scheduled, and keep all compounds at 1–2 RIR.`
+    );
+  } else {
+    parts.push(
+      `FATIGUE BUDGET (${workoutDays.length} days/week): Distribute push, pull, legs, and core stimulus evenly across their ${workoutDays.length} selected days, enforce 1–2 RIR on primary lifts, and keep every session efficient with zero junk volume.`
+    );
+  }
 
   if (currentSkills) {
     parts.push(`CURRENT SKILLS / CURRENT LIFTS & BASELINE: ${currentSkills}`);
@@ -766,6 +789,7 @@ export function buildWeekPrompt(
     .replace(SCHEMA_INSTRUCTION, '');
 
   const workoutDays = resolveWorkoutDays({ trainingType, ...data });
+  const scheduleFatigue = analyzeScheduleFatigue(workoutDays);
 
   return `${baseRules}
 
@@ -777,10 +801,17 @@ SCHEDULE & NAMING MANDATE (STRICT):
 - Every day's "day_name" MUST start with the exact weekday name (for example: "${workoutDays[0]} - Upper Push Hypertrophy"), NEVER "Day 1", "Day 2", etc.
 
 FATIGUE MANAGEMENT & GOAL ACCELERATION MANDATE:
-- Program workouts to manage fatigue and drive towards the athlete's goals as fast as safely possible.
+- Program workouts to manage fatigue and drive towards EVERY SINGLE ONE of the athlete's selected goals and typed preferences as fast as safely possible.
+- This Week 1 serves as the foundation for the full 12-week periodized program, so every movement must align with their equipment, skill level, timeframe, lagging priorities, and injury restrictions.${
+    scheduleFatigue.isEveryDay
+      ? '\n- 7-DAY EVERY-DAY RULE: Alternate primary muscle groups so no muscle is stressed heavily on back-to-back days, cap sets at 2–3 per exercise, and dedicate 2 non-consecutive days (e.g. Thursday & Sunday) to low-CNS active recovery, core stability, joint care, and light skill/mobility work (2–3 RIR).'
+      : scheduleFatigue.isHighFrequency
+        ? `\n- HIGH-FREQUENCY RULE (${workoutDays.length} days): Prevent consecutive-day muscle/spinal overlap, cap sets at 3 per exercise, and include at least one low-CNS conditioning/mobility/core day.`
+        : ''
+  }
 - Enforce 1-2 RIR on primary compounds (never grind to muscular failure) with 90-180s rest to preserve CNS and accelerate strength adaptations.
 - Place highest ${wantsSkills ? 'neural/skill' : 'compound strength'} demands first in each workout.${!wantsSkills ? '\n- ZERO SKILLS POLICY: The athlete did NOT choose "Learn Skills" as a goal — do NOT include any handstands, muscle-ups, planches, front/back levers, human flags, L-sits, V-sits, or skill holds.' : ''}
-- Eliminate junk volume (3-4 high-quality sets per exercise) and fit any stated session duration budget.
+- Eliminate junk volume (2-4 high-quality sets per exercise depending on weekly frequency) and fit any stated session duration budget.
 - Strictly exclude every exercise the athlete said hurts, aggravates a stated injury, or cannot do, along with any biomechanically related movement that could stress that area.
 - Balance push/pull movements for joint longevity while respecting every equipment constraint, focus area, and injury/limitation stated in onboarding.
 

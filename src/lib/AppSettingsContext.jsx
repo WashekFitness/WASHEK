@@ -57,7 +57,7 @@ function applyTheme(theme) {
   // Also update browser UI color where supported.
   const themeColor =
     normalizedTheme === 'light'
-      ? '#d9e2ef'
+      ? '#ffffff'
       : '#05070b';
 
   let meta = document.querySelector(
@@ -209,15 +209,28 @@ export function AppSettingsProvider({ children }) {
       }
     };
 
+    const handleExternalSync = (event) => {
+      if (!event?.detail || typeof event.detail !== 'object') return;
+      setSettings(normalizeAppSettings(event.detail, defaultSettings));
+    };
+
     window.addEventListener(
       'storage',
       handleStorage
+    );
+    window.addEventListener(
+      'washek_app_settings_sync',
+      handleExternalSync
     );
 
     return () => {
       window.removeEventListener(
         'storage',
         handleStorage
+      );
+      window.removeEventListener(
+        'washek_app_settings_sync',
+        handleExternalSync
       );
     };
   }, []);

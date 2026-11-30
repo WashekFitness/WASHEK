@@ -453,6 +453,37 @@ export function getCachedSavedMeals(userKey = null) {
   }
 }
 
+function collectSavedMealStorageKeys(userKey = null) {
+  const keys = new Set([
+    STORAGE_KEYS.LATEST_SAVED_MEALS,
+    'washek_permanent_saved_meals',
+    'washek_saved_meals',
+    'washek_saved_meals_athlete',
+    'washek_saved_meals_guest',
+    'washek_saved_meals_washekfitness@gmail.com',
+    'washek_entity_saved_meals_all',
+    'washek_entity_saved_meals_athlete',
+    'washek_entity_saved_meals_guest',
+  ]);
+  if (userKey) {
+    keys.add(`washek_saved_meals_${userKey}`);
+    keys.add(`washek_entity_saved_meals_${userKey}`);
+  }
+  try {
+    if (typeof localStorage !== 'undefined') {
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && (k.startsWith('washek_saved_meals_') || k.startsWith('washek_entity_saved_meals_'))) {
+          keys.add(k);
+        }
+      }
+    }
+  } catch {
+    // ignore enumeration errors
+  }
+  return Array.from(keys);
+}
+
 /**
  * Save saved meals to local cache with anti-wipe protection.
  * Ensures existing saved meals are permanently preserved unless explicitly replaced on deliberate delete.
@@ -492,17 +523,23 @@ export function setCachedSavedMeals(meals, userKey = null, isExplicitReplace = f
     }
 
     const serialized = JSON.stringify(finalMeals);
+    const targetKeys = isExplicitReplace
+      ? collectSavedMealStorageKeys(userKey)
+      : [
+          STORAGE_KEYS.LATEST_SAVED_MEALS,
+          'washek_permanent_saved_meals',
+          'washek_saved_meals_athlete',
+          'washek_entity_saved_meals_all',
+          'washek_entity_saved_meals_athlete',
+          ...(userKey ? [`washek_saved_meals_${userKey}`, `washek_entity_saved_meals_${userKey}`] : []),
+        ];
 
-    // Write to all primary and fallback keys for resilient 0ms retrieval
-    localStorage.setItem(STORAGE_KEYS.LATEST_SAVED_MEALS, serialized);
-    localStorage.setItem('washek_permanent_saved_meals', serialized);
-    localStorage.setItem('washek_saved_meals_athlete', serialized);
-    localStorage.setItem('washek_entity_saved_meals_all', serialized);
-    localStorage.setItem('washek_entity_saved_meals_athlete', serialized);
-
-    if (userKey) {
-      localStorage.setItem(`washek_saved_meals_${userKey}`, serialized);
-      localStorage.setItem(`washek_entity_saved_meals_${userKey}`, serialized);
+    for (const key of targetKeys) {
+      try {
+        localStorage.setItem(key, serialized);
+      } catch {
+        // ignore single-key write error
+      }
     }
   } catch (err) {
     console.debug('[cacheStore] Saved meals write note:', err);
@@ -515,10 +552,22 @@ export function setCachedSavedMeals(meals, userKey = null, isExplicitReplace = f
 export function removeCachedSavedMeal(id, userKey = null) {
   if (!id) return;
   try {
-    markSavedMealDeleted(id);
-    const existing = getCachedSavedMeals(userKey);
-    const filtered = existing.filter((m) => String(m.id) !== String(id));
-    setCachedSavedMeals(filtered, userKey, true);
+    const idStr = String(id);
+    markSavedMealDeleted(idStr);
+    const allKeys = collectSavedMealStorageKeys(userKey);
+    for (const key of allKeys) {
+      try {
+        const raw = localStorage.getItem(key);
+        if (!raw) continue;
+        const parsed = safeParse(raw, null);
+        if (Array.isArray(parsed)) {
+          const scrubbed = parsed.filter((m) => m && m.id && String(m.id) !== idStr);
+          localStorage.setItem(key, JSON.stringify(scrubbed));
+        }
+      } catch {
+        // ignore individual key error
+      }
+    }
   } catch (err) {
     console.debug('[cacheStore] removeCachedSavedMeal note:', err);
   }

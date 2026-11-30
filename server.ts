@@ -867,6 +867,11 @@ app.post('/api/create-checkout-session', async (req, res) => {
             }
             return res.json({
               ...edgeData,
+              profile: {
+                id: uid,
+                email: userEmail || null,
+                onboarded: true,
+              },
               ...(recoveredSession ? { refreshedSession: recoveredSession } : {}),
               ...(newSrvToken ? { serverSessionToken: newSrvToken } : {}),
             });
@@ -909,6 +914,11 @@ app.post('/api/create-checkout-session', async (req, res) => {
           url: directUrl,
           session_id: null,
           payment_link: true,
+          profile: {
+            id: uid,
+            email: userEmail || null,
+            onboarded: true,
+          },
           ...(recoveredSession ? { refreshedSession: recoveredSession } : {}),
           ...(newSrvToken ? { serverSessionToken: newSrvToken } : {}),
         });
@@ -927,7 +937,7 @@ app.post('/api/create-checkout-session', async (req, res) => {
         const { data: profData } = await dbClient
           .from('profiles')
           .select(
-            'subscription_plan, subscription_status, stripe_customer_id, stripe_subscription_id, has_used_trial, trial_used'
+            'onboarded, subscription_plan, subscription_status, stripe_customer_id, stripe_subscription_id, has_used_trial, trial_used'
           )
           .eq('id', uid)
           .maybeSingle();
@@ -1205,6 +1215,13 @@ app.post('/api/create-checkout-session', async (req, res) => {
       managed_payments_enabled: Boolean(session?.managed_payments?.enabled),
       replacing_subscription: Boolean(oldSubscriptionId),
       old_subscription_id: oldSubscriptionId || null,
+      profile: {
+        id: uid,
+        email: userEmail || null,
+        onboarded: profile?.onboarded ?? true,
+      },
+      ...(recoveredSession ? { refreshedSession: recoveredSession } : {}),
+      ...(newSrvToken ? { serverSessionToken: newSrvToken } : {}),
     });
   } catch (err: any) {
     console.error('[Stripe] /api/create-checkout-session error:', err);
@@ -3009,81 +3026,193 @@ app.post('/api/stripe/confirm-redirect', async (req, res) => {
   }
 });
 
-// Full permanent account deletion endpoint with automatic Stripe subscription cancellation
+// Full permanent account deletion endpoint with automatic Stripe subscription cancellation and Supabase Auth deletion
 app.post('/api/user/delete-account', async (req, res) => {
   try {
-    const { userId, email } = req.body || {};
+    const { userId, email, refreshToken, serverSessionToken, edgeDeleted } = req.body || {};
     const cleanEmail = email ? String(email).trim().toLowerCase() : '';
     const cleanId = userId ? String(userId).trim() : '';
 
     const authHeader = req.headers.authorization ? String(req.headers.authorization) : '';
     const rawToken = authHeader.startsWith('Bearer ') ? authHeader.replace(/^Bearer\s+/i, '').trim() : '';
+    const clientRefreshToken =
+      (typeof refreshToken === 'string' && refreshToken.trim()) ||
+      (typeof req.headers['x-washek-refresh-token'] === 'string'
+        ? req.headers['x-washek-refresh-token'].trim()
+        : '');
+    const clientSrvToken =
+      (typeof serverSessionToken === 'string' && serverSessionToken.trim()) ||
+      (typeof req.headers['x-washek-server-session'] === 'string'
+        ? req.headers['x-washek-server-session'].trim()
+        : '');
+
     const isJwt =
       Boolean(rawToken) &&
       !rawToken.startsWith('vault_tok_') &&
       !rawToken.startsWith('washek_sess_') &&
       rawToken.split('.').length === 3;
 
-    let callerUid = '';
-    let callerEmail = '';
+    let verifiedLiveUser: any = null;
+    let liveJwt = '';
+
     if (isJwt) {
       try {
-        const { data: uData } = await createStatelessSupabase(rawToken).auth.getUser(rawToken);
-        if (uData?.user?.id) {
-          callerUid = uData.user.id;
-          callerEmail = uData.user.email ? String(uData.user.email).toLowerCase().trim() : '';
+        const { data: uData, error: uErr } = await createStatelessSupabase(rawToken).auth.getUser(rawToken);
+        if (!uErr && uData?.user?.id) {
+          verifiedLiveUser = uData.user;
+          liveJwt = rawToken;
         }
       } catch {
-        // ignore
+        // expired or invalid JWT — attempt recovery below
       }
-      if (!callerUid) {
-        const exp = await verifyExpiredSupabaseJwt(rawToken);
-        if (exp?.userId) {
-          callerUid = exp.userId;
-          callerEmail = exp.email || '';
+    }
+
+    let recoveredSession: any = null;
+    if (!verifiedLiveUser) {
+      const recovery = await tryRecoverSupabaseSession({
+        authToken: rawToken,
+        refreshToken: clientRefreshToken,
+        serverSessionToken: clientSrvToken,
+        cookieHeader: req.headers.cookie,
+        targetEmail: cleanEmail,
+      });
+      if (recovery?.session?.access_token) {
+        recoveredSession = recovery.session;
+        liveJwt = recovery.session.access_token;
+        verifiedLiveUser = recovery.session.user || null;
+        if (!verifiedLiveUser?.id) {
+          try {
+            const { data: recUserData } = await createStatelessSupabase(liveJwt).auth.getUser(liveJwt);
+            if (recUserData?.user?.id) {
+              verifiedLiveUser = recUserData.user;
+            }
+          } catch {
+            // ignore
+          }
         }
       }
     }
 
-    const srvProof = verifyServerSessionFromRequest(req, cleanEmail || callerEmail || undefined);
-    const verifiedCallerUid = callerUid || srvProof?.userId || '';
-    const verifiedCallerEmail = callerEmail || srvProof?.email || '';
+    const srvProof =
+      verifyServerSessionToken(clientSrvToken, cleanEmail || verifiedLiveUser?.email || undefined) ||
+      verifyServerSessionFromRequest(req, cleanEmail || verifiedLiveUser?.email || undefined);
+    const expiredJwtProof =
+      !verifiedLiveUser && isJwt
+        ? await verifyExpiredSupabaseJwt(rawToken, cleanEmail || undefined)
+        : null;
+    const isVaultSession = Boolean(
+      (rawToken.startsWith('vault_tok_') || rawToken.startsWith('washek_sess_')) &&
+        ((cleanEmail && athleteCredentials.has(cleanEmail)) || srvProof)
+    );
+
+    const verifiedCallerUid =
+      verifiedLiveUser?.id ||
+      recoveredSession?.user?.id ||
+      expiredJwtProof?.userId ||
+      srvProof?.userId ||
+      '';
+    const verifiedCallerEmail = (
+      verifiedLiveUser?.email ||
+      recoveredSession?.user?.email ||
+      expiredJwtProof?.email ||
+      srvProof?.email ||
+      (isVaultSession ? cleanEmail : '')
+    )
+      .toLowerCase()
+      .trim();
 
     if (!verifiedCallerUid && !verifiedCallerEmail) {
       return res.status(401).json({ success: false, error: 'Authentication required to delete account.' });
     }
 
-    if (cleanId && verifiedCallerUid && cleanId !== verifiedCallerUid && (!cleanEmail || cleanEmail !== verifiedCallerEmail)) {
+    if (
+      cleanId &&
+      verifiedCallerUid &&
+      cleanId !== verifiedCallerUid &&
+      (!cleanEmail || cleanEmail !== verifiedCallerEmail)
+    ) {
       return res.status(403).json({ success: false, error: 'You are not authorized to delete another user account.' });
     }
     if (cleanEmail && verifiedCallerEmail && cleanEmail !== verifiedCallerEmail) {
       return res.status(403).json({ success: false, error: 'Account email does not match signed-in session.' });
     }
 
-    const targetId = verifiedCallerUid || cleanId;
     const targetEmail = verifiedCallerEmail || cleanEmail;
-
+    const targetId = verifiedCallerUid || cleanId;
     if (!targetId && !targetEmail) {
       return res.status(400).json({ success: false, error: 'User identifier required' });
     }
 
-    const adminDb = getServiceRoleSupabase() || supabase;
+    const adminClient = getServiceRoleSupabase();
+    const userClient = liveJwt ? createStatelessSupabase(liveJwt) : null;
+    const dbClient = adminClient || userClient || supabase;
+
+    // Resolve the real Supabase Auth UUID when possible
+    let targetUuid = isValidUUID(targetId) ? targetId : '';
+    let supabaseUserConfirmedAbsent = false;
+
+    if (!targetUuid && adminClient && targetEmail) {
+      try {
+        const { data: profByEmail } = await adminClient
+          .from('profiles')
+          .select('id')
+          .eq('email', targetEmail)
+          .maybeSingle();
+        if (profByEmail?.id && isValidUUID(String(profByEmail.id))) {
+          targetUuid = String(profByEmail.id);
+        }
+      } catch {
+        // profiles may not have an email column; check auth.admin.listUsers below
+      }
+
+      if (!targetUuid) {
+        try {
+          let page = 1;
+          const perPage = 1000;
+          let foundUser: any = null;
+          let listFailed = false;
+          while (page <= 10) {
+            const { data: listData, error: listErr } = await adminClient.auth.admin.listUsers({
+              page,
+              perPage,
+            });
+            if (listErr) {
+              listFailed = true;
+              break;
+            }
+            const users = Array.isArray(listData?.users) ? listData.users : [];
+            foundUser = users.find((u: any) => String(u?.email || '').toLowerCase().trim() === targetEmail);
+            if (foundUser || users.length < perPage) {
+              break;
+            }
+            page += 1;
+          }
+          if (foundUser?.id && isValidUUID(String(foundUser.id))) {
+            targetUuid = String(foundUser.id);
+          } else if (!listFailed) {
+            supabaseUserConfirmedAbsent = true;
+          }
+        } catch {
+          // ignore listUsers fallback failure
+        }
+      }
+    }
 
     // 1. Check for active Stripe subscription on user profile
     let stripeSubscriptionId: string | null = null;
-    try {
-      if (targetId && isValidUUID(targetId)) {
-        const { data: profile } = await adminDb
+    if (targetUuid) {
+      try {
+        const { data: profile } = await dbClient
           .from('profiles')
           .select('id, stripe_subscription_id, subscription_plan, subscription_status')
-          .eq('id', targetId)
+          .eq('id', targetUuid)
           .maybeSingle();
         if (profile?.stripe_subscription_id) {
           stripeSubscriptionId = String(profile.stripe_subscription_id);
         }
+      } catch (profErr) {
+        console.debug('[API] delete-account profile fetch note:', profErr);
       }
-    } catch (profErr) {
-      console.debug('[API] delete-account profile fetch note:', profErr);
     }
 
     // 2. Automatically cancel Stripe subscription if active
@@ -3104,16 +3233,14 @@ app.post('/api/user/delete-account', async (req, res) => {
             console.warn('[API] Stripe cancel error during deletion:', sErr);
           }
         }
-      } else {
-        stripeCanceled = true;
       }
     }
 
-    // 3. Mark subscription canceled in profile before table deletion
-    if (targetId && isValidUUID(targetId)) {
+    // 3. Clear Stripe fields / mark subscription canceled in profile before Edge Function or table deletion
+    if (targetUuid) {
       await updateProfileSubscriptionSafely(
-        adminDb,
-        targetId,
+        dbClient,
+        targetUuid,
         {
           subscription_plan: 'free',
           subscription_status: 'canceled',
@@ -3124,10 +3251,44 @@ app.post('/api/user/delete-account', async (req, res) => {
           stripe_subscription_id: null,
           stripe_price_id: null,
         }
-      );
+      ).catch(() => {});
     }
 
-    // 4. Delete all Supabase user data tables
+    // 4. Best-effort delete private Storage files under user's UUID folder
+    const storageClient = adminClient || userClient;
+    if (storageClient && targetUuid) {
+      const bucket = (process.env.SUPABASE_MEDIA_BUCKET || 'user-media').trim();
+      const removeFolder = async (prefix: string) => {
+        try {
+          let offset = 0;
+          const pageSize = 100;
+          const paths: string[] = [];
+          while (true) {
+            const { data: files, error: listErr } = await storageClient.storage
+              .from(bucket)
+              .list(prefix, { limit: pageSize, offset });
+            if (listErr || !files || files.length === 0) break;
+            for (const f of files) {
+              if (!f.id && f.name) {
+                await removeFolder(`${prefix}/${f.name}`);
+              } else if (f.name) {
+                paths.push(`${prefix}/${f.name}`);
+              }
+            }
+            if (files.length < pageSize) break;
+            offset += pageSize;
+          }
+          if (paths.length > 0) {
+            await storageClient.storage.from(bucket).remove(paths);
+          }
+        } catch {
+          // best-effort storage cleanup
+        }
+      };
+      await removeFolder(targetUuid);
+    }
+
+    // 5. Delete all Supabase user data tables
     const userTables = [
       'workout_logs',
       'nutrition_logs',
@@ -3135,40 +3296,125 @@ app.post('/api/user/delete-account', async (req, res) => {
       'saved_meals',
       'weight_history',
       'progress_photos',
+      'movement_baselines',
+      'form_analyses',
+      'kael_messages',
+      'kael_usage',
+      'weekly_update_usage',
+      'program_week_generations',
+      'program_week_generation',
+      'stripe_checkout_locks',
       'workout_programs',
       'user_settings',
+      'contact_messages',
       'profiles',
     ];
 
     for (const table of userTables) {
       try {
-        if (targetId) {
-          await adminDb.from(table).delete().eq('user_id', targetId);
-          await adminDb.from(table).delete().eq('id', targetId);
+        if (targetUuid) {
+          if (table === 'profiles') {
+            await dbClient.from(table).delete().eq('id', targetUuid);
+          } else {
+            await dbClient.from(table).delete().eq('user_id', targetUuid);
+          }
         }
         if (targetEmail && table !== 'profiles') {
-          await adminDb.from(table).delete().eq('email', targetEmail);
+          await dbClient.from(table).delete().eq('email', targetEmail);
         }
       } catch (tableErr) {
         console.debug(`[API] Table ${table} delete note:`, tableErr);
       }
     }
 
-    // Clear any pending checkout and purge credentials from vault
-    clearCheckoutEntitlementsForUser(targetId, targetEmail);
-    clearStripeSyncCachesForUser(targetId, targetEmail);
+    // 6. Permanently delete the user from Supabase Auth (auth.users)
+    let supabaseAuthDeleted = Boolean(edgeDeleted) || supabaseUserConfirmedAbsent;
+    let supabaseDeleteError = '';
+
+    if (!supabaseAuthDeleted && adminClient && targetUuid) {
+      try {
+        const { error: adminDelErr } = await adminClient.auth.admin.deleteUser(targetUuid);
+        if (
+          !adminDelErr ||
+          /not found|user_not_found|404/i.test(adminDelErr.message || '')
+        ) {
+          supabaseAuthDeleted = true;
+        } else {
+          supabaseDeleteError = adminDelErr.message || 'Unable to delete Auth user via admin client.';
+        }
+      } catch (adminErr: any) {
+        supabaseDeleteError = adminErr?.message || 'Admin Auth user deletion failed.';
+      }
+    }
+
+    if (!supabaseAuthDeleted && liveJwt) {
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 15000);
+        try {
+          const edgeRes = await fetch(`${SUPABASE_URL.replace(/\/+$/, '')}/functions/v1/delete-account`, {
+            method: 'POST',
+            headers: {
+              apikey: SUPABASE_ANON_KEY,
+              Authorization: `Bearer ${liveJwt}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({}),
+            signal: controller.signal,
+          });
+          const edgeJson = await edgeRes.json().catch(() => null);
+          if (edgeRes.ok && edgeJson?.success !== false) {
+            supabaseAuthDeleted = true;
+          } else if (edgeRes.status === 401 && /user from sub claim in jwt does not exist|not found/i.test(String(edgeJson?.error || edgeJson?.message || ''))) {
+            supabaseAuthDeleted = true;
+          } else {
+            supabaseDeleteError =
+              edgeJson?.error ||
+              edgeJson?.message ||
+              `Supabase delete-account function returned HTTP ${edgeRes.status}.`;
+          }
+        } finally {
+          clearTimeout(timer);
+        }
+      } catch (edgeCallErr: any) {
+        supabaseDeleteError = edgeCallErr?.message || 'Failed to reach Supabase delete-account function.';
+      }
+    }
+
+    if (!supabaseAuthDeleted) {
+      console.error('[API] delete-account could not remove user from Supabase Auth:', {
+        targetUuid,
+        targetEmail,
+        hasAdminClient: Boolean(adminClient),
+        hasLiveJwt: Boolean(liveJwt),
+        supabaseDeleteError,
+      });
+      return res.status(adminClient || liveJwt ? 500 : 409).json({
+        success: false,
+        supabaseDeleted: false,
+        error:
+          supabaseDeleteError ||
+          'Unable to permanently delete your account from Supabase because your cloud session could not be verified. Please sign out, sign back in with your email and password, and try again.',
+      });
+    }
+
+    // Clear any pending checkout, purge credentials from vault, and clear server session cookie
+    clearCheckoutEntitlementsForUser(targetUuid || targetId, targetEmail);
+    clearStripeSyncCachesForUser(targetUuid || targetId, targetEmail);
     if (targetEmail) {
       deleteAthleteCredential(targetEmail);
     }
+    clearServerSessionCookie(res, req);
 
     res.json({
       success: true,
-      message: 'User account and all associated data permanently deleted. Any active subscriptions have been automatically canceled.',
+      supabaseDeleted: true,
+      message: 'User account and all associated data permanently deleted from Supabase.',
       subscriptionCanceled: stripeCanceled || Boolean(stripeSubscriptionId),
     });
   } catch (err: any) {
     console.error('[API] delete-account error:', err);
-    res.status(500).json({ success: false, error: err?.message || 'Failed to delete account' });
+    res.status(500).json({ success: false, supabaseDeleted: false, error: err?.message || 'Failed to delete account' });
   }
 });
 
@@ -3357,6 +3603,27 @@ function setServerSessionCookie(res: express.Response, token: string, req?: expr
     'Path=/',
     'HttpOnly',
     `Max-Age=${30 * 24 * 60 * 60}`,
+  ];
+  if (isHttps) {
+    attrs.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    attrs.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', attrs.join('; '));
+}
+
+function clearServerSessionCookie(res: express.Response, req?: express.Request) {
+  const host = String(req?.headers?.host || '');
+  const isHttps =
+    req?.headers?.['x-forwarded-proto'] === 'https' ||
+    req?.protocol === 'https' ||
+    host.includes('run.app');
+  const attrs = [
+    'washek_srv_sess=',
+    'Path=/',
+    'HttpOnly',
+    'Max-Age=0',
+    'Expires=Thu, 01 Jan 1970 00:00:00 GMT',
   ];
   if (isHttps) {
     attrs.push('Secure', 'SameSite=None', 'Partitioned');
@@ -3637,7 +3904,8 @@ app.post('/api/auth/signin', async (req, res) => {
         accessToken: data.session?.access_token || null,
       });
       const resolvedProfile = {
-        ...(profile || { id: data.user.id, email: cleanEmail }),
+        ...(profile || { id: data.user.id, email: cleanEmail, onboarded: true }),
+        onboarded: profile?.onboarded ?? true,
         subscription_plan: authEnt.subscription_plan,
         subscription_status: authEnt.subscription_status,
         subscription_tier: authEnt.subscription_tier,
@@ -4496,7 +4764,7 @@ app.post('/api/auth/sync-supabase-session', async (req, res) => {
         code: 'SUPABASE_PASSWORD_MISMATCH',
         error:
           error?.message === 'Invalid login credentials'
-            ? 'That password does not match your cloud billing password. Enter your original password or verify via 6-digit email code below.'
+            ? 'That password does not match your account password. Please enter your original password or reset your password.'
             : error?.message || 'Unable to verify password with Supabase.',
       });
     }
@@ -4614,7 +4882,7 @@ app.post('/api/auth/sync-vault-after-otp', async (req, res) => {
 const SYSTEM_INSTRUCTIONS: Record<string, string> = {
   kael: 'You are Coach Kael, an elite strength & conditioning coach and fitness mentor for WASHEK. You are direct, scientifically grounded, encouraging, and focused on progressive overload, proper form, recovery, and nutrition. Always communicate in simple, everyday language that any beginner can easily understand, without confusing textbook jargon. Use intuitive real-world analogies when helpful to make concepts click, but never talk down to the athlete or sound like you are explaining things to a baby. Maintain a mature, supportive, and practical coaching presence.',
   structure: 'You are an elite strength & conditioning program architect for WASHEK. Design workout structures and weekly splits tailored to the athlete goals with proactive fatigue management and maximum safe progression velocity. Balance push/pull volume, prioritize high-CNS demands when fresh, and eliminate junk volume. STRICT OUTPUT MANDATE: Return raw JSON ONLY that strictly adheres to the requested schema. Never output conversational intros, explanations, greetings, or markdown code fences.',
-  microcycle: 'You are an elite strength & conditioning program architect for WASHEK. Build comprehensive, progressive workout programming for the microcycle with days, exercise sequences, sets, reps, rest intervals, notes, and activation cues. GOAL ACCELERATION & SYSTEMIC FATIGUE MANAGEMENT MANDATE: Program workouts to drive the athlete toward their specific goals as fast as safely possible while actively managing systemic, CNS, and joint fatigue. 1) High Stimulus-to-Fatigue Ratio (SFR): Select high-yield exercises, strictly eliminating junk volume. 2) 1-2 RIR on primary compounds to maximize neuromuscular adaptation without exhausting the CNS. 3) Order high-skill or heavy compound movements first when the athlete is fresh. 4) Prescribe adequate rest periods (90-180s on primary lifts, 60-90s on accessories) for full ATP replenishment. 5) Maintain strict push/pull and joint balance. STRICT OUTPUT MANDATE: Return a single valid JSON object with the "microcycle" key adhering to the requested schema. No markdown code fences, greetings, or preambles.',
+  microcycle: 'You are an elite strength & conditioning program architect for WASHEK. Build comprehensive, progressive workout programming for the microcycle with days, exercise sequences, sets, reps, rest intervals, notes, and activation cues. GOAL SYNTHESIS & SYSTEMIC FATIGUE MANAGEMENT MANDATE: Synthesize EVERY onboarding input together (selected training discipline, all fitness & weight goals, written goal text, timeframe, current skills/experience, age, sex, session duration, lagging muscle focus, available equipment, injury limitations, and exact selected workout weekdays) into one unified 12-week baseline. Always manage systemic, CNS, and joint fatigue on any schedule: 1) High Stimulus-to-Fatigue Ratio (SFR) with zero junk volume. 2) Leave 1-2 RIR on heavy compounds (2-3 RIR on recovery/technique days) so athletes adapt without burnout. 3) On 6-day or 7-day everyday schedules, stagger muscle groups with 48-72h recovery, avoid back-to-back heavy spinal/axial loading, cap volume at 2-3 working sets per exercise (max 4 exercises/day on 7-day splits), and include 1-2 non-consecutive Low-CNS Active Recovery, Core & Joint Care days. 4) Respect session duration, age recovery capacity, and every injury or equipment constraint. 5) Order skills or heavy primary lifts first while fresh, with 90-180s rest on primary lifts and 60-90s on accessories. STRICT OUTPUT MANDATE: Return a single valid JSON object with the "microcycle" key adhering to the requested schema. No markdown code fences, greetings, or preambles.',
   form_analysis: 'You are a fair, experienced calisthenics and weightlifting (barbell, dumbbell, kettlebell, cable, and machine) biomechanics coach for WASHEK Form Lab. Analyze the athlete execution across the video frames objectively and constructively. POSITIVE-BASELINE FAIR SCORING STANDARD (1% TO 100%): Apply the exact same balanced 1%–100% rubric equally to both calisthenics and weightlifting. Start by evaluating what is solid and safe — real athletes performing controlled, safe sets with good range of motion belong in the 84%–100% range. NEVER nitpick tiny stylistic details or camera-angle illusions just to drop the score, and NEVER escalate mild/moderate flaws (e.g. slight depth shortfall, mild elbow flare, slight tempo rush, subtle asymmetry, minor arch/pike) into "major" or "critical". SCORE BRACKETS: 95%–100% for textbook or near-perfect execution (award 100% with "issues": [] when reps or hold look clean, controlled, and safe with no real flaws); 82%–94% for good, solid form with 1–2 small polish cues; 68%–81% for form that is noticeably off in one or more areas (e.g. slightly high depth, mild-to-moderate elbow flare, noticeable bar drift, mild hip sag/momentum) WITHOUT real danger; 42%–67% for clearly poor/sloppy mechanics with major breakdowns (half-reps, heavy bouncing/kipping, collapsing brace); 1%–39% ONLY when there is unmistakable, extreme acute injury risk visible (e.g. severe lower-back buckling/collapse under heavy squat/deadlift load, severe knee valgus collapse under heavy weight, uncontrolled dropping). ISSUES LIST: Report only clear, visible issues ("minor", "moderate", "major", or strictly verified "critical"). Return "issues": [] when form is clean. CRITICAL REP & HOLD COUNTER MANDATE (NEVER DROP REPS): Count EVERY attempted repetition from start to finish; imperfect form reduces score, NEVER rep count. Set "rep_count" to exact integer total and "hold_time_seconds": null. For static holds (planche, levers, L-sit, handstand, dead hang, plank, wall sit, etc.): set "rep_count": null and measure continuous "hold_time_seconds": number. STRICT OUTPUT MANDATE: Return raw JSON ONLY matching the requested structure without markdown code blocks.',
   food_scan: 'You are a sports nutritionist and dietitian for WASHEK. Analyze the food photo or ingredients. Identify the foods, estimate portion sizes, and calculate accurate macronutrients (calories, protein, carbohydrates, fat). STRICT OUTPUT MANDATE: Return raw JSON ONLY. No markdown, preambles, or conversational greetings.',
   food_barcode: 'You are a sports nutritionist for WASHEK. Identify the product from the barcode information and estimate accurate nutritional values and serving sizes. STRICT OUTPUT MANDATE: Return raw JSON ONLY. No markdown, preambles, or conversational greetings.',
@@ -6683,6 +6951,497 @@ app.post('/api/i18n/translate', async (req, res) => {
       success: false,
       error: err?.message || 'Translation failed.',
     });
+  }
+});
+
+// ------------------------------------------------------------
+// AUTHENTICATED SUPABASE STORAGE & ENTITY SYNC ROUTES
+// ------------------------------------------------------------
+
+async function resolveVerifiedServerIdentity(req: express.Request): Promise<{
+  verified: boolean;
+  uid: string;
+  rawUserId: string;
+  email: string | null;
+  userClient: any | null;
+  adminDb: any | null;
+}> {
+  const authHeader = req.headers.authorization ? String(req.headers.authorization) : '';
+  const origToken = authHeader.startsWith('Bearer ') ? authHeader.replace(/^Bearer\s+/i, '').trim() : '';
+  const origIsJwt = Boolean(
+    origToken &&
+      !origToken.startsWith('vault_tok_') &&
+      !origToken.startsWith('washek_sess_') &&
+      origToken.split('.').length === 3
+  );
+
+  let verifiedUser: any = null;
+  let userClient: any | null = null;
+  if (origIsJwt) {
+    try {
+      const client = createStatelessSupabase(origToken);
+      const { data, error } = await client.auth.getUser(origToken);
+      if (!error && data?.user?.id) {
+        verifiedUser = data.user;
+        userClient = client;
+      }
+    } catch {
+      // ignore invalid/expired JWT and check JWKS / server session below
+    }
+  }
+
+  const expiredJwtProof = !verifiedUser && origIsJwt ? await verifyExpiredSupabaseJwt(origToken) : null;
+  const srvProof = verifyServerSessionFromRequest(req, expiredJwtProof?.email || undefined);
+
+  const email =
+    (verifiedUser?.email || expiredJwtProof?.email || srvProof?.email || '').toLowerCase().trim() || null;
+
+  const bodyUserId = typeof req.body?.userId === 'string' ? req.body.userId.trim() : '';
+  const srvUid = srvProof?.userId ? String(srvProof.userId).trim() : '';
+  const rawUserId = verifiedUser?.id || expiredJwtProof?.userId || srvUid || bodyUserId || '';
+
+  const isVaultWithSession = Boolean(
+    (origToken.startsWith('vault_tok_') || origToken.startsWith('washek_sess_')) &&
+      ((email && athleteCredentials.has(email)) || srvProof)
+  );
+
+  const verified = Boolean(verifiedUser || expiredJwtProof || srvProof || isVaultWithSession);
+  const adminDb = verified ? getServiceRoleSupabase() : null;
+
+  let uid =
+    (verifiedUser?.id && isValidUUID(verifiedUser.id) ? verifiedUser.id : '') ||
+    (expiredJwtProof?.userId && isValidUUID(expiredJwtProof.userId) ? expiredJwtProof.userId : '') ||
+    (isValidUUID(srvUid) ? srvUid : '');
+
+  if (!uid && adminDb && email) {
+    try {
+      const { data: prof } = await adminDb
+        .from('profiles')
+        .select('id')
+        .ilike('email', email)
+        .maybeSingle();
+      if (prof?.id && isValidUUID(prof.id)) {
+        uid = prof.id;
+      }
+    } catch {
+      // ignore profile email lookup failure
+    }
+  }
+
+  if (!uid && adminDb && email) {
+    try {
+      const { data: usersPage } = await adminDb.auth.admin.listUsers({ page: 1, perPage: 1000 });
+      const matched = usersPage?.users?.find(
+        (u: any) => u?.email && String(u.email).toLowerCase().trim() === email
+      );
+      if (matched?.id && isValidUUID(matched.id)) {
+        uid = matched.id;
+      }
+    } catch {
+      // ignore admin listUsers lookup failure
+    }
+  }
+
+  if (!uid && (rawUserId || email)) {
+    uid = toDeterministicUuid(rawUserId || email || 'athlete');
+  }
+
+  return {
+    verified,
+    uid,
+    rawUserId: rawUserId || uid,
+    email,
+    userClient,
+    adminDb,
+  };
+}
+
+function getServerStoragePath(value: any): string | null {
+  if (!value) return null;
+  const raw = String(value).trim();
+  if (!raw || raw.startsWith('data:') || raw.startsWith('blob:') || raw.startsWith('idb://')) return null;
+  if (!raw.startsWith('http://') && !raw.startsWith('https://')) {
+    return raw.replace(/^\/+/, '');
+  }
+  try {
+    const parsed = new URL(raw);
+    const marker = '/storage/v1/object/';
+    const idx = parsed.pathname.indexOf(marker);
+    if (idx === -1) return null;
+    const parts = parsed.pathname.slice(idx + marker.length).split('/').filter(Boolean);
+    if (parts.length < 3) return null;
+    parts.shift(); // public | sign | authenticated
+    parts.shift(); // bucket
+    return decodeURIComponent(parts.join('/')) || null;
+  } catch {
+    return null;
+  }
+}
+
+function isOwnedStoragePath(cleanPath: string, uid: string, rawUserId: string): boolean {
+  if (!cleanPath || !uid) return false;
+  const firstSegment = cleanPath.split('/')[0];
+  if (!firstSegment) return false;
+  return firstSegment === uid || (Boolean(rawUserId) && firstSegment === rawUserId);
+}
+
+app.post('/api/storage/upload', async (req, res) => {
+  try {
+    const identity = await resolveVerifiedServerIdentity(req);
+    if (!identity.verified || !identity.uid) {
+      return res.status(401).json({ success: false, error: 'Authentication required.' });
+    }
+
+    const db = identity.adminDb || identity.userClient;
+    if (!db) {
+      return res.status(503).json({
+        success: false,
+        error: 'Remote Supabase storage client is not available for this session.',
+      });
+    }
+
+    const { fileDataUrl, base64Data, fileName, contentType, folder } = req.body || {};
+    let mime = typeof contentType === 'string' && contentType.trim() ? contentType.trim() : 'application/octet-stream';
+    let b64 = typeof base64Data === 'string' ? base64Data.trim() : '';
+
+    if (!b64 && typeof fileDataUrl === 'string' && fileDataUrl.startsWith('data:')) {
+      const commaIdx = fileDataUrl.indexOf(',');
+      if (commaIdx !== -1) {
+        const meta = fileDataUrl.slice(5, commaIdx);
+        const mimeMatch = meta.match(/^([^;]+)/);
+        if (mimeMatch?.[1]) mime = mimeMatch[1];
+        b64 = fileDataUrl.slice(commaIdx + 1);
+      }
+    }
+
+    if (!b64) {
+      return res.status(400).json({ success: false, error: 'Missing file content.' });
+    }
+
+    const fileBuffer = Buffer.from(b64, 'base64');
+    if (!fileBuffer.length) {
+      return res.status(400).json({ success: false, error: 'Uploaded file is empty.' });
+    }
+
+    const safeFolder = String(folder || 'uploads')
+      .replace(/[^a-zA-Z0-9/_-]/g, '_')
+      .replace(/^\/+|\/+$/g, '')
+      .slice(0, 60) || 'uploads';
+    const safeName = String(fileName || 'upload')
+      .replace(/[^a-zA-Z0-9._-]/g, '_')
+      .slice(0, 100) || 'upload';
+    const objectPath = `${identity.uid}/${safeFolder}/${crypto.randomUUID()}-${safeName}`;
+
+    const envBucket = process.env.VITE_SUPABASE_MEDIA_BUCKET || process.env.SUPABASE_MEDIA_BUCKET || 'user-media';
+    const buckets = Array.from(new Set([envBucket, 'user-media', 'washek-media', 'media'].filter(Boolean)));
+
+    if (identity.adminDb) {
+      try {
+        const { data: bucketData, error: bucketGetErr } = await identity.adminDb.storage.getBucket(buckets[0]);
+        if (bucketGetErr || !bucketData) {
+          await identity.adminDb.storage.createBucket(buckets[0], { public: false }).catch(() => {});
+        }
+      } catch {
+        // ignore bucket check failure and continue through candidates
+      }
+    }
+
+    let uploadedBucket: string | null = null;
+    let lastUploadErr: any = null;
+    for (const bucket of buckets) {
+      try {
+        const { error } = await db.storage.from(bucket).upload(objectPath, fileBuffer, {
+          upsert: false,
+          contentType: mime,
+        });
+        if (!error) {
+          uploadedBucket = bucket;
+          lastUploadErr = null;
+          break;
+        }
+        lastUploadErr = error;
+      } catch (err) {
+        lastUploadErr = err;
+      }
+    }
+
+    if (!uploadedBucket) {
+      return res.status(502).json({
+        success: false,
+        error: lastUploadErr?.message || 'Unable to upload file to Supabase storage.',
+      });
+    }
+
+    let fileUrl: string | null = null;
+    try {
+      const { data: signedData } = await db.storage.from(uploadedBucket).createSignedUrl(objectPath, 3600);
+      if (signedData?.signedUrl) {
+        fileUrl = signedData.signedUrl;
+      }
+    } catch {
+      // signedUrl optional
+    }
+
+    return res.json({
+      success: true,
+      path: objectPath,
+      bucket: uploadedBucket,
+      file_url: fileUrl,
+    });
+  } catch (err: any) {
+    console.error('[server.ts /api/storage/upload error]', err);
+    return res.status(500).json({
+      success: false,
+      error: err?.message || 'Storage upload failed.',
+    });
+  }
+});
+
+app.post('/api/storage/signed-url', async (req, res) => {
+  try {
+    const identity = await resolveVerifiedServerIdentity(req);
+    if (!identity.verified || !identity.uid) {
+      return res.status(401).json({ success: false, error: 'Authentication required.' });
+    }
+    const db = identity.adminDb || identity.userClient;
+    if (!db) {
+      return res.status(503).json({ success: false, error: 'Storage client unavailable.' });
+    }
+
+    const cleanPath = getServerStoragePath(req.body?.path || req.body?.value);
+    if (!cleanPath || !isOwnedStoragePath(cleanPath, identity.uid, identity.rawUserId)) {
+      return res.status(403).json({ success: false, error: 'Access denied for requested storage path.' });
+    }
+
+    const expiresIn = Math.min(Math.max(Number(req.body?.expiresIn) || 3600, 60), 604800);
+    const envBucket = process.env.VITE_SUPABASE_MEDIA_BUCKET || process.env.SUPABASE_MEDIA_BUCKET || 'user-media';
+    const buckets = Array.from(new Set([envBucket, 'user-media', 'washek-media', 'media'].filter(Boolean)));
+
+    for (const bucket of buckets) {
+      let targetPath = cleanPath;
+      if (targetPath.startsWith(`${bucket}/`)) {
+        targetPath = targetPath.slice(bucket.length + 1);
+      }
+      try {
+        const { data, error } = await db.storage.from(bucket).createSignedUrl(targetPath, expiresIn);
+        if (!error && data?.signedUrl) {
+          return res.json({ success: true, signedUrl: data.signedUrl, bucket });
+        }
+      } catch {
+        // try next bucket
+      }
+    }
+
+    return res.status(404).json({ success: false, error: 'Media object not found.' });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to sign media URL.' });
+  }
+});
+
+app.post('/api/storage/delete', async (req, res) => {
+  try {
+    const identity = await resolveVerifiedServerIdentity(req);
+    if (!identity.verified || !identity.uid) {
+      return res.status(401).json({ success: false, error: 'Authentication required.' });
+    }
+    const db = identity.adminDb || identity.userClient;
+    if (!db) {
+      return res.status(503).json({ success: false, error: 'Storage client unavailable.' });
+    }
+
+    const cleanPath = getServerStoragePath(req.body?.path || req.body?.value);
+    if (!cleanPath || !isOwnedStoragePath(cleanPath, identity.uid, identity.rawUserId)) {
+      return res.status(403).json({ success: false, error: 'Access denied for requested storage path.' });
+    }
+
+    const envBucket = process.env.VITE_SUPABASE_MEDIA_BUCKET || process.env.SUPABASE_MEDIA_BUCKET || 'user-media';
+    const buckets = Array.from(new Set([envBucket, 'user-media', 'washek-media', 'media'].filter(Boolean)));
+
+    for (const bucket of buckets) {
+      let targetPath = cleanPath;
+      if (targetPath.startsWith(`${bucket}/`)) {
+        targetPath = targetPath.slice(bucket.length + 1);
+      }
+      try {
+        const { error } = await db.storage.from(bucket).remove([targetPath]);
+        if (!error) {
+          return res.json({ success: true });
+        }
+      } catch {
+        // try next bucket
+      }
+    }
+
+    return res.json({ success: false });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to delete storage object.' });
+  }
+});
+
+const SYNC_ALLOWED_TABLES = new Set(['progress_photos', 'form_analyses', 'saved_meals', 'profiles']);
+const PROTECTED_PROFILE_FIELDS = new Set([
+  'id',
+  'user_id',
+  'subscription_plan',
+  'subscription_status',
+  'subscription_tier',
+  'plan',
+  'tier',
+  'stripe_customer_id',
+  'stripe_subscription_id',
+  'stripe_price_id',
+  'subscription_cancelled_at',
+  'subscription_grace_until',
+  'subscription_updated_at',
+  'has_used_trial',
+  'trial_used',
+  'role',
+  'is_admin',
+]);
+
+function extractServerUnknownColumn(err: any): string | null {
+  const msg = String(err?.message || err?.details || '');
+  const match =
+    msg.match(/Could not find the ['"]([^'"]+)['"] column/i) ||
+    msg.match(/column ['"]?([a-zA-Z0-9_]+)['"]?(?: of relation)?/i);
+  return match?.[1] || null;
+}
+
+function isMissingRelationError(err: any): boolean {
+  const code = String(err?.code || '');
+  const msg = String(err?.message || '').toLowerCase();
+  return code === '42P01' || code === 'PGRST205' || msg.includes('does not exist') && msg.includes('relation') || msg.includes('could not find the table');
+}
+
+app.post('/api/entity/sync', async (req, res) => {
+  try {
+    const identity = await resolveVerifiedServerIdentity(req);
+    if (!identity.verified || !identity.uid) {
+      return res.status(401).json({ success: false, error: 'Authentication required.' });
+    }
+
+    const db = identity.adminDb || identity.userClient;
+    if (!db) {
+      return res.status(503).json({ success: false, error: 'Supabase database bridge unavailable.' });
+    }
+
+    const { table, operation, id, payload, limit } = req.body || {};
+    if (typeof table !== 'string' || !SYNC_ALLOWED_TABLES.has(table)) {
+      return res.status(400).json({ success: false, error: 'Unsupported sync table.' });
+    }
+    if (!['list', 'insert', 'update', 'delete'].includes(String(operation || ''))) {
+      return res.status(400).json({ success: false, error: 'Unsupported sync operation.' });
+    }
+
+    const ownerUid = identity.uid;
+    const ownerField = table === 'profiles' ? 'id' : 'user_id';
+    const maxRows = Math.min(Math.max(Number(limit) || 100, 1), 500);
+
+    if (operation === 'list') {
+      const { data, error } = await db
+        .from(table)
+        .select('*')
+        .eq(ownerField, ownerUid)
+        .limit(maxRows);
+
+      if (error) {
+        if (isMissingRelationError(error)) {
+          return res.json({ success: true, data: [], skippedMissingTable: true });
+        }
+        return res.status(400).json({ success: false, error: error.message });
+      }
+      return res.json({ success: true, data: Array.isArray(data) ? data : [] });
+    }
+
+    if (operation === 'delete') {
+      if (table === 'profiles') {
+        return res.status(403).json({ success: false, error: 'Cannot delete profile via entity sync.' });
+      }
+      if (!id) {
+        return res.status(400).json({ success: false, error: 'Record id is required.' });
+      }
+      const { error } = await db
+        .from(table)
+        .delete()
+        .eq('id', String(id))
+        .eq('user_id', ownerUid);
+
+      if (error) {
+        if (isMissingRelationError(error) || /invalid input syntax for type uuid/i.test(String(error.message || ''))) {
+          return res.json({ success: true, deleted: true, skipped: true });
+        }
+        return res.status(400).json({ success: false, error: error.message });
+      }
+      return res.json({ success: true, deleted: true });
+    }
+
+    const rawObj = payload && typeof payload === 'object' ? { ...payload } : {};
+    delete rawObj.resolved_photo_url;
+    if (table === 'profiles') {
+      for (const pf of PROTECTED_PROFILE_FIELDS) {
+        delete rawObj[pf];
+      }
+    } else {
+      rawObj.user_id = ownerUid;
+    }
+
+    if (operation === 'insert') {
+      const rowId = rawObj.id && isValidUUID(rawObj.id) ? rawObj.id : crypto.randomUUID();
+      const candidate = { ...rawObj, id: table === 'profiles' ? ownerUid : rowId };
+
+      for (let attempt = 0; attempt < 8; attempt++) {
+        const { data, error } = await db.from(table).insert(candidate).select().single();
+        if (!error && data) {
+          return res.json({ success: true, data });
+        }
+        if (error) {
+          if (isMissingRelationError(error)) {
+            return res.json({ success: true, data: candidate, skippedMissingTable: true });
+          }
+          const unknownCol = extractServerUnknownColumn(error);
+          if (unknownCol && unknownCol in candidate) {
+            delete candidate[unknownCol];
+            continue;
+          }
+          return res.status(400).json({ success: false, error: error.message });
+        }
+      }
+      return res.status(400).json({ success: false, error: 'Unable to insert entity row.' });
+    }
+
+    // operation === 'update'
+    const targetId = table === 'profiles' ? ownerUid : String(id || rawObj.id || '');
+    if (!targetId) {
+      return res.status(400).json({ success: false, error: 'Target record id is required.' });
+    }
+    const updatePatch = { ...rawObj };
+    delete updatePatch.id;
+    delete updatePatch.user_id;
+
+    for (let attempt = 0; attempt < 8; attempt++) {
+      let query = db.from(table).update(updatePatch).eq(table === 'profiles' ? 'id' : 'id', targetId);
+      if (table !== 'profiles') {
+        query = query.eq('user_id', ownerUid);
+      }
+      const { data, error } = await query.select().maybeSingle();
+      if (!error) {
+        return res.json({ success: true, data: data || null });
+      }
+      if (isMissingRelationError(error)) {
+        return res.json({ success: true, data: null, skippedMissingTable: true });
+      }
+      const unknownCol = extractServerUnknownColumn(error);
+      if (unknownCol && unknownCol in updatePatch) {
+        delete updatePatch[unknownCol];
+        continue;
+      }
+      return res.status(400).json({ success: false, error: error.message });
+    }
+
+    return res.status(400).json({ success: false, error: 'Unable to update entity row.' });
+  } catch (err: any) {
+    console.error('[server.ts /api/entity/sync error]', err);
+    return res.status(500).json({ success: false, error: err?.message || 'Entity sync failed.' });
   }
 });
 

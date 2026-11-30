@@ -10,13 +10,19 @@ import { COUNTRIES, LANGUAGES, getCountryDefaults } from '@/lib/countries';
 import { useAppSettings } from '@/lib/AppSettingsContext';
 import { useAuth } from '@/lib/AuthContext';
 import { supabase } from '@/lib/supabase';
-import { supabaseApi, ensureValidUuid, markUserOnboarded } from '@/lib/supabaseApi';
+import { supabaseApi, ensureValidUuid, markUserOnboarded, invalidateCurrentUserCache, clearSignupOnboardingPending } from '@/lib/supabaseApi';
 import { cn } from '@/lib/utils';
 import TrainingTypeSelect from '@/components/onboarding/TrainingTypeSelect';
 import { CALISTHENICS_GOALS, WEIGHT_GOALS, buildWeekPrompt } from '@/lib/trainingTypes';
 import { build12WeekMicrocycles, buildSingleWeekMicrocycle, buildScientificBaselineWeekOne, WEEK_CONFIGS } from '@/lib/periodizationEngine';
 import { sanitizeMicrocycleExclusions } from '@/lib/programExclusions';
-import { WEEKDAYS, WEEKDAY_SHORT, sortWeekdays, parseWorkoutDaysFromText } from '@/lib/workoutSchedule';
+import {
+  WEEKDAYS,
+  WEEKDAY_SHORT,
+  sortWeekdays,
+  parseWorkoutDaysFromText,
+  analyzeScheduleFatigue,
+} from '@/lib/workoutSchedule';
 import { useProgramCooldown, recordProgramGenerated, checkProgramGenerationLock } from '@/lib/programCooldown';
 import { calcNutritionGoals } from '@/lib/nutritionGoals';
 import { setCachedActiveProgram } from '@/lib/cacheStore';
@@ -159,8 +165,14 @@ function CountrySelect({ value, onChange }) {
 export default function Onboarding() {
   const navigate = useNavigate();
   const { settings, updateSettings } = useAppSettings();
-  const { user, setUser } = useAuth();
+  const { user, setUser, completeSignupOnboarding } = useAuth();
   const { isLocked: isProgramLocked, remainingDays: programRemainingDays } = useProgramCooldown(user);
+  const [loading, setLoading] = useState(false);
+  const [progress, setProgress] = useState(0);
+  const [loadingPhase, setLoadingPhase] = useState('');
+  const generationStartedRef = useRef(false);
+  const showProgramLocked =
+    isProgramLocked && !loading && !generationStartedRef.current && user?.onboarded !== false;
 
   const [step, setStep] = useState(0);
   const [firstName, setFirstName] = useState('');
@@ -174,10 +186,6 @@ export default function Onboarding() {
   const [timeframe, setTimeframe] = useState('');
   const [equipment, setEquipment] = useState('');
   const [requirements, setRequirements] = useState('');
-  const [loading, setLoading] = useState(false);
-  const [progress, setProgress] = useState(0);
-  const [loadingPhase, setLoadingPhase] = useState('');
-  const generationStartedRef = useRef(false);
   const [age, setAge] = useState('');
   const [weightLbs, setWeightLbs] = useState('');
   const [heightFt, setHeightFt] = useState('');
@@ -305,7 +313,7 @@ export default function Onboarding() {
   const handleGenerate = async () => {
     if (loading || generationStartedRef.current) return;
 
-    if (isProgramLocked) {
+    if (showProgramLocked) {
       toast.error(
         `Workout program generation is locked. You can generate a new program in ${programRemainingDays} day${programRemainingDays === 1 ? '' : 's'}.`
       );
@@ -324,40 +332,41 @@ export default function Onboarding() {
     });
 
     try {
-      let user = null;
+      let authUser = null;
       try {
         const { data: authData } = await supabase.auth.getUser();
         if (authData?.user) {
-          user = authData.user;
+          authUser = authData.user;
         }
       } catch (err) {
         console.debug('[ONBOARDING] getUser note:', err);
       }
 
-      if (!user?.id) {
+      if (!authUser?.id) {
         try {
           const profileUser = await supabaseApi.auth.me();
           if (profileUser) {
-            user = profileUser;
+            authUser = profileUser;
           }
         } catch (err) {
           console.debug('[ONBOARDING] me note:', err);
         }
       }
 
-      if (!user?.id) {
+      if (!authUser?.id) {
         try {
           const cached = localStorage.getItem('washek_user');
           if (cached) {
-            user = JSON.parse(cached);
+            authUser = JSON.parse(cached);
           }
         } catch (err) {
           console.debug('[ONBOARDING] localStorage note:', err);
         }
       }
 
-      const rawUserId = user?.id || user?.uid;
+      const rawUserId = authUser?.id || authUser?.uid || user?.id || user?.uid;
       const validUserId = ensureValidUuid(rawUserId || 'athlete-' + Date.now());
+      const resolvedEmail = authUser?.email || user?.email || '';
 
       const parsedAge = Number.parseInt(age, 10);
       const enteredWeight = Number.parseFloat(weightLbs);
@@ -461,7 +470,7 @@ export default function Onboarding() {
       } catch (profileError) {
         console.warn('[Onboarding] Profile upsert notice:', profileError);
       }
-      markUserOnboarded(validUserId, user?.email);
+      markUserOnboarded(validUserId, resolvedEmail || existingProfile?.email);
 
       // Sync local storage so user and app immediately recognise onboarded state
       try {
@@ -472,6 +481,7 @@ export default function Onboarding() {
           JSON.stringify({
             ...parsedLocal,
             ...profileData,
+            email: resolvedEmail || existingProfile?.email || parsedLocal?.email || '',
             training_days: resolvedWorkoutDays,
             id: validUserId,
             onboarded: true,
@@ -638,7 +648,7 @@ export default function Onboarding() {
         });
 
         const timeoutPromise = new Promise((_, reject) =>
-          setTimeout(() => reject(new Error('AI timeout')), 15000)
+          setTimeout(() => reject(new Error('AI timeout')), 22000)
         );
 
         const parsed = await Promise.race([aiPromise, timeoutPromise]);
@@ -728,9 +738,16 @@ export default function Onboarding() {
 
       const nowIso = new Date().toISOString();
 
+      const scheduleFatigue = analyzeScheduleFatigue(resolvedWorkoutDays);
+      const overviewNote = scheduleFatigue.isEveryDay
+        ? `A tailored 12-week daily (${resolvedWorkoutDays.length}-day) periodized program integrating ${profileData.primary_goal || 'your goals'} with built-in CNS fatigue management, 48h muscle spacing, and active recovery modulation.`
+        : scheduleFatigue.isHighFrequency
+          ? `A tailored 12-week (${resolvedWorkoutDays.length}-day) periodized program uniting ${profileData.primary_goal || 'your goals'} with structured recovery modulation and progressive overload.`
+          : `A comprehensive 12-week periodized program tailored to ${profileData.primary_goal || 'your goals'} across Foundation, Intensification, and Peak phases with active fatigue management.`;
+
       const programPayload = {
         user_id: validUserId,
-        created_by: user?.email || user?.id || validUserId,
+        created_by: resolvedEmail || existingProfile?.email || validUserId,
         created_at: nowIso,
         program_name:
           `${resolvedFirstName || 'Athlete'}'s ${
@@ -742,8 +759,7 @@ export default function Onboarding() {
           } Program`,
         duration_weeks: 12,
         macrocycle: {
-          overview:
-            'A comprehensive 12-week periodized program covering Foundation, Intensification, and Peak performance, updated continuously via post-workout check-ins.',
+          overview: overviewNote,
           training_days: resolvedWorkoutDays,
           athlete_profile: {
             first_name: resolvedFirstName,
@@ -847,30 +863,46 @@ export default function Onboarding() {
       } catch (profSyncErr) {
         console.debug('[Onboarding] Profile sync note:', profSyncErr);
       }
-      markUserOnboarded(validUserId, user?.email);
+      const athleteEmail = resolvedEmail || existingProfile?.email || '';
+      markUserOnboarded(validUserId, athleteEmail);
       queueQuickStartAfterOnboarding({
         id: validUserId,
-        email: user?.email || profileData?.email || '',
+        email: athleteEmail,
       });
+      supabaseApi.auth
+        .updateMe({
+          ...profileData,
+          training_days: resolvedWorkoutDays,
+          active_program_id: savedProgram.id,
+          last_program_generated_at: nowIso,
+          calorie_target: personalizedNutrition.calories,
+          protein_target: personalizedNutrition.protein,
+          carbs_target: personalizedNutrition.carbs,
+          fat_target: personalizedNutrition.fat,
+          onboarded: true,
+        })
+        .catch(() => {});
 
       // Sync active program to localStorage for instant hydration on dashboard and profile
       try {
         localStorage.setItem('washek_active_program', JSON.stringify(savedProgram));
         setCachedActiveProgram(savedProgram, validUserId);
-        if (user?.email) {
-          setCachedActiveProgram(savedProgram, user.email);
+        if (athleteEmail) {
+          setCachedActiveProgram(savedProgram, athleteEmail);
         }
       } catch (cacheErr) {
         console.debug('[Onboarding] Active program cache note:', cacheErr);
       }
 
       // Sync updated profile with macros and active program into localStorage & AuthContext
+      let nextStoredUser = null;
       try {
         const rawLocal = localStorage.getItem('washek_user');
         const parsedLocal = rawLocal ? JSON.parse(rawLocal) : {};
-        const nextStoredUser = {
+        nextStoredUser = {
           ...parsedLocal,
           ...profileData,
+          email: athleteEmail || parsedLocal?.email || '',
           training_days: resolvedWorkoutDays,
           id: validUserId,
           active_program_id: savedProgram.id,
@@ -885,6 +917,7 @@ export default function Onboarding() {
           onboarded: true,
         };
         localStorage.setItem('washek_user', JSON.stringify(nextStoredUser));
+        invalidateCurrentUserCache();
         setUser?.((prev) => ({ ...(prev || {}), ...nextStoredUser }));
       } catch (uSyncErr) {
         console.debug('[Onboarding] User localStorage sync note:', uSyncErr);
@@ -895,29 +928,28 @@ export default function Onboarding() {
           new CustomEvent('washek-program-updated', { detail: { program: savedProgram } })
         );
         window.dispatchEvent(
-          new CustomEvent('washek-profile-updated', { detail: { profile: profileData } })
+          new CustomEvent('washek-profile-updated', { detail: { profile: nextStoredUser || profileData } })
         );
+        window.dispatchEvent(new Event('washek_user_changed'));
       } catch (evErr) {
         console.debug('[Onboarding] Event dispatch note:', evErr);
       }
 
       recordProgramGenerated(validUserId);
-      await queryClientInstance.invalidateQueries({ queryKey: ['active_program'] });
-      await queryClientInstance.invalidateQueries({ queryKey: ['programs'] });
-      await queryClientInstance.invalidateQueries({ queryKey: ['workout-program-cooldown'] });
-      await queryClientInstance.invalidateQueries({ queryKey: ['user_profile'] });
-      await queryClientInstance.invalidateQueries({ queryKey: ['profile'] });
-      await queryClientInstance.invalidateQueries();
+      void Promise.allSettled([
+        queryClientInstance.invalidateQueries({ queryKey: ['active_program'] }),
+        queryClientInstance.invalidateQueries({ queryKey: ['programs'] }),
+        queryClientInstance.invalidateQueries({ queryKey: ['workout-program-cooldown'] }),
+        queryClientInstance.invalidateQueries({ queryKey: ['user_profile'] }),
+        queryClientInstance.invalidateQueries({ queryKey: ['profile'] }),
+      ]);
 
-      // ALL 15 STEPS COMPLETE -> 100%
+      clearSignupOnboardingPending();
+      completeSignupOnboarding?.();
       setProgress(100);
-      setLoadingPhase(
-        'All 12 weeks ready — let’s get to work!'
-      );
+      setLoadingPhase('All 12 weeks ready — opening your app!');
 
-      await new Promise(resolve =>
-        window.setTimeout(resolve, 800)
-      );
+      await new Promise((resolve) => window.setTimeout(resolve, 180));
 
       navigate('/', { replace: true });
     } catch (error) {
@@ -976,7 +1008,7 @@ export default function Onboarding() {
           ))}
         </div>
 
-        {isProgramLocked && (
+        {showProgramLocked && (
           <div className="mt-3 p-3.5 rounded-2xl bg-primary/10 border border-primary/20 flex items-center gap-3 text-xs text-foreground">
             <Lock className="w-4 h-4 text-primary shrink-0" />
             <div className="flex-1">
@@ -1844,6 +1876,11 @@ export default function Onboarding() {
                     ? `Your workouts will be scheduled on: ${workoutDays.join(', ')}.`
                     : 'Select at least one day you want to train.'}
                 </p>
+                {workoutDays.length >= 6 && (
+                  <p className="text-[10px] text-primary mt-1 font-medium">
+                    High-frequency fatigue management enabled: your 12-week split automatically spaces muscle groups, caps daily sets, and schedules low-CNS active recovery sessions so you never burn out.
+                  </p>
+                )}
               </div>
 
               <div className="bg-muted/50 rounded-2xl p-4 border border-border">
@@ -1910,17 +1947,12 @@ export default function Onboarding() {
                 size="lg"
                 className={cn(
                   "relative overflow-hidden flex-1 h-14 text-base sm:text-lg font-heading font-semibold transition-all",
-                  isProgramLocked && "cursor-not-allowed opacity-60"
+                  showProgramLocked && "cursor-not-allowed opacity-60"
                 )}
-                disabled={!step4Valid || loading || isProgramLocked}
+                disabled={!step4Valid || loading || showProgramLocked}
                 onClick={handleGenerate}
               >
-                {isProgramLocked ? (
-                  <div className="flex items-center justify-center gap-2 text-muted-foreground">
-                    <Lock className="w-5 h-5 text-muted-foreground" />
-                    <span>Build My Program (Locked · {programRemainingDays}d)</span>
-                  </div>
-                ) : loading ? (
+                {loading ? (
                   <>
                     {/* Visual progress fill directly inside the button */}
                     <div
@@ -1941,6 +1973,11 @@ export default function Onboarding() {
                       </span>
                     </div>
                   </>
+                ) : showProgramLocked ? (
+                  <div className="flex items-center justify-center gap-2 text-muted-foreground">
+                    <Lock className="w-5 h-5 text-muted-foreground" />
+                    <span>Build My Program (Locked · {programRemainingDays}d)</span>
+                  </div>
                 ) : (
                   <>
                     Build My Program

@@ -153,7 +153,7 @@ export default function NutritionSummary({ entries, user, logs, program }) {
         </Link>
       </div>
 
-      <div className="mb-4 bg-slate-100/90 dark:bg-background/50 p-3 rounded-2xl border border-slate-200/80 dark:border-white/[0.06] relative z-10">
+      <div className="mb-4 bg-slate-50/90 dark:bg-background/50 p-3 rounded-2xl border border-slate-200/75 dark:border-white/[0.06] relative z-10">
         <div className="flex items-center justify-between mb-2">
           <span className="text-xs text-muted-foreground font-medium">
             Calories Consumed
@@ -164,7 +164,7 @@ export default function NutritionSummary({ entries, user, logs, program }) {
           </span>
         </div>
 
-        <div className="h-2.5 rounded-full bg-slate-200/80 dark:bg-muted/80 overflow-hidden relative">
+        <div className="h-2.5 rounded-full bg-slate-100 dark:bg-muted/80 overflow-hidden relative">
           <div
             className="h-full rounded-full bg-gradient-to-r from-primary via-blue-500 to-accent transition-all duration-500 shadow-[0_0_12px_rgba(37,99,235,0.5)]"
             style={{

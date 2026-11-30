@@ -210,6 +210,48 @@ export function resolveWorkoutDays(options = {}) {
 }
 
 /**
+ * Analyzes a weekly workout day schedule for consecutive training streaks and
+ * high-frequency systemic/CNS fatigue risk (e.g. 5, 6, or 7 days/week).
+ */
+export function analyzeScheduleFatigue(workoutDaysInput = []) {
+  const workoutDays = resolveWorkoutDays({ workoutDays: workoutDaysInput });
+  const count = workoutDays.length;
+  const activeIndices = new Set(workoutDays.map((d) => WEEKDAYS.indexOf(d)).filter((i) => i >= 0));
+
+  let maxConsecutiveDays = count === 7 ? 7 : 0;
+  if (count > 0 && count < 7) {
+    // Check circular 14-day window to catch Sunday -> Monday wrap-around streaks
+    let streak = 0;
+    for (let i = 0; i < 14; i++) {
+      if (activeIndices.has(i % 7)) {
+        streak += 1;
+        if (streak > maxConsecutiveDays) maxConsecutiveDays = streak;
+      } else {
+        streak = 0;
+      }
+    }
+    maxConsecutiveDays = Math.min(7, maxConsecutiveDays);
+  }
+
+  const isEveryDay = count === 7;
+  const isHighFrequency = count >= 6 || maxConsecutiveDays >= 5;
+  const maxSetsPerCompound = isEveryDay ? 3 : count >= 5 ? 4 : 4;
+  const maxSetsPerAccessory = isEveryDay ? 3 : count === 6 ? 3 : 4;
+  const maxExercisesPerSession = isEveryDay ? 4 : count === 6 ? 4 : 5;
+
+  return {
+    workoutDays,
+    daysPerWeek: count,
+    maxConsecutiveDays,
+    isEveryDay,
+    isHighFrequency,
+    maxSetsPerCompound,
+    maxSetsPerAccessory,
+    maxExercisesPerSession,
+  };
+}
+
+/**
  * Ensures every active day in a microcycle is labeled with its exact weekday name
  * (e.g. "Monday - Upper Push Hypertrophy") instead of generic "Day 1", "Day 2", etc.
  */

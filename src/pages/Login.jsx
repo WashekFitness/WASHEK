@@ -1,7 +1,6 @@
 import { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '@/lib/AuthContext';
-import { supabase } from '@/lib/supabase';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { toast } from 'sonner';
@@ -10,7 +9,7 @@ import { BRAND_LOGO_SRC, handleBrandLogoError } from '@/lib/brandLogo';
 
 export default function Login() {
   const navigate = useNavigate();
-  const { signInWithEmail, signUpWithEmail, resetPassword, syncSupabaseSession } = useAuth();
+  const { signInWithEmail, signUpWithEmail, resetPassword } = useAuth();
 
   const [mode, setMode] = useState('login');
   const [email, setEmail] = useState('');
@@ -28,86 +27,12 @@ export default function Login() {
   const [quickResetSent, setQuickResetSent] = useState(false);
   const [quickResetLoading, setQuickResetLoading] = useState(false);
 
-  // Passwordless 6-digit email sign-in code (links genuine Supabase cloud session for billing)
-  const [otpMode, setOtpMode] = useState(false);
-  const [otpSent, setOtpSent] = useState(false);
-  const [otpCode, setOtpCode] = useState('');
-  const [otpBusy, setOtpBusy] = useState(false);
-
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     if (params.get('deleted') === 'true') {
       // Account deleted redirect
     }
   }, []);
-
-  const handleSendEmailSignInCode = async (targetEmail) => {
-    const clean = (targetEmail || email || '').trim().toLowerCase();
-    if (!clean) {
-      toast.error('Please enter your email address first.');
-      return;
-    }
-    setOtpBusy(true);
-    try {
-      const { error } = await supabase.auth.signInWithOtp({
-        email: clean,
-        options: {
-          shouldCreateUser: false,
-          emailRedirectTo: `${window.location.origin}/`,
-        },
-      });
-      if (error) throw error;
-      setEmail(clean);
-      setOtpMode(true);
-      setOtpSent(true);
-      setDiagnosticNotice(null);
-    } catch (err) {
-      toast.error(err?.message || 'Unable to send email sign-in code right now.');
-    } finally {
-      setOtpBusy(false);
-    }
-  };
-
-  const handleVerifyEmailSignInCode = async (e) => {
-    e?.preventDefault();
-    const clean = email.trim().toLowerCase();
-    const token = otpCode.trim();
-    if (!clean || !token || otpBusy) return;
-
-    setOtpBusy(true);
-    try {
-      const { data, error } = await supabase.auth.verifyOtp({
-        email: clean,
-        token,
-        type: 'email',
-      });
-      if (error || !data?.session?.access_token) {
-        throw new Error(error?.message || 'Invalid or expired 6-digit code.');
-      }
-
-      const syncRes = await fetch('/api/auth/sync-vault-after-otp', {
-        method: 'POST',
-        credentials: 'include',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${data.session.access_token}`,
-        },
-        body: JSON.stringify({}),
-      });
-      const syncData = await syncRes.json().catch(() => null);
-
-      await syncSupabaseSession?.(
-        data.session,
-        syncData?.profile || null,
-        syncData?.serverSessionToken || ''
-      );
-      navigate('/', { replace: true });
-    } catch (err) {
-      toast.error(err?.message || 'Invalid or expired 6-digit sign-in code.');
-    } finally {
-      setOtpBusy(false);
-    }
-  };
 
   const handleQuickReset = async (targetEmail) => {
     const clean = (targetEmail || email || '').trim();
@@ -151,11 +76,11 @@ export default function Login() {
         }
 
         try {
-          await signUpWithEmail(cleanEmail, password, {
+          const createdUser = await signUpWithEmail(cleanEmail, password, {
             firstName: firstName.trim(),
             lastName: lastName.trim(),
           });
-          navigate('/');
+          navigate(createdUser?._justSignedUp ? '/onboarding' : '/', { replace: true });
         } catch (signupErr) {
           const errText = signupErr?.message || '';
           const isEmailInUse =
@@ -168,7 +93,7 @@ export default function Login() {
             // Attempt signing in immediately in case user entered existing password
             try {
               await signInWithEmail(cleanEmail, password);
-              navigate('/');
+              navigate('/', { replace: true });
               return;
             } catch {
               // Seamlessly switch to login tab with clear resolution guidance
@@ -181,7 +106,7 @@ export default function Login() {
         }
       } else {
         await signInWithEmail(cleanEmail, password);
-        navigate('/');
+        navigate('/', { replace: true });
       }
     } catch (error) {
       console.debug('[Auth Note]', error?.message || error);
@@ -331,16 +256,6 @@ export default function Login() {
                 {diagnosticNotice.type === 'incorrect_password' && (
                   <div className="pt-2 space-y-3">
                     <div className="flex flex-wrap items-center gap-2">
-                      <Button
-                        type="button"
-                        size="sm"
-                        disabled={otpBusy}
-                        onClick={() => handleSendEmailSignInCode(diagnosticNotice.email)}
-                        className="h-8 px-3 text-xs font-semibold rounded-xl bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 shadow-sm flex items-center gap-1.5"
-                      >
-                        <Mail className="w-3.5 h-3.5" />
-                        <span>{otpBusy ? 'Sending Code…' : 'Sign In with Email Code'}</span>
-                      </Button>
 
                       <Button
                         type="button"
@@ -450,168 +365,87 @@ export default function Login() {
             </div>
           )}
 
-          {mode === 'login' && otpMode ? (
-            <form onSubmit={otpSent ? handleVerifyEmailSignInCode : (e) => { e.preventDefault(); handleSendEmailSignInCode(email); }} className="space-y-4">
-              <div className="space-y-1">
-                <p className="font-heading font-bold text-sm text-foreground flex items-center gap-1.5">
-                  <Mail className="w-4 h-4 text-primary" />
-                  Sign In with Email Code
-                </p>
-                <p className="text-xs text-muted-foreground">
-                  {otpSent
-                    ? `Enter the 6-digit code sent to ${email} (or click the link in the email).`
-                    : 'We will send a 6-digit sign-in code to your email — no password required.'}
-                </p>
-              </div>
-
-              <Input
-                type="email"
-                placeholder="athlete@washek.com"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                className="rounded-xl h-11 bg-background/50 border-border/70 dark:border-white/10 text-sm focus:border-primary"
-                required
-              />
-
-              {otpSent && (
+          <form onSubmit={submit} className="space-y-4">
+            {mode === 'signup' && (
+              <div className="grid grid-cols-2 gap-3">
                 <Input
-                  type="text"
-                  inputMode="numeric"
-                  placeholder="6-digit code from email"
-                  value={otpCode}
-                  onChange={(e) => setOtpCode(e.target.value)}
-                  className="rounded-xl h-11 bg-background/50 border-border/70 dark:border-white/10 font-mono text-sm tracking-widest"
-                  autoFocus
+                  placeholder="First name"
+                  value={firstName}
+                  onChange={(e) => setFirstName(e.target.value)}
+                  className="rounded-xl h-11 bg-background/50 border-border/70 dark:border-white/10 text-sm focus:border-primary focus:shadow-[0_0_15px_rgba(37,99,235,0.25)] transition-all"
                   required
                 />
-              )}
+                <Input
+                  placeholder="Last name"
+                  value={lastName}
+                  onChange={(e) => setLastName(e.target.value)}
+                  className="rounded-xl h-11 bg-background/50 border-border/70 dark:border-white/10 text-sm focus:border-primary focus:shadow-[0_0_15px_rgba(37,99,235,0.25)] transition-all"
+                />
+              </div>
+            )}
 
-              <Button
-                type="submit"
-                className="w-full h-12 rounded-2xl font-bold font-heading text-sm bg-primary text-primary-foreground hover:bg-primary/95 border border-primary/40 flex items-center justify-center gap-2"
-                disabled={otpBusy || (otpSent && !otpCode.trim())}
-              >
-                {otpBusy
-                  ? 'Verifying…'
-                  : otpSent
-                    ? 'Verify Code & Sign In'
-                    : 'Send 6-Digit Sign-In Code'}
-              </Button>
+            <Input
+              type="email"
+              placeholder="athlete@washek.com"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              className="rounded-xl h-11 bg-background/50 border-border/70 dark:border-white/10 text-sm focus:border-primary focus:shadow-[0_0_15px_rgba(37,99,235,0.25)] transition-all"
+              required
+            />
 
-              {otpSent && (
+            <Input
+              type="password"
+              placeholder="••••••••"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              minLength={6}
+              className="rounded-xl h-11 bg-background/50 border-border/70 dark:border-white/10 text-sm focus:border-primary focus:shadow-[0_0_15px_rgba(37,99,235,0.25)] transition-all"
+              required
+            />
+
+            {mode === 'login' && (
+              <div className="flex items-center justify-end gap-2 text-center">
                 <button
                   type="button"
-                  onClick={() => handleSendEmailSignInCode(email)}
-                  disabled={otpBusy}
-                  className="w-full text-xs text-primary hover:underline text-center font-medium"
+                  className="text-xs font-medium text-muted-foreground hover:text-primary transition-colors"
+                  onClick={() => {
+                    setForgotEmail(email);
+                    setShowForgotPassword(true);
+                  }}
                 >
-                  Resend code to {email}
+                  Forgot password?
                 </button>
+              </div>
+            )}
+
+            <Button
+              type="submit"
+              className="w-full h-12 rounded-2xl font-bold font-heading text-sm bg-primary text-primary-foreground hover:bg-primary/95 transition-all duration-200 active:scale-[0.98] shadow-[0_0_24px_rgba(37,99,235,0.45)] hover:shadow-[0_0_35px_rgba(37,99,235,0.65)] border border-primary/40 flex items-center justify-center gap-2"
+              disabled={loading}
+            >
+              {loading ? (
+                'Processing…'
+              ) : (
+                <>
+                  <span>{mode === 'login' ? 'Sign In' : 'Create Athlete Profile'}</span>
+                  <ArrowRight className="w-4 h-4 ml-1" />
+                </>
               )}
+            </Button>
 
-              <button
-                type="button"
-                className="w-full pt-1 text-xs text-muted-foreground hover:text-primary font-medium text-center transition-colors"
-                onClick={() => {
-                  setOtpMode(false);
-                  setOtpSent(false);
-                  setOtpCode('');
-                }}
-              >
-                Use password sign-in instead
-              </button>
-            </form>
-          ) : (
-            <form onSubmit={submit} className="space-y-4">
-              {mode === 'signup' && (
-                <div className="grid grid-cols-2 gap-3">
-                  <Input
-                    placeholder="First name"
-                    value={firstName}
-                    onChange={(e) => setFirstName(e.target.value)}
-                    className="rounded-xl h-11 bg-background/50 border-border/70 dark:border-white/10 text-sm focus:border-primary focus:shadow-[0_0_15px_rgba(37,99,235,0.25)] transition-all"
-                    required
-                  />
-                  <Input
-                    placeholder="Last name"
-                    value={lastName}
-                    onChange={(e) => setLastName(e.target.value)}
-                    className="rounded-xl h-11 bg-background/50 border-border/70 dark:border-white/10 text-sm focus:border-primary focus:shadow-[0_0_15px_rgba(37,99,235,0.25)] transition-all"
-                  />
-                </div>
-              )}
-
-              <Input
-                type="email"
-                placeholder="athlete@washek.com"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                className="rounded-xl h-11 bg-background/50 border-border/70 dark:border-white/10 text-sm focus:border-primary focus:shadow-[0_0_15px_rgba(37,99,235,0.25)] transition-all"
-                required
-              />
-
-              <Input
-                type="password"
-                placeholder="••••••••"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                minLength={6}
-                className="rounded-xl h-11 bg-background/50 border-border/70 dark:border-white/10 text-sm focus:border-primary focus:shadow-[0_0_15px_rgba(37,99,235,0.25)] transition-all"
-                required
-              />
-
-              {mode === 'login' && (
-                <div className="flex items-center justify-between gap-2 text-center">
-                  <button
-                    type="button"
-                    className="text-xs font-medium text-primary hover:underline transition-colors"
-                    onClick={() => setOtpMode(true)}
-                  >
-                    Sign in with email code
-                  </button>
-                  <button
-                    type="button"
-                    className="text-xs font-medium text-muted-foreground hover:text-primary transition-colors"
-                    onClick={() => {
-                      setForgotEmail(email);
-                      setShowForgotPassword(true);
-                    }}
-                  >
-                    Forgot password?
-                  </button>
-                </div>
-              )}
-
-              <Button
-                type="submit"
-                className="w-full h-12 rounded-2xl font-bold font-heading text-sm bg-primary text-primary-foreground hover:bg-primary/95 transition-all duration-200 active:scale-[0.98] shadow-[0_0_24px_rgba(37,99,235,0.45)] hover:shadow-[0_0_35px_rgba(37,99,235,0.65)] border border-primary/40 flex items-center justify-center gap-2"
-                disabled={loading}
-              >
-                {loading ? (
-                  'Processing…'
-                ) : (
-                  <>
-                    <span>{mode === 'login' ? 'Sign In' : 'Create Athlete Profile'}</span>
-                    <ArrowRight className="w-4 h-4 ml-1" />
-                  </>
-                )}
-              </Button>
-
-              <button
-                type="button"
-                className="w-full pt-2 text-xs text-muted-foreground hover:text-primary font-medium text-center transition-colors"
-                onClick={() => {
-                  setMode(mode === 'login' ? 'signup' : 'login');
-                  setExistingAccountNotice(null);
-                  setOtpMode(false);
-                }}
-              >
-                {mode === 'login'
-                  ? "Don't have an account yet? Create one"
-                  : 'Already have an account? Sign in'}
-              </button>
-            </form>
-          )}
+            <button
+              type="button"
+              className="w-full pt-2 text-xs text-muted-foreground hover:text-primary font-medium text-center transition-colors"
+              onClick={() => {
+                setMode(mode === 'login' ? 'signup' : 'login');
+                setExistingAccountNotice(null);
+              }}
+            >
+              {mode === 'login'
+                ? "Don't have an account yet? Create one"
+                : 'Already have an account? Sign in'}
+            </button>
+          </form>
 
           {/* Security & Sync Pill */}
           <div className="mt-6 pt-5 border-t border-border/40 dark:border-white/5 flex flex-col items-center justify-center gap-1.5 text-[11px] text-muted-foreground/80 font-medium">

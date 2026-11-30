@@ -1,5 +1,22 @@
 import { useSyncExternalStore } from 'react';
+import { toast } from 'sonner';
+import { supabase } from '@/lib/supabase';
 import { supabaseApi, ensureValidUuid } from '@/lib/supabaseApi';
+import { queryClientInstance } from '@/lib/query-client';
+import {
+  fetchKaelAppContext,
+  parseKaelActions,
+  validateKaelRoute,
+} from '@/lib/kaelAppContext';
+import { getKaelSystemPrompt } from '@/lib/trainingTypes';
+import { getLocalDateKey, getUserTimeZone } from '@/lib/dateUtils';
+import {
+  getCurrentMonthKey,
+  getPlanLimit,
+  getServerMessageStats,
+  syncQuotaAcrossApp,
+} from '@/lib/messageLimit';
+import { resolveEffectivePlan } from '@/lib/subscription';
 
 export const STORAGE_MESSAGES_PREFIX = 'washek_kael_messages_';
 export const STORAGE_CHATS_PREFIX = 'washek_kael_chats_';
@@ -7,6 +24,7 @@ export const STORAGE_ACTIVE_PREFIX = 'washek_kael_active_chat_';
 export const STORAGE_DELETED_CHATS_PREFIX = 'washek_kael_deleted_chats_';
 const IDB_NAME = 'washek_kael_db';
 const IDB_STORE = 'kael_state';
+const CONTEXT_MESSAGE_COUNT = 10;
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -579,6 +597,7 @@ function hydrateInitialState() {
     conversations,
     messages: cachedMessages,
     activeChatId,
+    sendingChatIds: {},
     isSending: false,
     hydrated: true,
     syncing: false,
@@ -589,6 +608,16 @@ let state = hydrateInitialState();
 const listeners = new Set();
 let activeRemoteSyncPromise = null;
 let lastStreamPersistAt = 0;
+const activeInFlightAssistantIds = new Set();
+const executedAutoActionKeys = new Set();
+let cachedAppContextText = '';
+let uiCallbacks = {
+  navigate: null,
+  onQuotaUpdate: null,
+  onUserQuotaSync: null,
+  onContextUpdated: null,
+  onReplyComplete: null,
+};
 
 function emitChange() {
   listeners.forEach((listener) => {
@@ -739,10 +768,17 @@ export const kaelStore = {
         state.messages.forEach((m) => {
           if (!m || !m.id || deletedIds.has(getMessageChatId(m))) return;
           const existing = msgMap.get(m.id);
-          if (!existing || m.isStreaming || m._localOnly || (m.content && m.content.length >= (existing.content?.length || 0))) {
+          const isActivelyStreaming = activeInFlightAssistantIds.has(m.id) || Boolean(m.isStreaming);
+          if (
+            !existing ||
+            isActivelyStreaming ||
+            m._localOnly ||
+            (m.content && m.content.length >= (existing.content?.length || 0))
+          ) {
             msgMap.set(m.id, {
               ...(existing || {}),
               ...m,
+              isStreaming: activeInFlightAssistantIds.has(m.id) ? true : Boolean(m.isStreaming),
               _synced: Boolean(existing?._synced || m._synced),
             });
           }
@@ -846,18 +882,53 @@ export const kaelStore = {
     return activeRemoteSyncPromise;
   },
 
-  setSending(isSending) {
-    if (state.isSending === isSending) return;
-    setState({ ...state, isSending });
+  registerUICallbacks(callbacks = {}) {
+    uiCallbacks = {
+      ...uiCallbacks,
+      ...callbacks,
+    };
+    return () => {
+      uiCallbacks = {
+        navigate: null,
+        onQuotaUpdate: null,
+        onUserQuotaSync: null,
+        onContextUpdated: null,
+        onReplyComplete: null,
+      };
+    };
+  },
+
+  setCachedContextText(text) {
+    if (typeof text === 'string' && text) {
+      cachedAppContextText = text;
+    }
+  },
+
+  setSending(isSending, chatId = null) {
+    const targetChatId = chatId || state.activeChatId;
+    if (!targetChatId) return;
+    const nextSendingChatIds = { ...(state.sendingChatIds || {}) };
+    if (isSending) {
+      nextSendingChatIds[targetChatId] = true;
+    } else {
+      delete nextSendingChatIds[targetChatId];
+    }
+    const nextActiveSending = Boolean(nextSendingChatIds[state.activeChatId]);
+    setState({
+      ...state,
+      sendingChatIds: nextSendingChatIds,
+      isSending: nextActiveSending,
+    });
   },
 
   selectChat(chatId) {
     if (!chatId || chatId === state.activeChatId) return;
+    const nextActiveSending = Boolean(state.sendingChatIds?.[chatId]);
     setState(
       {
         ...state,
         activeChatId: chatId,
-        isSending: false,
+        isSending: nextActiveSending,
       },
       { persist: true }
     );
@@ -904,6 +975,8 @@ export const kaelStore = {
 
     const remainingMessages = state.messages.filter((m) => getMessageChatId(m) !== chatId);
     const remainingChats = state.conversations.filter((c) => c.id !== chatId);
+    const nextSendingChatIds = { ...(state.sendingChatIds || {}) };
+    delete nextSendingChatIds[chatId];
 
     let nextConversations = remainingChats;
     let nextActiveId = state.activeChatId;
@@ -930,6 +1003,8 @@ export const kaelStore = {
         conversations: nextConversations,
         messages: remainingMessages,
         activeChatId: nextActiveId,
+        sendingChatIds: nextSendingChatIds,
+        isSending: Boolean(nextSendingChatIds[nextActiveId]),
       },
       { persist: true }
     );
@@ -967,6 +1042,7 @@ export const kaelStore = {
       });
     }
 
+    const previousMessages = state.messages.filter((m) => getMessageChatId(m) === targetChatId);
     const nowIso = new Date().toISOString();
     const assistantIso = new Date(Date.now() + 1).toISOString();
 
@@ -991,6 +1067,11 @@ export const kaelStore = {
       _localOnly: true,
     };
 
+    activeInFlightAssistantIds.add(assistantMessage.id);
+    const nextSendingChatIds = {
+      ...(state.sendingChatIds || {}),
+      [targetChatId]: true,
+    };
     const nextMessages = [...state.messages, userMessage, assistantMessage];
 
     setState(
@@ -999,7 +1080,8 @@ export const kaelStore = {
         conversations: nextConversations,
         activeChatId: targetChatId,
         messages: nextMessages,
-        isSending: true,
+        sendingChatIds: nextSendingChatIds,
+        isSending: Boolean(nextSendingChatIds[targetChatId]),
       },
       { persist: true }
     );
@@ -1029,6 +1111,7 @@ export const kaelStore = {
 
     return {
       chatId: targetChatId,
+      previousMessages,
       userMessage,
       assistantId: assistantMessage.id,
       assistantMessage,
@@ -1064,8 +1147,28 @@ export const kaelStore = {
   },
 
   async finalizeAssistantMessage(chatId, assistantId, responseText, userPromptText) {
+    activeInFlightAssistantIds.delete(assistantId);
     const finalizedAt = new Date().toISOString();
     let finalAssistantRecord = null;
+    const deletedIds = readDeletedChatIds(state.userKey);
+    const isChatDeleted = deletedIds.has(chatId);
+
+    const nextSendingChatIds = { ...(state.sendingChatIds || {}) };
+    if (chatId) {
+      delete nextSendingChatIds[chatId];
+    }
+
+    if (isChatDeleted) {
+      setState(
+        {
+          ...state,
+          sendingChatIds: nextSendingChatIds,
+          isSending: Boolean(nextSendingChatIds[state.activeChatId]),
+        },
+        { persist: false }
+      );
+      return;
+    }
 
     const nextMessages = state.messages.map((m) => {
       if (m.id === assistantId) {
@@ -1108,7 +1211,8 @@ export const kaelStore = {
         ...state,
         conversations: nextConversations,
         messages: nextMessages,
-        isSending: false,
+        sendingChatIds: nextSendingChatIds,
+        isSending: Boolean(nextSendingChatIds[state.activeChatId]),
       },
       { persist: true }
     );
@@ -1137,7 +1241,15 @@ export const kaelStore = {
     }
   },
 
-  failAssistantMessage(assistantId, errorMessageText) {
+  failAssistantMessage(assistantId, errorMessageText, chatId = null) {
+    activeInFlightAssistantIds.delete(assistantId);
+    const targetMsg = state.messages.find((m) => m.id === assistantId);
+    const resolvedChatId = chatId || (targetMsg ? getMessageChatId(targetMsg) : state.activeChatId);
+    const nextSendingChatIds = { ...(state.sendingChatIds || {}) };
+    if (resolvedChatId) {
+      delete nextSendingChatIds[resolvedChatId];
+    }
+
     const nextMessages = state.messages.map((m) => {
       if (m.id === assistantId) {
         return {
@@ -1155,10 +1267,475 @@ export const kaelStore = {
       {
         ...state,
         messages: nextMessages,
-        isSending: false,
+        sendingChatIds: nextSendingChatIds,
+        isSending: Boolean(nextSendingChatIds[state.activeChatId]),
       },
       { persist: true }
     );
+  },
+
+  sendMessageInBackground({
+    text,
+    effectiveUser = null,
+    plan = 'free',
+    settings = {},
+    timeZone = null,
+    cachedContextText = '',
+    currentStats = null,
+  } = {}) {
+    const trimmed = String(text || '').trim();
+    if (!trimmed) return null;
+
+    if (cachedContextText) {
+      cachedAppContextText = cachedContextText;
+    }
+
+    let snapshotUser = effectiveUser;
+    if (!snapshotUser && typeof localStorage !== 'undefined') {
+      try {
+        const raw = localStorage.getItem('washek_user');
+        if (raw) snapshotUser = JSON.parse(raw);
+      } catch {
+        // ignore storage read error
+      }
+    }
+
+    const resolvedPlan = plan || resolveEffectivePlan(snapshotUser);
+    const effectiveTz = timeZone || getUserTimeZone(snapshotUser);
+
+    const {
+      chatId: currentChatId,
+      previousMessages,
+      userMessage,
+      assistantId: temporaryId,
+    } = this.startMessageExchange(trimmed);
+
+    const promise = (async () => {
+      try {
+        let freshContextText = cachedAppContextText;
+        try {
+          const ctx = await fetchKaelAppContext({
+            user: snapshotUser,
+            settings,
+            timeZone: effectiveTz,
+          });
+          if (ctx?.summaryText) {
+            freshContextText = ctx.summaryText;
+            cachedAppContextText = ctx.summaryText;
+            uiCallbacks.onContextUpdated?.(ctx.summaryText);
+          }
+        } catch {
+          // use cached snapshot if refresh fails
+        }
+
+        const firstName =
+          snapshotUser?.first_name ||
+          snapshotUser?.full_name?.split(' ')[0] ||
+          '';
+        const trainingType = snapshotUser?.training_type || 'calisthenics';
+        const lang = settings?.language || 'English';
+
+        const langInstruction =
+          lang !== 'English'
+            ? `\n\nCRITICAL: Respond ENTIRELY in ${lang}. Every word of your response must be in ${lang}.`
+            : '';
+
+        const clarityMandate =
+          `\n\nCOMMUNICATION STYLE MANDATE: Respond in simple, clear language that any athlete can easily understand regardless of experience. Avoid confusing medical, anatomical, or kinesiology jargon (e.g. explain scapular retraction as pulling shoulders back, eccentric as controlled lowering, CNS fatigue as whole-body burnout). If an intuitive real-world analogy helps clarify a movement or sensation, use one. If not needed, keep it direct. Never talk down to the athlete or sound like you are explaining things to a toddler or baby — keep your mature, seasoned coaching presence while ensuring crystal-clear understanding. Do not shorten responses or change programming.`;
+
+        const responseDepthInstruction =
+          resolvedPlan === 'elite'
+            ? `${clarityMandate}\n\nRESPONSE DEPTH & INTELLIGENCE — ELITE: Provide the ultimate masterclass coaching answer (roughly 180–320 words when the question benefits from depth, or concise when a direct answer is best). Break down how muscles and joints move in clear, vivid terms, include at least one '🔐 Elite tip:' or '⚡ Secret:' with insider coaching nuance, and include '🛡️ Elite recovery:' or '🔋 Recovery call:' guidance when fatigue/rest is relevant. Never sacrifice accuracy, safety, or necessary context.`
+            : resolvedPlan === 'performance'
+              ? `${clarityMandate}\n\nRESPONSE DEPTH & INTELLIGENCE — PERFORMANCE: Provide an advanced, highly detailed coaching answer (roughly 130–200 words when the question benefits from depth). Break down movement tempo (concentric/eccentric cadence explained simply as lowering, pausing, and pushing), muscle activation cues, exercise synergy, and practical performance tips. Never sacrifice accuracy, safety, or necessary context.`
+              : resolvedPlan === 'progress'
+                ? `${clarityMandate}\n\nRESPONSE DEPTH & INTELLIGENCE — PROGRESS: Provide a smart, well-explained coaching answer (roughly 80–140 words when the question benefits from depth). Provide the exact recommendation, the practical 'why' behind it, and clear actionable progression steps. Never sacrifice accuracy, safety, or necessary context.`
+                : `${clarityMandate}\n\nRESPONSE DEPTH & INTELLIGENCE — FREE: Keep responses concise and direct (roughly 40–80 words). Provide the 100% accurate recommendation, essential execution cue, and immediate next action in plain English without filler or long introductions. Remember: Free users receive the exact same 100% scientific and safety accuracy, delivered concisely.`;
+
+        const recentHistory = [...previousMessages, userMessage]
+          .slice(-CONTEXT_MESSAGE_COUNT)
+          .map(
+            (message) =>
+              `${message.role === 'user' ? 'User' : 'Kael'}: ${message.content}`
+          )
+          .join('\n\n');
+
+        const contextBlock = freshContextText ? `\n\n${freshContextText}` : '';
+        const prompt = `${getKaelSystemPrompt(
+          trainingType,
+          firstName,
+          resolvedPlan
+        )}${responseDepthInstruction}${langInstruction}${contextBlock}\n\nCONVERSATION HISTORY (remember what the user has told you about their capabilities, limitations, and preferences — update your understanding if they say something new or different):\n${recentHistory}\n\nKael:`;
+
+        let streamedSoFar = '';
+        const result = await supabaseApi.ai.stream({
+          prompt,
+          type: 'kael',
+          plan: resolvedPlan || 'free',
+          onChunk: (_chunk, accumulated) => {
+            streamedSoFar = accumulated;
+            this.updateStreamingMessage(temporaryId, accumulated);
+          },
+        });
+
+        if (result && result.__ai_error) {
+          if (result.code === 'KAEL_LIMIT_REACHED') {
+            if (result.details?.quota) {
+              syncQuotaAcrossApp(result.details.quota);
+              uiCallbacks.onQuotaUpdate?.(result.details.quota);
+            }
+            throw new Error('You have reached your monthly Kael message limit.');
+          }
+          throw new Error(result.message || 'Kael returned an empty response.');
+        }
+
+        const responseText =
+          streamedSoFar ||
+          (typeof result === 'string'
+            ? result
+            : result?.result ||
+              result?.content ||
+              result?.response ||
+              result?.text ||
+              result?.message ||
+              '');
+
+        if (!responseText) {
+          throw new Error('Kael returned an empty response.');
+        }
+
+        /*
+         * COUNTDOWN & SYNC AS KAEL RESPONDS (WORKS EVEN WHEN USER LEFT /kael)
+         */
+        const currentLimit = currentStats?.limit || getPlanLimit(resolvedPlan);
+        const currentUsed = typeof currentStats?.used === 'number' ? currentStats.used : 0;
+        const currentMonthKey = currentStats?.monthKey || getCurrentMonthKey(new Date(), effectiveTz);
+        const serverMonthKey = result?.quota?.monthKey;
+        const isMonthRollover = Boolean(
+          serverMonthKey && /^\d{4}-\d{2}$/.test(serverMonthKey) && serverMonthKey !== currentMonthKey
+        );
+        const serverUsed = result?.quota && typeof result.quota.used === 'number' ? result.quota.used : null;
+        const effectiveMonthKey = isMonthRollover ? serverMonthKey : currentMonthKey;
+        const newUsed = isMonthRollover
+          ? Math.max(1, Number(serverUsed ?? 1))
+          : (serverUsed !== null ? Math.max(serverUsed, currentUsed + 1) : currentUsed + 1);
+        const newRemaining = Math.max(0, currentLimit - newUsed);
+
+        const updatedQuota = {
+          allowed: newRemaining > 0,
+          used: newUsed,
+          limit: currentLimit,
+          remaining: newRemaining,
+          monthKey: effectiveMonthKey,
+          plan: resolvedPlan || 'free',
+          timezone: effectiveTz,
+          userId: snapshotUser?.id || null,
+          userEmail: snapshotUser?.email ? String(snapshotUser.email).toLowerCase().trim() : null,
+        };
+
+        syncQuotaAcrossApp(updatedQuota);
+        uiCallbacks.onQuotaUpdate?.(updatedQuota);
+        uiCallbacks.onUserQuotaSync?.(newUsed, effectiveMonthKey);
+
+        const userIdToSync = snapshotUser?.id;
+        const userEmailToSync = snapshotUser?.email;
+        const isUUID =
+          typeof userIdToSync === 'string' &&
+          /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(userIdToSync.trim());
+        const countPayload = {
+          kael_msg_count: newUsed,
+          kael_msg_month: effectiveMonthKey,
+          timezone: effectiveTz,
+        };
+
+        ;(async () => {
+          try {
+            if (isUUID) {
+              const { error: syncErr } = await supabase
+                .from('profiles')
+                .update(countPayload)
+                .eq('id', userIdToSync);
+              if (syncErr && userEmailToSync) {
+                await supabase.from('profiles').update(countPayload).ilike('email', userEmailToSync);
+              }
+            } else if (userEmailToSync) {
+              await supabase
+                .from('profiles')
+                .update(countPayload)
+                .ilike('email', userEmailToSync);
+            }
+          } catch (err) {
+            console.warn('[KAEL] Background profile count sync note:', err);
+          }
+        })();
+
+        await this.finalizeAssistantMessage(
+          currentChatId,
+          temporaryId,
+          responseText,
+          trimmed
+        );
+
+        const isStillOnKaelRoute =
+          typeof window !== 'undefined' && window.location.pathname === '/kael';
+        const isViewingThisChat = isStillOnKaelRoute && state.activeChatId === currentChatId;
+
+        // Parse & run authorized automatic actions safely regardless of mount state
+        const parsedActions = parseKaelActions(responseText, snapshotUser || resolvedPlan).actions;
+        if (parsedActions.length > 0) {
+          const lastAssistant = [...previousMessages].reverse().find((m) => m?.role === 'assistant');
+          const prevAssistantContent = String(lastAssistant?.content || '').toLowerCase();
+
+          const isExplicitNavigationAuthorized = (route) => {
+            const rawTxt = String(trimmed || '').trim().toLowerCase();
+            if (!rawTxt) return false;
+
+            if (
+              /\b(don't|do not|dont|never|no need to|without|stop)\s+(take|bring|send|go|navigate|open|switch|pull)\b/i.test(rawTxt) ||
+              /\b(stay here|keep me here|just tell me|just answer|just explain|in chat only)\b/i.test(rawTxt)
+            ) {
+              return false;
+            }
+
+            const baseRoute = String(route || '').split('?')[0].trim();
+
+            const isShortAffirmative =
+              /^(yes|yeah|yep|yup|sure|ok|okay|please|please do|do it|go ahead|sounds good|take me there|open it|yes please|sure thing)[.!?\s]*$/i.test(rawTxt);
+            const prevOfferedNav =
+              prevAssistantContent.includes('?') &&
+              (/\b(want me to|would you like me to|should i|shall i)\s+(take you|bring you|open|go to|navigate|send you)\b/i.test(prevAssistantContent) ||
+                /\[ACTION:(?:go|navigate):/i.test(String(lastAssistant?.content || '')));
+            if (isShortAffirmative && prevOfferedNav) {
+              return true;
+            }
+
+            const navTxt = rawTxt
+              .replace(/\b(go over|go ahead|going to|let's go|lets go|keep going|on the go|go to sleep|go to bed|go to the gym|go for a run|take me through|walk me through|open up about|open up)\b/gi, ' ')
+              .replace(/\s+/g, ' ')
+              .trim();
+
+            const hasExplicitNavVerb =
+              /\b(take|bring|send)\s+me\s+(?:back\s+)?(?:to|over\s+to)\b/i.test(navTxt) ||
+              /\b(take|bring|send)\s+me\s+(?:back\s+)?home\b/i.test(navTxt) ||
+              /\b(go|head|jump|switch|redirect|navigate)\s+(?:back\s+)?(?:to|over\s+to)\b/i.test(navTxt) ||
+              /\bgo\s+(?:back\s+)?home\b/i.test(navTxt) ||
+              /\bnavigate\b/i.test(navTxt) ||
+              /\b(open|pull up|bring up|launch|visit)\s+(?:the\s+|my\s+)?(?:page|tab|screen|view|dashboard|home|program|schedule|workout|live\s*workout|nutrition|food\s*log|macros|progress|photos|form\s*lab|formlab|heatmap|muscle\s*heatmap|profile|settings|plans?|pricing|billing|onboarding|setup|about|contact|support|terms|tos|privacy)\b/i.test(navTxt) ||
+              /(?:^|[.!?;]\s*)(?:please\s+)?start\s+(?:my\s+|today'?s\s+)?(?:live\s+)?workout\b/i.test(navTxt);
+
+            if (!hasExplicitNavVerb) {
+              return false;
+            }
+
+            const ROUTE_KEYWORDS = {
+              '/': /\b(dashboard|home|main\s*page|home\s*page|overview)\b/i,
+              '/program': /\b(program|schedule|routine|weekly|plan)\b/i,
+              '/live-workout': /\b(live\s*workout|workout|session|training|tracker|start)\b/i,
+              '/nutrition': /\b(nutrition|food|macro|macros|calorie|calories|meal|diet)\b/i,
+              '/progress': /\b(progress|analytics|stats|chart|graph|milestones?)\b/i,
+              '/photos': /\b(photo|photos|weight|weigh|body\s*fat|physique)\b/i,
+              '/formlab': /\b(form\s*lab|formlab|form\s*check|video|form|technique)\b/i,
+              '/muscle-heatmap': /\b(heatmap|heat\s*map|muscle\s*map|muscles?|muscle\s*balance)\b/i,
+              '/profile': /\b(profile|settings|account|plans?|pricing|subscription|upgrade|billing)\b/i,
+              '/onboarding': /\b(onboarding|setup|wizard|new\s*program|create\s*program)\b/i,
+              '/about': /\b(about|story|mission|what\s+is\s+washek)\b/i,
+              '/contact': /\b(contact|support|help|email|reach\s+out)\b/i,
+              '/terms': /\b(terms|tos|terms\s+of\s+service|legal|conditions)\b/i,
+              '/privacy': /\b(privacy|privacy\s+policy|data\s+policy)\b/i,
+              '/kael': /\b(kael|chat)\b/i,
+            };
+
+            if (/^\/program\/day\/\d+$/.test(baseRoute)) {
+              return /\b(day|program|workout|schedule|session)\b/i.test(navTxt);
+            }
+
+            const matcher = ROUTE_KEYWORDS[baseRoute];
+            return matcher ? matcher.test(navTxt) : true;
+          };
+
+          const isExplicitMutationAuthorized = (actionType) => {
+            const txt = String(trimmed || '').trim().toLowerCase();
+            if (!txt) return false;
+            const negated = /\b(don't|do not|didn't|did not|not yet|never|stop)\s+(log|add|record|track|save|enter|mark|set)\b/i.test(txt);
+            if (negated) return false;
+
+            const isShortAffirmative =
+              /^(yes|yeah|yep|yup|sure|ok|okay|please|please do|do it|go ahead|sounds good|confirm|log it|add it|mark it|yes please|sure thing|that works)[.!?\s]*$/i.test(txt) ||
+              /\b(yes|yeah|yep|go ahead|please do|do it|log it|add it|mark it)\b/i.test(txt);
+
+            if (actionType === 'log_food') {
+              const explicitFoodCmd = /\b(log|add|record|track|save|put|enter)\b/i.test(txt);
+              const prevAskedFood =
+                prevAssistantContent.includes('?') &&
+                (/\bfood log\b|\blog (that|it|this|them|the)\b|\badd (that|it|this)\b|\bwant me to log\b|\bwould you like me to log\b|\bshould i log\b/i.test(prevAssistantContent) ||
+                  /\[ACTION:ask_log_food:/i.test(String(lastAssistant?.content || '')));
+              return explicitFoodCmd || (isShortAffirmative && prevAskedFood);
+            }
+
+            if (actionType === 'log_rest_day') {
+              const explicitRestCmd =
+                /\b(mark|set|log|make|switch|change|turn)\b[\w\s]{0,24}\brest\s*day\b/i.test(txt) ||
+                /\brest\s*day\b[\w\s]{0,24}\b(mark|set|log)\b/i.test(txt);
+              const prevAskedRest =
+                prevAssistantContent.includes('?') &&
+                (/\brest day\b/i.test(prevAssistantContent) ||
+                  /\[ACTION:ask_log_rest_day/i.test(String(lastAssistant?.content || '')));
+              return explicitRestCmd || (isShortAffirmative && prevAskedRest);
+            }
+
+            return false;
+          };
+
+          for (const action of parsedActions) {
+            const dedupeKey = `${temporaryId}:${action.id}`;
+            if (executedAutoActionKeys.has(dedupeKey)) continue;
+
+            if (action.type === 'go' && isExplicitNavigationAuthorized(action.route)) {
+              executedAutoActionKeys.add(dedupeKey);
+              const authorizedRoute = validateKaelRoute(action.route, snapshotUser || resolvedPlan);
+              // Only auto-navigate if user is STILL viewing Kael on this chat so we don't yank them off another page
+              if (authorizedRoute && isViewingThisChat && typeof uiCallbacks.navigate === 'function') {
+                toast.info(`Taking you to ${action.label}…`);
+                window.setTimeout(() => {
+                  if (typeof window !== 'undefined' && window.location.pathname === '/kael') {
+                    uiCallbacks.navigate?.(authorizedRoute);
+                  }
+                }, 600);
+              }
+            } else if (
+              action.type === 'log_food' &&
+              isExplicitMutationAuthorized('log_food')
+            ) {
+              executedAutoActionKeys.add(dedupeKey);
+              const userKey = snapshotUser?.email || snapshotUser?.id || 'athlete';
+              const todayKey = getLocalDateKey(new Date(), effectiveTz);
+              try {
+                await supabaseApi.entities.NutritionEntry.create({
+                  food_name: action.food_name,
+                  calories: action.calories,
+                  protein_g: action.protein_g,
+                  carbs_g: action.carbs_g,
+                  fat_g: action.fat_g,
+                  meal_type: action.meal_type || 'snack',
+                  serving_size: '1 serving',
+                  date: todayKey,
+                  created_by: userKey,
+                });
+                queryClientInstance.invalidateQueries({ queryKey: ['nutrition'] });
+                toast.success(`Logged ${action.food_name} (${action.calories} kcal)`);
+              } catch (err) {
+                toast.error(err?.message || 'Could not log food entry.');
+              }
+            } else if (
+              action.type === 'log_rest_day' &&
+              isExplicitMutationAuthorized('log_rest_day')
+            ) {
+              executedAutoActionKeys.add(dedupeKey);
+              const todayKey = getLocalDateKey(new Date(), effectiveTz);
+              try {
+                const rawSettings =
+                  typeof localStorage !== 'undefined'
+                    ? localStorage.getItem('washek_app_settings')
+                    : null;
+                const parsedSettings = rawSettings ? JSON.parse(rawSettings) : { ...settings };
+                const currentRestMap = parsedSettings?.manualRestDays || {};
+                if (!currentRestMap[todayKey]) {
+                  const nextSettings = {
+                    ...parsedSettings,
+                    manualRestDays: {
+                      ...currentRestMap,
+                      [todayKey]: true,
+                    },
+                  };
+                  if (typeof localStorage !== 'undefined') {
+                    localStorage.setItem('washek_app_settings', JSON.stringify(nextSettings));
+                  }
+                  if (typeof window !== 'undefined') {
+                    window.dispatchEvent(
+                      new CustomEvent('washek_app_settings_sync', { detail: nextSettings })
+                    );
+                  }
+                  queryClientInstance.invalidateQueries({ queryKey: ['logs'] });
+                  queryClientInstance.invalidateQueries({ queryKey: ['programs'] });
+                  toast.success('Today has been marked as a Rest Day.');
+                }
+              } catch {
+                // ignore storage write failure
+              }
+            }
+          }
+        }
+
+        // Notify user subtly if Kael finished while they were on another page or switched chats
+        if (!isViewingThisChat) {
+          const cleanPreview = parseKaelActions(responseText, snapshotUser || resolvedPlan)
+            .cleanText
+            .replace(/[#*`_~]/g, '')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 90);
+          toast.success('Kael finished replying', {
+            description: cleanPreview ? `${cleanPreview}${cleanPreview.length >= 90 ? '…' : ''}` : 'Your answer is ready in Coach Kael.',
+          });
+        }
+
+        getServerMessageStats(effectiveTz)
+          .then((serverStats) => {
+            if (serverStats) {
+              syncQuotaAcrossApp(serverStats);
+              uiCallbacks.onQuotaUpdate?.(serverStats);
+            }
+          })
+          .catch((statsError) => {
+            console.error('[KAEL] Failed to refresh usage after send:', statsError);
+          });
+
+        if (isViewingThisChat) {
+          uiCallbacks.onReplyComplete?.();
+        }
+      } catch (error) {
+        console.error('[KAEL] Failed to send message:', error);
+
+        const isLimitError =
+          error?.message?.includes('monthly') ||
+          error?.message?.includes('limit') ||
+          error?.message?.includes('KAEL_LIMIT_REACHED');
+
+        const errorMessageText = isLimitError
+          ? 'You have reached your monthly message limit for Coach Kael. Upgrade your plan to continue chatting with advanced guidance.'
+          : 'Sorry — I had trouble generating that response. Please try again.';
+
+        this.failAssistantMessage(temporaryId, errorMessageText, currentChatId);
+
+        if (typeof window !== 'undefined' && window.location.pathname !== '/kael') {
+          toast.error('Kael could not complete that reply', {
+            description: isLimitError
+              ? 'Monthly message limit reached.'
+              : 'Open Kael to retry your question.',
+          });
+        }
+
+        if (isLimitError) {
+          getServerMessageStats(effectiveTz)
+            .then((serverStats) => {
+              if (serverStats) {
+                syncQuotaAcrossApp(serverStats);
+                uiCallbacks.onQuotaUpdate?.(serverStats);
+              }
+            })
+            .catch(() => {});
+        }
+      } finally {
+        activeInFlightAssistantIds.delete(temporaryId);
+        this.setSending(false, currentChatId);
+      }
+    })();
+
+    return {
+      chatId: currentChatId,
+      assistantId: temporaryId,
+      promise,
+    };
   },
 };
 

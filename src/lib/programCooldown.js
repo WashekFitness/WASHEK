@@ -16,6 +16,17 @@ export const LOCAL_STORAGE_KEY = 'washek_last_program_generated_at';
  * @returns {{ isLocked: boolean, remainingMs: number, remainingDays: number, remainingHours: number, unlockDate: Date | null, lastGeneratedAt: string | null }}
  */
 export function checkProgramGenerationLock(latestProgramCreatedAt = null, user = null) {
+  if (user?.onboarded === false) {
+    return {
+      isLocked: false,
+      remainingMs: 0,
+      remainingDays: 0,
+      remainingHours: 0,
+      unlockDate: null,
+      lastGeneratedAt: null,
+    };
+  }
+
   const candidateTimestamps = [];
 
   // 1. Explicit parameter

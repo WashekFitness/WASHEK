@@ -16,8 +16,13 @@ import {
 import {
   supabaseApi,
   invalidateCurrentUserCache,
+  resetClientAccountState,
   isUserMarkedOnboarded,
   markUserOnboarded,
+  clearUserOnboardedMark,
+  setSignupOnboardingPending,
+  clearSignupOnboardingPending,
+  isSignupOnboardingPending,
 } from '@/lib/supabaseApi';
 import { isLogo } from '@/lib/avatarUtils';
 import {
@@ -138,6 +143,14 @@ export const AuthProvider = ({ children }) => {
     }
   });
   const [appPublicSettings] = useState(null);
+  const [signupOnboardingPending, setSignupOnboardingPendingState] = useState(() =>
+    isSignupOnboardingPending(null)
+  );
+
+  const completeSignupOnboarding = useCallback(() => {
+    clearSignupOnboardingPending();
+    setSignupOnboardingPendingState(false);
+  }, []);
 
   // Safety timeout: Never let auth loading block the app for more than 800ms
   useEffect(() => {
@@ -179,7 +192,7 @@ export const AuthProvider = ({ children }) => {
       subscription_status: profileData.subscription_status || 'inactive',
       avatar_url: cleansedAvatar,
       photo_url: cleansedAvatar,
-      onboarded: profileData.onboarded ?? true,
+      onboarded: profileData.onboarded ?? false,
       created_at: profileData.created_at || supaUser.created_at || new Date().toISOString(),
     });
   }, []);
@@ -399,7 +412,15 @@ export const AuthProvider = ({ children }) => {
             return profileUser;
           }
         } catch {
-          const fallbackUser = preserveMonthlyKaelCount(formatAthleteUser(session.user), storedUserObj);
+          const fallbackProfile =
+            storedUserObj &&
+            ((storedUserObj.id && storedUserObj.id === session.user.id) ||
+              (storedUserObj.email &&
+                session.user.email &&
+                String(storedUserObj.email).toLowerCase().trim() === String(session.user.email).toLowerCase().trim()))
+              ? storedUserObj
+              : {};
+          const fallbackUser = preserveMonthlyKaelCount(formatAthleteUser(session.user, fallbackProfile), storedUserObj);
           setUser(fallbackUser);
           setIsAuthenticated(true);
           try {
@@ -790,7 +811,10 @@ export const AuthProvider = ({ children }) => {
               ...(profileData || {}),
               id: recoveredUser?.id || profileData?.id || prev?.id,
               email: recoveredUser?.email || profileData?.email || prev?.email || '',
-              onboarded: prev?.onboarded ?? profileData?.onboarded ?? true,
+              onboarded:
+                prev?.onboarded === true
+                  ? true
+                  : profileData?.onboarded ?? prev?.onboarded ?? true,
             }),
             prev
           );
@@ -839,7 +863,9 @@ export const AuthProvider = ({ children }) => {
     setIsLoadingAuth(true);
     setAuthError(null);
     lastLoadedTokenRef.current = '';
-    invalidateCurrentUserCache();
+    resetClientAccountState();
+    clearSignupOnboardingPending();
+    setSignupOnboardingPendingState(false);
 
     const cleanEmail = email.trim();
     let authSucceeded = false;
@@ -877,7 +903,41 @@ export const AuthProvider = ({ children }) => {
           role: p.role || meta.role || 'athlete',
           subscription_plan: p.subscription_plan || p.plan || 'free',
           subscription_status: p.subscription_status || 'inactive',
+          onboarded: p.onboarded ?? true,
         });
+
+        if (finalProfile.onboarded === true) {
+          markUserOnboarded(finalProfile.id, cleanEmail);
+        } else if (
+          finalProfile.onboarded === false &&
+          (isUserMarkedOnboarded(finalProfile.id, cleanEmail) ||
+            Boolean(finalProfile.active_program_id || finalProfile.last_program_generated_at))
+        ) {
+          finalProfile.onboarded = true;
+        }
+
+        try {
+          localStorage.removeItem('washek_subscription_cancelled_at');
+          localStorage.removeItem('washek_redirect_upgrade_receipt');
+          localStorage.removeItem('washek_recent_upgrade');
+          if (
+            finalProfile.subscription_plan &&
+            finalProfile.subscription_plan !== 'free' &&
+            isActiveSubscriptionStatus(finalProfile.subscription_status)
+          ) {
+            localStorage.setItem('washek_subscription_plan', finalProfile.subscription_plan);
+            localStorage.setItem('washek_subscription_status', finalProfile.subscription_status);
+          } else {
+            localStorage.removeItem('washek_subscription_plan');
+            localStorage.setItem(
+              'washek_subscription_status',
+              finalProfile.subscription_status || 'inactive'
+            );
+          }
+          localStorage.setItem('washek_user', JSON.stringify(finalProfile));
+        } catch (err) {
+          console.debug('[AUTH] Storage note:', err);
+        }
 
         if (data.serverSessionToken) {
           try {
@@ -889,6 +949,7 @@ export const AuthProvider = ({ children }) => {
 
         if (data.session?.access_token) {
           try {
+            lastLoadedTokenRef.current = data.session.access_token;
             localStorage.setItem('washek_auth_token', data.session.access_token);
             if (data.session.refresh_token) {
               localStorage.setItem('washek_refresh_token', data.session.refresh_token);
@@ -919,12 +980,14 @@ export const AuthProvider = ({ children }) => {
                   password,
                 });
                 if (directData?.session?.access_token) {
+                  lastLoadedTokenRef.current = directData.session.access_token;
                   localStorage.setItem('washek_auth_token', directData.session.access_token);
                   if (directData.session.refresh_token) {
                     localStorage.setItem('washek_refresh_token', directData.session.refresh_token);
                   }
                   if (directData.user?.id) {
                     finalProfile.id = directData.user.id;
+                    localStorage.setItem('washek_user', JSON.stringify(finalProfile));
                   }
                 }
               } catch {
@@ -934,16 +997,6 @@ export const AuthProvider = ({ children }) => {
           } catch (tokenErr) {
             console.debug('[AUTH] Token storage note:', tokenErr);
           }
-        }
-
-        if (finalProfile.onboarded === true) {
-          markUserOnboarded(finalProfile.id, cleanEmail);
-        } else if (
-          finalProfile.onboarded === false &&
-          (isUserMarkedOnboarded(finalProfile.id, cleanEmail) ||
-            Boolean(finalProfile.active_program_id || finalProfile.last_program_generated_at))
-        ) {
-          finalProfile.onboarded = true;
         }
       } else {
         const srvErr = new Error(data?.error || 'Invalid email or password.');
@@ -961,28 +1014,6 @@ export const AuthProvider = ({ children }) => {
     }
 
     if (authSucceeded && finalProfile) {
-      try {
-        localStorage.removeItem('washek_subscription_cancelled_at');
-        localStorage.removeItem('washek_redirect_upgrade_receipt');
-        localStorage.removeItem('washek_recent_upgrade');
-        if (
-          finalProfile.subscription_plan &&
-          finalProfile.subscription_plan !== 'free' &&
-          isActiveSubscriptionStatus(finalProfile.subscription_status)
-        ) {
-          localStorage.setItem('washek_subscription_plan', finalProfile.subscription_plan);
-          localStorage.setItem('washek_subscription_status', finalProfile.subscription_status);
-        } else {
-          localStorage.removeItem('washek_subscription_plan');
-          localStorage.setItem(
-            'washek_subscription_status',
-            finalProfile.subscription_status || 'inactive'
-          );
-        }
-        localStorage.setItem('washek_user', JSON.stringify(finalProfile));
-      } catch (err) {
-        console.debug('[AUTH] Storage note:', err);
-      }
       setUser(finalProfile);
       setIsAuthenticated(true);
       setIsLoadingAuth(false);
@@ -1015,7 +1046,7 @@ export const AuthProvider = ({ children }) => {
     setIsLoadingAuth(true);
     setAuthError(null);
     lastLoadedTokenRef.current = '';
-    invalidateCurrentUserCache();
+    resetClientAccountState();
 
     const cleanEmail = email.trim();
     const firstName = (metadata?.firstName || '').trim();
@@ -1053,46 +1084,31 @@ export const AuthProvider = ({ children }) => {
           'Athlete';
 
         const isBrandNewAccount = data?.isNewAccount !== false;
+        const resolvedId = u.id || p.id;
+        if (isBrandNewAccount) {
+          clearUserOnboardedMark(resolvedId, cleanEmail);
+          setSignupOnboardingPending(resolvedId, cleanEmail);
+          setSignupOnboardingPendingState(true);
+        } else {
+          clearSignupOnboardingPending();
+          setSignupOnboardingPendingState(false);
+        }
         const finalProfile = enforceUserSubscriptionState({
           ...p,
-          id: u.id || p.id,
+          id: resolvedId,
           email: u.email || cleanEmail,
           first_name: firstName || p.first_name || meta.first_name || '',
           last_name: lastName || p.last_name || meta.last_name || '',
           full_name: resolvedName,
           role: p.role || meta.role || 'athlete',
-          onboarded: p.onboarded ?? (isBrandNewAccount ? false : true),
+          onboarded: isBrandNewAccount ? false : (p.onboarded ?? true),
+          _justSignedUp: isBrandNewAccount,
           subscription_plan: p.subscription_plan || 'free',
           subscription_status: p.subscription_status || 'inactive',
         });
 
         if (isBrandNewAccount && finalProfile.onboarded !== true) {
           markNewAccountForQuickStart(finalProfile);
-        }
-
-        if (data.serverSessionToken) {
-          try {
-            localStorage.setItem('washek_srv_session', data.serverSessionToken);
-          } catch {
-            // ignore
-          }
-        }
-
-        if (data.session?.access_token) {
-          try {
-            localStorage.setItem('washek_auth_token', data.session.access_token);
-            if (data.session.refresh_token) {
-              localStorage.setItem('washek_refresh_token', data.session.refresh_token);
-              await syncClientSessionSafely({
-                access_token: data.session.access_token,
-                refresh_token: data.session.refresh_token,
-              });
-            } else if (data.isVaultSession) {
-              localStorage.removeItem('washek_refresh_token');
-            }
-          } catch (tokenErr) {
-            console.debug('[AUTH] Token store note:', tokenErr);
-          }
         }
 
         try {
@@ -1117,6 +1133,33 @@ export const AuthProvider = ({ children }) => {
         } catch {
           // ignore
         }
+
+        if (data.serverSessionToken) {
+          try {
+            localStorage.setItem('washek_srv_session', data.serverSessionToken);
+          } catch {
+            // ignore
+          }
+        }
+
+        if (data.session?.access_token) {
+          try {
+            lastLoadedTokenRef.current = data.session.access_token;
+            localStorage.setItem('washek_auth_token', data.session.access_token);
+            if (data.session.refresh_token) {
+              localStorage.setItem('washek_refresh_token', data.session.refresh_token);
+              await syncClientSessionSafely({
+                access_token: data.session.access_token,
+                refresh_token: data.session.refresh_token,
+              });
+            } else if (data.isVaultSession) {
+              localStorage.removeItem('washek_refresh_token');
+            }
+          } catch (tokenErr) {
+            console.debug('[AUTH] Token store note:', tokenErr);
+          }
+        }
+
         setUser(finalProfile);
         setIsAuthenticated(true);
         setIsLoadingAuth(false);
@@ -1138,49 +1181,126 @@ export const AuthProvider = ({ children }) => {
   }, []);
 
   const deleteAccount = useCallback(async () => {
-    explicitSignOutRef.current = true;
     setIsLoadingAuth(true);
     try {
-      let uid = user?.id;
-      let email = user?.email;
+      let uid = user?.id || '';
+      let email = user?.email || '';
+      let accessToken = '';
+      let refreshToken = '';
+      let srvToken = '';
 
       try {
-        const { data } = await supabase.auth.getUser();
-        if (data?.user) {
-          uid = data.user.id;
-          email = data.user.email;
+        accessToken = localStorage.getItem('washek_auth_token') || '';
+        refreshToken = localStorage.getItem('washek_refresh_token') || '';
+        srvToken = localStorage.getItem('washek_srv_session') || '';
+      } catch {
+        // ignore storage read error
+      }
+
+      try {
+        const { data: sessionData } = await supabase.auth.getSession();
+        if (sessionData?.session?.access_token) {
+          accessToken = sessionData.session.access_token;
         }
-      } catch (_authErr) {
+        if (sessionData?.session?.refresh_token) {
+          refreshToken = sessionData.session.refresh_token;
+        }
+        if (sessionData?.session?.user) {
+          uid = sessionData.session.user.id || uid;
+          email = sessionData.session.user.email || email;
+        }
+      } catch {
         // ignore
       }
 
-      // Invoke Supabase delete-account Edge Function first if active JWT session exists (cancels Stripe subscription + cleans storage/auth)
-      try {
-        const { data: sessionData } = await supabase.auth.getSession();
-        const accessToken = sessionData?.session?.access_token;
-        if (accessToken && accessToken.split('.').length === 3) {
-          await supabase.functions.invoke('delete-account', {
-            headers: {
-              Authorization: `Bearer ${accessToken}`,
-            },
-          });
+      if (!uid || !email) {
+        try {
+          const { data } = await supabase.auth.getUser();
+          if (data?.user) {
+            uid = data.user.id || uid;
+            email = data.user.email || email;
+          }
+        } catch {
+          // ignore
         }
-      } catch (edgeErr) {
-        console.debug('[AUTH] Supabase delete-account edge note:', edgeErr);
       }
 
-      // Purge from backend database and credential vault
+      const buildHeaders = (tok) => ({
+        'Content-Type': 'application/json',
+        ...(tok ? { Authorization: `Bearer ${tok}` } : {}),
+        ...(srvToken ? { 'x-washek-server-session': srvToken } : {}),
+        ...(refreshToken ? { 'x-washek-refresh-token': refreshToken } : {}),
+      });
+
+      let serverOk = false;
+      let serverData = null;
+
       try {
-        await fetch('/api/user/delete-account', {
+        const res = await fetch('/api/user/delete-account', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ userId: uid, email }),
+          credentials: 'include',
+          headers: buildHeaders(accessToken),
+          body: JSON.stringify({
+            userId: uid,
+            email,
+            refreshToken,
+            serverSessionToken: srvToken,
+          }),
         });
+        serverData = await res.json().catch(() => null);
+        serverOk = res.ok && serverData?.success === true && serverData?.supabaseDeleted !== false;
       } catch (srvErr) {
         console.debug('[AUTH] Server delete account note:', srvErr);
       }
 
-      // Clear all cached data across storage BEFORE signing out of Supabase SDK
+      let edgeSucceeded = false;
+      let edgeErrorMsg = '';
+
+      if (!serverOk && accessToken && accessToken.split('.').length === 3) {
+        try {
+          const { data: edgeData, error: edgeErr } = await supabase.functions.invoke('delete-account', {
+            headers: {
+              Authorization: `Bearer ${accessToken}`,
+            },
+          });
+          if (!edgeErr && edgeData?.success !== false) {
+            edgeSucceeded = true;
+            // Finalize server vault/cookie cleanup now that Supabase Edge deletion succeeded
+            await fetch('/api/user/delete-account', {
+              method: 'POST',
+              credentials: 'include',
+              headers: buildHeaders(accessToken),
+              body: JSON.stringify({
+                userId: uid,
+                email,
+                refreshToken,
+                serverSessionToken: srvToken,
+                edgeDeleted: true,
+              }),
+            }).catch(() => {});
+          } else {
+            edgeErrorMsg = edgeData?.error || edgeErr?.message || '';
+          }
+        } catch (edgeErr) {
+          edgeErrorMsg = edgeErr?.message || '';
+        }
+      }
+
+      if (!serverOk && !edgeSucceeded) {
+        throw new Error(
+          serverData?.error ||
+            edgeErrorMsg ||
+            'Unable to delete your account from Supabase. Please sign out, sign back in, and try again.'
+        );
+      }
+
+      // Mark explicit sign-out and clear all client state AFTER Supabase deletion succeeds
+      explicitSignOutRef.current = true;
+      lastLoadedTokenRef.current = '';
+      clearUserOnboardedMark(uid, email);
+      clearSignupOnboardingPending();
+      setSignupOnboardingPendingState(false);
+      resetClientAccountState();
       try {
         localStorage.clear();
         sessionStorage.clear();
@@ -1188,9 +1308,8 @@ export const AuthProvider = ({ children }) => {
         /* ignore storage error */
       }
 
-      // Delete Supabase session if active
       try {
-        await supabase.auth.signOut().catch(() => {});
+        await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
       } catch (supaErr) {
         console.debug('[AUTH] Supabase cleanup note:', supaErr);
       }
@@ -1257,22 +1376,9 @@ export const AuthProvider = ({ children }) => {
 
   const logout = useCallback(async () => {
     explicitSignOutRef.current = true;
-    try {
-      localStorage.removeItem('washek_auth_token');
-      localStorage.removeItem('washek_refresh_token');
-      localStorage.removeItem('washek_srv_session');
-      localStorage.removeItem('washek_user');
-      localStorage.removeItem('washek_subscription_plan');
-      localStorage.removeItem('washek_subscription_status');
-      localStorage.removeItem('washek_subscription_cancelled_at');
-      localStorage.removeItem('washek_recent_upgrade');
-      localStorage.removeItem('washek_redirect_upgrade_receipt');
-      localStorage.removeItem('washek_pending_checkout_plan');
-      localStorage.removeItem('washek_pending_checkout_session_id');
-      localStorage.removeItem('washek_pending_checkout_started_at');
-    } catch (err) {
-      console.debug('[AUTH] Storage cleanup error:', err);
-    }
+    clearSignupOnboardingPending();
+    setSignupOnboardingPendingState(false);
+    resetClientAccountState();
     try {
       await supabase.auth.signOut().catch(() => {});
     } catch (err) {
@@ -1312,7 +1418,8 @@ export const AuthProvider = ({ children }) => {
       profileData || {}
     );
     if (updatedUser) {
-      updatedUser.onboarded = user?.onboarded ?? profileData?.onboarded ?? true;
+      updatedUser.onboarded =
+        user?.onboarded === true ? true : profileData?.onboarded ?? user?.onboarded ?? true;
       setUser(updatedUser);
       setIsAuthenticated(true);
       try {
@@ -1339,6 +1446,8 @@ export const AuthProvider = ({ children }) => {
         authError,
         appPublicSettings,
         authChecked,
+        signupOnboardingPending,
+        completeSignupOnboarding,
         signInWithGoogle,
         signInWithEmail,
         signUpWithEmail,

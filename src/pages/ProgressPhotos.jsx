@@ -1416,6 +1416,7 @@ export default function ProgressPhotos() {
       // Upload to Supabase Storage under progress-photos so it persists until deleted by the user
       let uploadedPath = null;
       let uploadedUrl = null;
+      let remoteUploadError = null;
       try {
         const uploaded = await supabaseApi.storage.uploadFile({
           file: fileToUpload,
@@ -1424,7 +1425,12 @@ export default function ProgressPhotos() {
         uploadedPath = uploaded?.path || null;
         uploadedUrl = uploaded?.file_url || null;
       } catch (uploadErr) {
+        remoteUploadError = uploadErr;
         console.warn('[ProgressPhotos] Remote storage upload note:', uploadErr?.message || uploadErr);
+      }
+
+      if (!uploadedPath && remoteUploadError) {
+        toast.warning('Photo saved locally on this device, but cloud storage sync could not complete.');
       }
 
       const recordPhotoUrl = uploadedPath || finalPhotoUrl || `idb://${newPhotoId}`;

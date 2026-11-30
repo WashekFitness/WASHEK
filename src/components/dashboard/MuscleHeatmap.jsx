@@ -43,7 +43,7 @@ function BodyHeatmapMap({ distribution, selectedMuscle, onSelectMuscle, mode }) 
   };
 
   return (
-    <div className="flex flex-col items-center justify-center p-4 bg-slate-950/40 dark:bg-background/40 rounded-2xl border border-slate-200/80 dark:border-white/[0.06]">
+    <div className="flex flex-col items-center justify-center p-4 bg-white dark:bg-background/40 rounded-2xl border border-slate-200/80 dark:border-white/[0.06]">
       {/* Front / Back Toggle Buttons */}
       <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-muted/70 rounded-xl mb-3 text-xs">
         <button

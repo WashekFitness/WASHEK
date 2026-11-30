@@ -68,13 +68,13 @@ export default function RealisticAnatomyMap({
   const activeFocusData = activeFocus ? muscleDataMap[activeFocus] : null;
 
   return (
-    <div className="flex flex-col items-center justify-center p-4 sm:p-6 bg-slate-950/90 dark:bg-card/90 rounded-2xl border border-slate-800 dark:border-white/[0.08] shadow-2xl relative overflow-hidden select-none">
+    <div className="flex flex-col items-center justify-center p-4 sm:p-6 bg-white/95 dark:bg-card/90 rounded-2xl border border-slate-200/85 dark:border-white/[0.08] shadow-sm dark:shadow-2xl relative overflow-hidden select-none">
       {/* Sci-Fi / Medical Chart Subtle Background Grid */}
       <div
         className="absolute inset-0 opacity-[0.03] dark:opacity-[0.05] pointer-events-none"
         style={{
           backgroundImage:
-            'linear-gradient(to right, #ffffff 1px, transparent 1px), linear-gradient(to bottom, #ffffff 1px, transparent 1px)',
+            'linear-gradient(to right, #94a3b8 1px, transparent 1px), linear-gradient(to bottom, #94a3b8 1px, transparent 1px)',
           backgroundSize: '24px 24px',
         }}
       />
@@ -85,13 +85,13 @@ export default function RealisticAnatomyMap({
           <span className="text-[11px] font-bold text-muted-foreground uppercase tracking-widest font-heading">
             Athletic Musculoskeletal Chart
           </span>
-          <span className="text-[10px] text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded border border-emerald-500/20 font-mono">
+          <span className="text-[10px] text-emerald-600 dark:text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded border border-emerald-500/20 font-mono">
             Proportional 8-Head Canon
           </span>
         </div>
 
         {/* View Mode Segmented Controls */}
-        <div className="flex items-center gap-1 p-1 bg-slate-900/90 dark:bg-muted/70 rounded-xl text-xs border border-border/60">
+        <div className="flex items-center gap-1 p-1 bg-slate-100/90 dark:bg-muted/70 rounded-xl text-xs border border-slate-200/80 dark:border-border/60">
           <button
             type="button"
             onClick={() => setViewSide('both')}
@@ -897,7 +897,7 @@ export default function RealisticAnatomyMap({
 
         {/* Live Hover Tag / Selected Quick Callout */}
         {activeFocusData && (
-          <div className="absolute top-2 left-1/2 -translate-x-1/2 bg-slate-900/95 dark:bg-card/95 backdrop-blur-md border border-border/80 px-3.5 py-1.5 rounded-xl shadow-xl text-center pointer-events-none animate-in fade-in zoom-in-95 duration-150 z-20">
+          <div className="absolute top-2 left-1/2 -translate-x-1/2 bg-white/95 dark:bg-card/95 backdrop-blur-md border border-slate-200 dark:border-border/80 px-3.5 py-1.5 rounded-xl shadow-md dark:shadow-xl text-center pointer-events-none animate-in fade-in zoom-in-95 duration-150 z-20">
             <div className="flex items-center justify-center gap-2">
               <div
                 className="w-2.5 h-2.5 rounded-full"
@@ -916,7 +916,7 @@ export default function RealisticAnatomyMap({
 
       {/* Quick Summary Popover Drawer when a muscle is clicked */}
       {selectedMuscle && activeFocusData && (
-        <div className="w-full mt-4 p-4 rounded-xl bg-slate-900/95 dark:bg-muted/90 backdrop-blur-md border border-primary/40 shadow-xl animate-in fade-in slide-in-from-bottom-2 duration-200 z-20">
+        <div className="w-full mt-4 p-4 rounded-xl bg-white/95 dark:bg-muted/90 backdrop-blur-md border border-primary/30 shadow-md dark:shadow-xl animate-in fade-in slide-in-from-bottom-2 duration-200 z-20">
           <div className="flex items-start justify-between gap-3 mb-2">
             <div>
               <div className="flex items-center gap-2">

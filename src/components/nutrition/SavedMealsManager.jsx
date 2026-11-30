@@ -56,8 +56,8 @@ export default function SavedMealsManager({
     queryFn: async () => {
       try {
         const list = await supabaseApi.entities.SavedMeal.list('-created_at', 200);
-        if (Array.isArray(list) && list.length > 0) {
-          setCachedSavedMeals(list, userKey);
+        if (Array.isArray(list)) {
+          setCachedSavedMeals(list, userKey, list.length === 0);
           return list;
         }
       } catch (err) {
@@ -112,15 +112,24 @@ export default function SavedMealsManager({
 
   const deleteMutation = useMutation({
     mutationFn: (id) => supabaseApi.entities.SavedMeal.delete(id),
+    onMutate: async (id) => {
+      removeCachedSavedMeal(id, userKey);
+      await queryClient.cancelQueries({ queryKey: ['saved_meals'] });
+      queryClient.setQueriesData({ queryKey: ['saved_meals'] }, (old) =>
+        Array.isArray(old) ? old.filter((m) => String(m?.id) !== String(id)) : []
+      );
+    },
     onSuccess: (_data, id) => {
       removeCachedSavedMeal(id, userKey);
-      const filterFn = (old = []) => old.filter((m) => m.id !== id);
-      queryClient.setQueryData(['saved_meals', userKey], filterFn);
-      queryClient.setQueryData(['saved_meals'], filterFn);
+      queryClient.setQueriesData({ queryKey: ['saved_meals'] }, (old) =>
+        Array.isArray(old) ? old.filter((m) => String(m?.id) !== String(id)) : []
+      );
       queryClient.invalidateQueries({ queryKey: ['saved_meals'] });
+      toast.success('Saved meal deleted.');
     },
     onError: (err) => {
       console.error('[SavedMealsManager] Delete error:', err);
+      queryClient.invalidateQueries({ queryKey: ['saved_meals'] });
       toast.error(err?.message || 'Failed to delete saved meal.');
     },
   });
@@ -512,23 +521,27 @@ export default function SavedMealsManager({
                         <Pencil className="w-3.5 h-3.5" />
                       </Button>
                       {confirmDeleteId === meal.id ? (
-                        <div className="flex items-center gap-1 bg-destructive/10 border border-destructive/20 rounded-md px-1.5 py-0.5 animate-in fade-in duration-150">
-                          <span className="text-[10px] text-destructive font-semibold">Delete?</span>
+                        <div className="flex items-center gap-1 bg-destructive/10 border border-destructive/25 rounded-md px-2 py-1 animate-in fade-in duration-150">
+                          <span className="text-[11px] text-destructive font-semibold">Delete?</span>
                           <button
                             type="button"
-                            onClick={() => {
-                              deleteMutation.mutate(meal.id);
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              const targetId = meal.id;
                               setConfirmDeleteId(null);
+                              deleteMutation.mutate(targetId);
                             }}
-                            className="text-[10px] font-bold text-destructive hover:underline px-0.5 cursor-pointer"
+                            className="text-[11px] font-bold text-destructive hover:bg-destructive/15 rounded px-1.5 py-0.5 cursor-pointer"
                           >
                             Yes
                           </button>
-                          <span className="text-[10px] text-muted-foreground/60">•</span>
                           <button
                             type="button"
-                            onClick={() => setConfirmDeleteId(null)}
-                            className="text-[10px] text-muted-foreground hover:text-foreground px-0.5 cursor-pointer"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setConfirmDeleteId(null);
+                            }}
+                            className="text-[11px] text-muted-foreground hover:text-foreground rounded px-1.5 py-0.5 cursor-pointer"
                           >
                             No
                           </button>
@@ -538,7 +551,10 @@ export default function SavedMealsManager({
                           variant="ghost"
                           size="icon"
                           className="h-7 w-7 text-muted-foreground hover:text-destructive"
-                          onClick={() => setConfirmDeleteId(meal.id)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setConfirmDeleteId(meal.id);
+                          }}
                           aria-label={`Delete ${meal.name}`}
                         >
                           <Trash2 className="w-3.5 h-3.5" />

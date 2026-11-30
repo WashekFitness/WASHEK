@@ -113,19 +113,25 @@ export function applyRecoveredSessionToStorage(session, profileData = null, serv
     }
     const rawUser = localStorage.getItem('washek_user');
     const prevUser = rawUser ? JSON.parse(rawUser) : {};
-    if (session.user?.id || profileData?.id) {
-      const mergedUser = {
-        ...prevUser,
-        ...(profileData || {}),
-        id: session.user?.id || profileData?.id || prevUser?.id,
-        email: session.user?.email || profileData?.email || prevUser?.email || '',
-        onboarded: prevUser?.onboarded ?? profileData?.onboarded ?? true,
-      };
+    const mergedUser =
+      session.user?.id || profileData?.id || prevUser?.id
+        ? {
+            ...prevUser,
+            ...(profileData || {}),
+            id: session.user?.id || profileData?.id || prevUser?.id,
+            email: session.user?.email || profileData?.email || prevUser?.email || '',
+            onboarded:
+              prevUser?.onboarded === true
+                ? true
+                : profileData?.onboarded ?? prevUser?.onboarded ?? true,
+          }
+        : null;
+    if (mergedUser) {
       localStorage.setItem('washek_user', JSON.stringify(mergedUser));
     }
     window.dispatchEvent(
       new CustomEvent('washek_session_recovered', {
-        detail: { session, profile: profileData },
+        detail: { session, profile: profileData || mergedUser },
       })
     );
   } catch {

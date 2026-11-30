@@ -189,52 +189,60 @@ Deno.serve(
         profile?.stripe_subscription_id
       ) {
         if (!stripeSecretKey) {
-          throw new Error(
-            "Stripe server configuration is incomplete. Your account was not deleted."
+          console.warn(
+            "[DELETE ACCOUNT] STRIPE_SECRET_KEY not configured in edge environment; continuing account deletion."
           );
-        }
+        } else {
+          const subscriptionId =
+            profile.stripe_subscription_id;
 
-        const subscriptionId =
-          profile.stripe_subscription_id;
+          const stripeResponse =
+            await fetch(
+              `https://api.stripe.com/v1/subscriptions/${encodeURIComponent(
+                subscriptionId
+              )}`,
+              {
+                method:
+                  "DELETE",
+                headers: {
+                  Authorization:
+                    `Bearer ${stripeSecretKey}`,
+                },
+              }
+            );
 
-        const stripeResponse =
-          await fetch(
-            `https://api.stripe.com/v1/subscriptions/${encodeURIComponent(
-              subscriptionId
-            )}`,
-            {
-              method:
-                "DELETE",
-              headers: {
-                Authorization:
-                  `Bearer ${stripeSecretKey}`,
-              },
-            }
-          );
-
-        if (
-          !stripeResponse.ok
-        ) {
-          let stripeBody =
-            "";
-
-          try {
-            stripeBody =
-              await stripeResponse.text();
-          } catch {
-            stripeBody =
+          if (
+            !stripeResponse.ok
+          ) {
+            let stripeBody =
               "";
+
+            try {
+              stripeBody =
+                await stripeResponse.text();
+            } catch {
+              stripeBody =
+                "";
+            }
+
+            const alreadyCanceled =
+              stripeResponse.status === 404 ||
+              /resource_missing|no such subscription/i.test(
+                stripeBody
+              );
+
+            if (!alreadyCanceled) {
+              console.error(
+                "[DELETE ACCOUNT] Stripe cancellation failed:",
+                stripeResponse.status,
+                stripeBody
+              );
+
+              throw new Error(
+                "We could not cancel your subscription, so your account was not deleted. Please try again."
+              );
+            }
           }
-
-          console.error(
-            "[DELETE ACCOUNT] Stripe cancellation failed:",
-            stripeResponse.status,
-            stripeBody
-          );
-
-          throw new Error(
-            "We could not cancel your subscription, so your account was not deleted. Please try again."
-          );
         }
       }
 
@@ -243,8 +251,8 @@ Deno.serve(
        * DELETE PRIVATE USER STORAGE
        *
        * Files are stored under the user's UUID directory.
-       * Remove every file under that directory before deleting
-       * the Auth user.
+       * Best-effort removal so missing buckets or empty folders
+       * never block Auth deletion.
        * ----------------------------------------------------------
        */
 
@@ -257,98 +265,104 @@ Deno.serve(
       async function removeStorageFolder(
         prefix: string
       ) {
-        const pathsToDelete:
-          string[] = [];
+        try {
+          const pathsToDelete:
+            string[] = [];
 
-        let offset =
-          0;
+          let offset =
+            0;
 
-        const pageSize =
-          100;
+          const pageSize =
+            100;
 
-        while (true) {
-          const {
-            data: files,
-            error: listError,
-          } =
-            await supabaseAdmin.storage
-              .from(bucket)
-              .list(
-                prefix,
-                {
-                  limit:
-                    pageSize,
-                  offset,
-                }
+          while (true) {
+            const {
+              data: files,
+              error: listError,
+            } =
+              await supabaseAdmin.storage
+                .from(bucket)
+                .list(
+                  prefix,
+                  {
+                    limit:
+                      pageSize,
+                    offset,
+                  }
+                );
+
+            if (listError) {
+              console.warn(
+                "[DELETE ACCOUNT] Storage list note:",
+                listError.message
               );
+              return;
+            }
 
-          if (listError) {
-            throw new Error(
-              `Unable to inspect your uploaded files: ${listError.message}`
-            );
+            if (
+              !files ||
+              files.length === 0
+            ) {
+              break;
+            }
+
+            for (
+              const file of files
+            ) {
+              if (
+                !file.id &&
+                file.name
+              ) {
+                await removeStorageFolder(
+                  `${prefix}/${file.name}`
+                );
+              } else if (
+                file.name
+              ) {
+                pathsToDelete.push(
+                  `${prefix}/${file.name}`
+                );
+              }
+            }
+
+            if (
+              files.length <
+              pageSize
+            ) {
+              break;
+            }
+
+            offset +=
+              pageSize;
           }
 
           if (
-            !files ||
-            files.length === 0
+            pathsToDelete.length
           ) {
-            break;
-          }
+            const {
+              error:
+                removeError,
+            } =
+              await supabaseAdmin.storage
+                .from(bucket)
+                .remove(
+                  pathsToDelete
+                );
 
-          for (
-            const file of files
-          ) {
-            /*
-             * Supabase Storage returns folders as entries without
-             * an id. Recurse into those folders.
-             */
             if (
-              !file.id &&
-              file.name
+              removeError
             ) {
-              await removeStorageFolder(
-                `${prefix}/${file.name}`
-              );
-            } else if (
-              file.name
-            ) {
-              pathsToDelete.push(
-                `${prefix}/${file.name}`
+              console.warn(
+                "[DELETE ACCOUNT] Storage remove note:",
+                removeError.message
               );
             }
           }
-
-          if (
-            files.length <
-            pageSize
-          ) {
-            break;
-          }
-
-          offset +=
-            pageSize;
-        }
-
-        if (
-          pathsToDelete.length
-        ) {
-          const {
-            error:
-              removeError,
-          } =
-            await supabaseAdmin.storage
-              .from(bucket)
-              .remove(
-                pathsToDelete
-              );
-
-          if (
-            removeError
-          ) {
-            throw new Error(
-              `Unable to remove your uploaded files: ${removeError.message}`
-            );
-          }
+        } catch (storageErr) {
+          console.warn(
+            "[DELETE ACCOUNT] Storage cleanup note:",
+            storageErr
+          );
         }
       }
 
@@ -358,11 +372,67 @@ Deno.serve(
 
       /*
        * ----------------------------------------------------------
+       * EXPLICITLY CLEAR USER DATA TABLES BEFORE AUTH DELETION
+       * ----------------------------------------------------------
+       */
+
+      const userIdTables = [
+        "workout_logs",
+        "nutrition_logs",
+        "nutrition_entries",
+        "saved_meals",
+        "weight_history",
+        "progress_photos",
+        "movement_baselines",
+        "form_analyses",
+        "kael_messages",
+        "kael_usage",
+        "weekly_update_usage",
+        "program_week_generations",
+        "program_week_generation",
+        "stripe_checkout_locks",
+        "workout_programs",
+        "user_settings",
+        "contact_messages",
+      ];
+
+      for (const table of userIdTables) {
+        try {
+          await supabaseAdmin
+            .from(table)
+            .delete()
+            .eq("user_id", userId);
+        } catch {
+          // ignore tables that don't exist or use another column
+        }
+      }
+
+      if (authUser.email) {
+        try {
+          await supabaseAdmin
+            .from("contact_messages")
+            .delete()
+            .eq(
+              "email",
+              authUser.email.toLowerCase().trim()
+            );
+        } catch {
+          // ignore
+        }
+      }
+
+      try {
+        await supabaseAdmin
+          .from("profiles")
+          .delete()
+          .eq("id", userId);
+      } catch {
+        // ignore
+      }
+
+      /*
+       * ----------------------------------------------------------
        * DELETE AUTH USER
-       *
-       * Your database schema uses ON DELETE CASCADE for the
-       * user's main records, so deleting the Auth user removes
-       * the associated profile/workout/nutrition/etc. records.
        * ----------------------------------------------------------
        */
 
@@ -375,7 +445,10 @@ Deno.serve(
         );
 
       if (
-        deleteError
+        deleteError &&
+        !/not found|user_not_found|404/i.test(
+          deleteError.message || ""
+        )
       ) {
         throw new Error(
           `Unable to permanently delete your account: ${deleteError.message}`

@@ -333,7 +333,7 @@ function getSmartDefaultMeal() {
     queryFn: async () => {
       try {
         const list = await supabaseApi.entities.SavedMeal.list('-created_at', 200);
-        if (Array.isArray(list) && list.length > 0) {
+        if (Array.isArray(list)) {
           return list;
         }
       } catch (err) {

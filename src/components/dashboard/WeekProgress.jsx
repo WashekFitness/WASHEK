@@ -15,9 +15,9 @@ export default function WeekProgress({ logs, user, timeZone }) {
   const completedCount = completedDays.filter(Boolean).length;
 
   return (
-    <Card className="p-4 sm:p-5 bg-card/95 border border-border/80 dark:border-white/10 dark:hover:border-primary/40 shadow-lg dark:shadow-[0_8px_32px_rgba(0,0,0,0.4)] rounded-3xl relative overflow-hidden group">
+    <Card className="p-4 sm:p-5 bg-card border border-border/80 dark:border-white/10 dark:hover:border-primary/40 shadow-sm dark:shadow-[0_8px_32px_rgba(0,0,0,0.4)] rounded-3xl relative overflow-hidden group">
       {/* Ambient rhythm glow */}
-      <div className="absolute top-0 right-0 w-44 h-32 bg-indigo-500/[0.08] rounded-full blur-2xl pointer-events-none" />
+      <div className="absolute top-0 right-0 w-44 h-32 bg-indigo-500/[0.04] dark:bg-indigo-500/[0.08] rounded-full blur-2xl pointer-events-none" />
 
       <div className="flex items-center justify-between mb-3 relative z-10">
         <div className="flex items-center gap-2.5">
@@ -43,7 +43,7 @@ export default function WeekProgress({ logs, user, timeZone }) {
       </div>
 
       {/* Precision Consistency Progress Track */}
-      <div className="w-full h-1.5 bg-slate-200/80 dark:bg-muted/80 rounded-full overflow-hidden mb-3.5 shadow-inner relative z-10">
+      <div className="w-full h-1.5 bg-slate-100 dark:bg-muted/80 rounded-full overflow-hidden mb-3.5 relative z-10">
         <div
           className="h-full bg-gradient-to-r from-chart-3 via-primary to-accent transition-all duration-700 rounded-full shadow-[0_0_10px_rgba(37,99,235,0.5)]"
           style={{ width: `${Math.round((completedCount / 7) * 100)}%` }}
