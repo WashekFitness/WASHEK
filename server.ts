@@ -1909,6 +1909,205 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
+async function findAndCancelStripeSubscriptions(params: {
+  cfg: ReturnType<typeof getServerStripeConfig>;
+  profileReadClient: any;
+  targetUuid?: string;
+  targetEmail?: string;
+  bodySubscriptionId?: string;
+}): Promise<{
+  foundIds: string[];
+  canceledIds: string[];
+  errors: string[];
+  profilePlan: string;
+  profileStatus: string;
+  stripeSubscriptionId: string;
+  stripeCustomerId: string;
+}> {
+  const { cfg, profileReadClient, targetUuid = '', targetEmail = '', bodySubscriptionId = '' } = params;
+  const subscriptionsToCancel = new Set<string>();
+  const customerIds = new Set<string>();
+  const errors: string[] = [];
+  const canceledIds: string[] = [];
+
+  if (typeof bodySubscriptionId === 'string' && /^sub_[a-zA-Z0-9]+$/.test(bodySubscriptionId.trim())) {
+    subscriptionsToCancel.add(bodySubscriptionId.trim());
+  }
+
+  let profilePlan = 'free';
+  let profileStatus = 'inactive';
+  let stripeSubscriptionId = '';
+  let stripeCustomerId = '';
+  let stripeCheckoutSessionId = '';
+
+  if (profileReadClient && isValidUUID(targetUuid)) {
+    try {
+      let prof: any = null;
+      const { data: fullProf, error: fullErr } = await profileReadClient
+        .from('profiles')
+        .select('id, stripe_subscription_id, stripe_customer_id, stripe_checkout_session_id, subscription_plan, subscription_status')
+        .eq('id', targetUuid)
+        .maybeSingle();
+
+      if (!fullErr && fullProf) {
+        prof = fullProf;
+      } else if (fullErr && (fullErr.code === '42703' || /column .* does not exist/i.test(String(fullErr.message || '')))) {
+        const { data: extProf, error: extErr } = await profileReadClient
+          .from('profiles')
+          .select('id, stripe_subscription_id, stripe_customer_id, subscription_plan, subscription_status')
+          .eq('id', targetUuid)
+          .maybeSingle();
+        if (!extErr && extProf) {
+          prof = extProf;
+        } else {
+          const { data: baseProf } = await profileReadClient
+            .from('profiles')
+            .select('id, subscription_plan, subscription_status')
+            .eq('id', targetUuid)
+            .maybeSingle();
+          prof = baseProf;
+        }
+      }
+
+      if (prof) {
+        profilePlan = normalizeServerPlan(prof.subscription_plan);
+        profileStatus = String(prof.subscription_status || '').toLowerCase().trim();
+        if (prof.stripe_subscription_id && /^sub_[a-zA-Z0-9]+$/.test(String(prof.stripe_subscription_id))) {
+          stripeSubscriptionId = String(prof.stripe_subscription_id);
+          subscriptionsToCancel.add(stripeSubscriptionId);
+        }
+        if (prof.stripe_customer_id && /^cus_[a-zA-Z0-9]+$/.test(String(prof.stripe_customer_id))) {
+          stripeCustomerId = String(prof.stripe_customer_id);
+          customerIds.add(stripeCustomerId);
+        }
+        if (prof.stripe_checkout_session_id && /^cs_[a-zA-Z0-9_]+$/.test(String(prof.stripe_checkout_session_id))) {
+          stripeCheckoutSessionId = String(prof.stripe_checkout_session_id);
+        }
+      }
+    } catch {
+      // safe profile lookup fallback
+    }
+  }
+
+  if (cfg.configured) {
+    const cancelableStatuses = new Set(['active', 'trialing', 'past_due', 'unpaid', 'paused']);
+
+    // 1. Check checkout session ID if saved on profile
+    if (stripeCheckoutSessionId) {
+      try {
+        const cs = await stripeApiRequest(`checkout/sessions/${encodeURIComponent(stripeCheckoutSessionId)}`, cfg.secretKey);
+        const csSubId = typeof cs?.subscription === 'string' ? cs.subscription : cs?.subscription?.id;
+        const csCustId = typeof cs?.customer === 'string' ? cs.customer : cs?.customer?.id;
+        if (csSubId && /^sub_[a-zA-Z0-9]+$/.test(csSubId)) subscriptionsToCancel.add(csSubId);
+        if (csCustId && /^cus_[a-zA-Z0-9]+$/.test(csCustId)) customerIds.add(csCustId);
+      } catch {
+        // ignore missing/expired checkout session
+      }
+    }
+
+    // 2. Look up all matching customers by targetEmail (both search & exact list)
+    const cleanTargetEmail = String(targetEmail || '').toLowerCase().trim();
+    if (cleanTargetEmail) {
+      const safeEmailForQuery = cleanTargetEmail.replace(/[\\"']/g, '');
+      if (safeEmailForQuery) {
+        try {
+          const searchRes = await stripeApiRequest(
+            `customers/search?query=${encodeURIComponent(`email:"${safeEmailForQuery}"`)}&limit=20`,
+            cfg.secretKey
+          );
+          for (const c of searchRes?.data || []) {
+            if (c?.id && !c.deleted) customerIds.add(c.id);
+          }
+        } catch {
+          // ignore search failure
+        }
+      }
+      try {
+        const custList = await stripeApiRequest(
+          `customers?email=${encodeURIComponent(cleanTargetEmail)}&limit=20`,
+          cfg.secretKey
+        );
+        for (const c of custList?.data || []) {
+          if (c?.id && !c.deleted) customerIds.add(c.id);
+        }
+      } catch (eErr) {
+        console.warn('[Stripe] Email customer lookup note:', eErr);
+      }
+    }
+
+    // 3. Collect all non-canceled subscriptions across every customer ID
+    for (const custId of customerIds) {
+      try {
+        const custSubs = await stripeApiRequest(
+          `subscriptions?customer=${encodeURIComponent(custId)}&status=all&limit=20`,
+          cfg.secretKey
+        );
+        for (const s of custSubs?.data || []) {
+          const st = String(s?.status || '').toLowerCase().trim();
+          if (s?.id && cancelableStatuses.has(st)) {
+            subscriptionsToCancel.add(s.id);
+          }
+        }
+      } catch (cErr) {
+        console.warn('[Stripe] Customer subscriptions lookup note:', cErr);
+      }
+    }
+
+    // 4. Search subscriptions by metadata userId/user_id (handles different email used at Stripe Checkout)
+    if (targetUuid && isValidUUID(targetUuid)) {
+      for (const metaKey of ['userId', 'user_id']) {
+        try {
+          const subSearch = await stripeApiRequest(
+            `subscriptions/search?query=${encodeURIComponent(`metadata['${metaKey}']:'${targetUuid}'`)}&limit=10`,
+            cfg.secretKey
+          );
+          for (const s of subSearch?.data || []) {
+            const st = String(s?.status || '').toLowerCase().trim();
+            if (s?.id && cancelableStatuses.has(st)) {
+              subscriptionsToCancel.add(s.id);
+            }
+          }
+        } catch {
+          // ignore subscription search unavailability
+        }
+      }
+    }
+
+    // 5. Cancel every collected Stripe subscription immediately
+    for (const sId of subscriptionsToCancel) {
+      try {
+        await stripeApiRequest(`subscriptions/${encodeURIComponent(sId)}`, cfg.secretKey, {
+          method: 'DELETE',
+        });
+        canceledIds.push(sId);
+        console.log('[Stripe] Canceled subscription in Stripe:', sId);
+      } catch (stripeErr: any) {
+        const msg = String(stripeErr?.message || '');
+        if (
+          stripeErr?.status === 404 ||
+          stripeErr?.stripeCode === 'resource_missing' ||
+          /already canceled|not active|no such subscription/i.test(msg)
+        ) {
+          canceledIds.push(sId);
+        } else {
+          errors.push(msg || `Failed to cancel subscription ${sId}`);
+          console.warn('[Stripe] Failed to cancel subscription:', sId, msg);
+        }
+      }
+    }
+  }
+
+  return {
+    foundIds: Array.from(subscriptionsToCancel),
+    canceledIds,
+    errors,
+    profilePlan,
+    profileStatus,
+    stripeSubscriptionId,
+    stripeCustomerId,
+  };
+}
+
 async function handleCancelStripeSubscription(req: express.Request, res: express.Response) {
   try {
     const { userId, email, accessToken, refreshToken, subscriptionId: bodySubId } = req.body || {};
@@ -2092,90 +2291,15 @@ async function handleCancelStripeSubscription(req: express.Request, res: express
       }
     }
 
-    // Collect all Stripe subscription IDs to cancel when Stripe API is configured on Express
-    const subscriptionsToCancel = new Set<string>();
-    if (typeof bodySubId === 'string' && /^sub_[a-zA-Z0-9]+$/.test(bodySubId.trim())) {
-      subscriptionsToCancel.add(bodySubId.trim());
-    }
-
-    let customerId = '';
-    const profileReadClient = adminClient || userClient;
-    if (profileReadClient && isValidUUID(uid)) {
-      try {
-        const { data: prof } = await profileReadClient
-          .from('profiles')
-          .select('stripe_subscription_id, stripe_customer_id')
-          .eq('id', uid)
-          .maybeSingle();
-        if (prof?.stripe_subscription_id && /^sub_[a-zA-Z0-9]+$/.test(String(prof.stripe_subscription_id))) {
-          subscriptionsToCancel.add(String(prof.stripe_subscription_id));
-        }
-        if (prof?.stripe_customer_id && /^cus_[a-zA-Z0-9]+$/.test(String(prof.stripe_customer_id))) {
-          customerId = String(prof.stripe_customer_id);
-        }
-      } catch {
-        // column lookup fallback
-      }
-    }
-
-    if (cfg.configured) {
-      // 1. Look up subscriptions by customerId
-      if (customerId) {
-        try {
-          const custSubs = await stripeApiRequest(`subscriptions?customer=${encodeURIComponent(customerId)}&status=all`, cfg.secretKey);
-          if (Array.isArray(custSubs?.data)) {
-            for (const s of custSubs.data) {
-              if (['active', 'trialing', 'past_due', 'unpaid'].includes(String(s.status || '').toLowerCase())) {
-                subscriptionsToCancel.add(s.id);
-              }
-            }
-          }
-        } catch (cErr) {
-          console.warn('[Stripe] Customer subscriptions lookup note:', cErr);
-        }
-      }
-
-      // 2. Look up subscriptions by email
-      if (targetEmail) {
-        try {
-          const custSearch = await stripeApiRequest(`customers?email=${encodeURIComponent(targetEmail)}&limit=10`, cfg.secretKey);
-          if (Array.isArray(custSearch?.data)) {
-            for (const c of custSearch.data) {
-              if (c?.id) {
-                try {
-                  const sList = await stripeApiRequest(`subscriptions?customer=${encodeURIComponent(c.id)}&status=all`, cfg.secretKey);
-                  if (Array.isArray(sList?.data)) {
-                    for (const s of sList.data) {
-                      if (['active', 'trialing', 'past_due', 'unpaid'].includes(String(s.status || '').toLowerCase())) {
-                        subscriptionsToCancel.add(s.id);
-                      }
-                    }
-                  }
-                } catch {
-                  // ignore individual customer lookup
-                }
-              }
-            }
-          }
-        } catch (eErr) {
-          console.warn('[Stripe] Email customer lookup note:', eErr);
-        }
-      }
-
-      // Cancel all identified Stripe subscriptions
-      for (const sId of subscriptionsToCancel) {
-        try {
-          await stripeApiRequest(`subscriptions/${encodeURIComponent(sId)}`, cfg.secretKey, {
-            method: 'DELETE',
-          });
-          console.log('[Stripe] Canceled subscription in Stripe:', sId);
-        } catch (stripeErr: any) {
-          if (stripeErr?.status !== 404 && stripeErr?.stripeCode !== 'resource_missing') {
-            console.warn('[Stripe] Failed to cancel subscription:', sId, stripeErr?.message);
-          }
-        }
-      }
-    }
+    // Collect and cancel all matching Stripe subscriptions when Stripe API is configured on Express
+    const cancelResult = await findAndCancelStripeSubscriptions({
+      cfg,
+      profileReadClient: adminClient || userClient,
+      targetUuid: uid,
+      targetEmail,
+      bodySubscriptionId: typeof bodySubId === 'string' ? bodySubId : '',
+    });
+    const subscriptionsToCancel = new Set(cancelResult.foundIds);
 
     // Update Supabase profile to free/canceled using service role if available, otherwise live user client
     const dbClient = adminClient || userClient;
@@ -3029,7 +3153,7 @@ app.post('/api/stripe/confirm-redirect', async (req, res) => {
 // Full permanent account deletion endpoint with automatic Stripe subscription cancellation and Supabase Auth deletion
 app.post('/api/user/delete-account', async (req, res) => {
   try {
-    const { userId, email, refreshToken, serverSessionToken, edgeDeleted } = req.body || {};
+    const { userId, email, refreshToken, serverSessionToken, edgeDeleted, subscriptionId: bodySubId } = req.body || {};
     const cleanEmail = email ? String(email).trim().toLowerCase() : '';
     const cleanId = userId ? String(userId).trim() : '';
 
@@ -3198,41 +3322,90 @@ app.post('/api/user/delete-account', async (req, res) => {
       }
     }
 
-    // 1. Check for active Stripe subscription on user profile
-    let stripeSubscriptionId: string | null = null;
-    if (targetUuid) {
+    // 1. Discover and immediately cancel ALL active Stripe subscriptions for this user BEFORE modifying/deleting any data
+    const cfg = getServerStripeConfig();
+    const cancelResult = await findAndCancelStripeSubscriptions({
+      cfg,
+      profileReadClient: dbClient,
+      targetUuid,
+      targetEmail,
+      bodySubscriptionId: typeof bodySubId === 'string' ? bodySubId : '',
+    });
+
+    const stripeSubscriptionId = cancelResult.stripeSubscriptionId || null;
+    const hasBillableProfileSub =
+      (['progress', 'performance', 'elite'].includes(cancelResult.profilePlan) &&
+        ['active', 'trialing', 'past_due', 'unpaid', 'paused'].includes(cancelResult.profileStatus)) ||
+      Boolean(stripeSubscriptionId);
+
+    // 2. If Express lacks STRIPE_SECRET_KEY (or found no local Stripe key/match for a paid profile), invoke Supabase cancel-subscription Edge Function while profile & JWT are still intact
+    let edgeCancelOk = false;
+    let edgeCancelErrMsg = '';
+    if (liveJwt && (!cfg.configured || (cancelResult.canceledIds.length === 0 && hasBillableProfileSub))) {
       try {
-        const { data: profile } = await dbClient
-          .from('profiles')
-          .select('id, stripe_subscription_id, subscription_plan, subscription_status')
-          .eq('id', targetUuid)
-          .maybeSingle();
-        if (profile?.stripe_subscription_id) {
-          stripeSubscriptionId = String(profile.stripe_subscription_id);
+        const edgeCancelController = new AbortController();
+        const edgeCancelTimer = setTimeout(() => edgeCancelController.abort(), 12000);
+        try {
+          const edgeCancelRes = await fetch(`${SUPABASE_URL.replace(/\/+$/, '')}/functions/v1/cancel-subscription`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${liveJwt}`,
+              apikey: SUPABASE_ANON_KEY,
+            },
+            body: JSON.stringify({
+              userId: targetUuid || undefined,
+              email: targetEmail || undefined,
+              subscriptionId: (typeof bodySubId === 'string' && bodySubId.trim()) || stripeSubscriptionId || undefined,
+            }),
+            signal: edgeCancelController.signal,
+          });
+          const edgeCancelData: any = await edgeCancelRes.json().catch(() => null);
+          if (edgeCancelRes.ok && edgeCancelData?.success !== false) {
+            edgeCancelOk = true;
+          } else {
+            edgeCancelErrMsg =
+              edgeCancelData?.error ||
+              edgeCancelData?.message ||
+              `Edge cancel-subscription returned HTTP ${edgeCancelRes.status}.`;
+          }
+        } finally {
+          clearTimeout(edgeCancelTimer);
         }
-      } catch (profErr) {
-        console.debug('[API] delete-account profile fetch note:', profErr);
+      } catch (edgeCancelErr: any) {
+        edgeCancelErrMsg = edgeCancelErr?.message || 'Unable to reach subscription cancellation service.';
       }
     }
 
-    // 2. Automatically cancel Stripe subscription if active
-    let stripeCanceled = false;
-    const cfg = getServerStripeConfig();
-    if (stripeSubscriptionId && /^sub_[a-zA-Z0-9]+$/.test(stripeSubscriptionId)) {
-      console.log('[API] Automatically canceling Stripe subscription before deleting account:', stripeSubscriptionId);
-      if (cfg.configured) {
-        try {
-          await stripeApiRequest(`subscriptions/${encodeURIComponent(stripeSubscriptionId)}`, cfg.secretKey, {
-            method: 'DELETE',
-          });
-          stripeCanceled = true;
-        } catch (sErr: any) {
-          if (sErr?.status === 404 || sErr?.stripeCode === 'resource_missing') {
-            stripeCanceled = true;
-          } else {
-            console.warn('[API] Stripe cancel error during deletion:', sErr);
-          }
-        }
+    const stripeCanceled = cancelResult.canceledIds.length > 0 || edgeCancelOk;
+
+    // Prevent deleting the account if an active Stripe subscription explicitly failed to cancel
+    if (!edgeDeleted) {
+      if (cancelResult.errors.length > 0) {
+        console.error('[API] delete-account aborted because Stripe subscription cancel failed:', cancelResult.errors);
+        return res.status(502).json({
+          success: false,
+          supabaseDeleted: false,
+          subscriptionCanceled: false,
+          error:
+            'We could not cancel your active Stripe subscription yet, so your account was not deleted. Please try again or cancel your subscription first under Profile -> Manage Plan.',
+        });
+      }
+      if (!cfg.configured && hasBillableProfileSub && !edgeCancelOk) {
+        console.error('[API] delete-account aborted because paid subscription cancellation could not be verified:', {
+          targetUuid,
+          targetEmail,
+          hasLiveJwt: Boolean(liveJwt),
+          edgeCancelErrMsg,
+        });
+        return res.status(409).json({
+          success: false,
+          supabaseDeleted: false,
+          subscriptionCanceled: false,
+          error:
+            edgeCancelErrMsg ||
+            'Unable to cancel your active paid subscription before deleting your account. Please cancel your subscription under Profile -> Manage Plan (or sign out and back in with your email and password) and try again.',
+        });
       }
     }
 
@@ -3244,6 +3417,7 @@ app.post('/api/user/delete-account', async (req, res) => {
         {
           subscription_plan: 'free',
           subscription_status: 'canceled',
+          has_used_trial: true,
           subscription_cancelled_at: new Date().toISOString(),
           subscription_updated_at: new Date().toISOString(),
         },
@@ -3399,6 +3573,7 @@ app.post('/api/user/delete-account', async (req, res) => {
     }
 
     // Clear any pending checkout, purge credentials from vault, and clear server session cookie
+    clearPendingCheckoutForUser(targetUuid || targetId, targetEmail);
     clearCheckoutEntitlementsForUser(targetUuid || targetId, targetEmail);
     clearStripeSyncCachesForUser(targetUuid || targetId, targetEmail);
     if (targetEmail) {
@@ -3410,7 +3585,8 @@ app.post('/api/user/delete-account', async (req, res) => {
       success: true,
       supabaseDeleted: true,
       message: 'User account and all associated data permanently deleted from Supabase.',
-      subscriptionCanceled: stripeCanceled || Boolean(stripeSubscriptionId),
+      subscriptionCanceled: stripeCanceled || !hasBillableProfileSub,
+      canceledSubscriptionIds: cancelResult.canceledIds,
     });
   } catch (err: any) {
     console.error('[API] delete-account error:', err);

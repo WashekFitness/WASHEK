@@ -1188,11 +1188,21 @@ export const AuthProvider = ({ children }) => {
       let accessToken = '';
       let refreshToken = '';
       let srvToken = '';
+      let cachedUser = null;
 
       try {
-        accessToken = localStorage.getItem('washek_auth_token') || '';
-        refreshToken = localStorage.getItem('washek_refresh_token') || '';
+        const nativeSess = readNativeSupabaseStorageSession();
+        accessToken =
+          localStorage.getItem('washek_auth_token') ||
+          nativeSess?.access_token ||
+          '';
+        refreshToken =
+          localStorage.getItem('washek_refresh_token') ||
+          nativeSess?.refresh_token ||
+          '';
         srvToken = localStorage.getItem('washek_srv_session') || '';
+        const rawUser = localStorage.getItem('washek_user');
+        if (rawUser) cachedUser = JSON.parse(rawUser);
       } catch {
         // ignore storage read error
       }
@@ -1213,6 +1223,29 @@ export const AuthProvider = ({ children }) => {
         // ignore
       }
 
+      const isJwtShape = (tok) =>
+        Boolean(
+          tok &&
+            !String(tok).startsWith('vault_tok_') &&
+            !String(tok).startsWith('washek_sess_') &&
+            String(tok).split('.').length === 3
+        );
+
+      // Refresh expired/missing live JWT if a refresh token exists so Edge Functions can authorize Stripe cancellation
+      if (refreshToken && !isJwtShape(accessToken)) {
+        try {
+          const refreshed = await refreshSupabaseSessionLocked(refreshToken);
+          if (refreshed?.access_token) {
+            accessToken = refreshed.access_token;
+            refreshToken = refreshed.refresh_token || refreshToken;
+            uid = refreshed.user?.id || uid;
+            email = refreshed.user?.email || email;
+          }
+        } catch {
+          // ignore refresh fallback error
+        }
+      }
+
       if (!uid || !email) {
         try {
           const { data } = await supabase.auth.getUser();
@@ -1222,6 +1255,63 @@ export const AuthProvider = ({ children }) => {
           }
         } catch {
           // ignore
+        }
+      }
+
+      const localSubId =
+        user?.stripe_subscription_id ||
+        cachedUser?.stripe_subscription_id ||
+        '';
+      const localPlan = normalizePlan(
+        user?.subscription_plan || cachedUser?.subscription_plan || 'free'
+      );
+      const localStatus = String(
+        user?.subscription_status || cachedUser?.subscription_status || ''
+      )
+        .toLowerCase()
+        .trim();
+      const hasLikelyPaidSub =
+        (localPlan !== 'free' && isActiveSubscriptionStatus(localStatus)) ||
+        Boolean(localSubId);
+
+      // 1. Pre-cancel any Stripe subscription via Supabase Edge Function first while JWT & profile are intact
+      let edgeCancelSucceeded = false;
+      let edgeCancelError = '';
+      if (isJwtShape(accessToken)) {
+        const tryEdgeCancel = async (tok) =>
+          supabase.functions.invoke('cancel-subscription', {
+            body: {
+              userId: uid || undefined,
+              email: email || undefined,
+              subscriptionId: localSubId || undefined,
+            },
+            headers: {
+              Authorization: `Bearer ${tok}`,
+            },
+          });
+
+        try {
+          let { data: cancelData, error: cancelErr } = await tryEdgeCancel(accessToken);
+          if (
+            refreshToken &&
+            ((cancelErr && /401|unauthorized|jwt|token/i.test(String(cancelErr.message || ''))) ||
+              (cancelData?.success === false && /401|unauthorized|jwt|token/i.test(String(cancelData?.error || ''))))
+          ) {
+            const refreshed = await refreshSupabaseSessionLocked(refreshToken).catch(() => null);
+            if (refreshed?.access_token) {
+              accessToken = refreshed.access_token;
+              refreshToken = refreshed.refresh_token || refreshToken;
+              ({ data: cancelData, error: cancelErr } = await tryEdgeCancel(accessToken));
+            }
+          }
+
+          if (!cancelErr && cancelData?.success !== false) {
+            edgeCancelSucceeded = true;
+          } else {
+            edgeCancelError = cancelData?.error || cancelErr?.message || '';
+          }
+        } catch (preCancelErr) {
+          edgeCancelError = preCancelErr?.message || '';
         }
       }
 
@@ -1245,6 +1335,7 @@ export const AuthProvider = ({ children }) => {
             email,
             refreshToken,
             serverSessionToken: srvToken,
+            subscriptionId: localSubId || undefined,
           }),
         });
         serverData = await res.json().catch(() => null);
@@ -1253,10 +1344,48 @@ export const AuthProvider = ({ children }) => {
         console.debug('[AUTH] Server delete account note:', srvErr);
       }
 
+      // Never fall back to deleting the Auth user if the backend explicitly blocked deletion because Stripe cancel failed
+      if (!serverOk && serverData?.subscriptionCanceled === false) {
+        throw new Error(
+          serverData?.error ||
+            'Unable to cancel your active Stripe subscription before deleting your account. Please cancel your subscription first under Profile -> Manage Plan.'
+        );
+      }
+
       let edgeSucceeded = false;
       let edgeErrorMsg = '';
 
-      if (!serverOk && accessToken && accessToken.split('.').length === 3) {
+      if (!serverOk && isJwtShape(accessToken)) {
+        // Before calling the fallback delete-account Edge Function, ensure any active paid subscription is canceled
+        if (!edgeCancelSucceeded && hasLikelyPaidSub) {
+          try {
+            const cancelProxyRes = await fetch('/api/cancel-subscription', {
+              method: 'POST',
+              credentials: 'include',
+              headers: buildHeaders(accessToken),
+              body: JSON.stringify({
+                userId: uid || undefined,
+                email: email || undefined,
+                subscriptionId: localSubId || undefined,
+                refreshToken: refreshToken || undefined,
+              }),
+            });
+            const cancelProxyData = await cancelProxyRes.json().catch(() => null);
+            if (cancelProxyRes.ok && cancelProxyData?.success) {
+              edgeCancelSucceeded = true;
+            }
+          } catch {
+            // handled by check below
+          }
+
+          if (!edgeCancelSucceeded) {
+            throw new Error(
+              edgeCancelError ||
+                'Unable to cancel your active Stripe subscription before deleting your account. Please cancel your subscription under Profile -> Manage Plan and try again.'
+            );
+          }
+        }
+
         try {
           const { data: edgeData, error: edgeErr } = await supabase.functions.invoke('delete-account', {
             headers: {
@@ -1275,6 +1404,7 @@ export const AuthProvider = ({ children }) => {
                 email,
                 refreshToken,
                 serverSessionToken: srvToken,
+                subscriptionId: localSubId || undefined,
                 edgeDeleted: true,
               }),
             }).catch(() => {});
