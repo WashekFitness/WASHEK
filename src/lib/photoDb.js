@@ -260,6 +260,48 @@ export async function deletePhotoData(id) {
   });
 }
 
+/**
+ * Wipe all locally cached progress photo bytes and metadata records (e.g. on sign-out or account deletion).
+ */
+export async function clearAllPhotoData() {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const keysToRemove = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && (k.startsWith('washek_photo_') || k.startsWith('washek_entity_progress_photos_'))) {
+          keysToRemove.push(k);
+        }
+      }
+      keysToRemove.forEach((k) => localStorage.removeItem(k));
+    }
+  } catch {
+    // ignore localStorage cleanup errors
+  }
+
+  const db = await openDatabase();
+  if (!db) return true;
+
+  const storeNames = [STORE_NAME];
+  if (db.objectStoreNames.contains(RECORDS_STORE_NAME)) {
+    storeNames.push(RECORDS_STORE_NAME);
+  }
+
+  return new Promise((resolve) => {
+    try {
+      const transaction = db.transaction(storeNames, 'readwrite');
+      transaction.objectStore(STORE_NAME).clear();
+      if (storeNames.includes(RECORDS_STORE_NAME)) {
+        transaction.objectStore(RECORDS_STORE_NAME).clear();
+      }
+      transaction.oncomplete = () => resolve(true);
+      transaction.onerror = () => resolve(false);
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
 let hasPrunedLegacyStorage = false;
 
 /**

@@ -25,6 +25,7 @@ import {
   isSignupOnboardingPending,
 } from '@/lib/supabaseApi';
 import { isLogo } from '@/lib/avatarUtils';
+import { clearAllPhotoData } from '@/lib/photoDb';
 import {
   enforceUserSubscriptionState,
   isActiveSubscriptionStatus,
@@ -1386,6 +1387,10 @@ export const AuthProvider = ({ children }) => {
           }
         }
 
+        // Purge all user Supabase Storage uploads (progress photos, avatars, form lab media) BEFORE invoking
+        // the Edge delete-account function so the JWT & RLS still grant access to delete Storage objects.
+        await supabaseApi.storage.purgeUserFiles?.([uid, email]).catch(() => {});
+
         try {
           const { data: edgeData, error: edgeErr } = await supabase.functions.invoke('delete-account', {
             headers: {
@@ -1394,7 +1399,7 @@ export const AuthProvider = ({ children }) => {
           });
           if (!edgeErr && edgeData?.success !== false) {
             edgeSucceeded = true;
-            // Finalize server vault/cookie cleanup now that Supabase Edge deletion succeeded
+            // Finalize server vault/cookie/table cleanup now that Supabase Edge deletion succeeded
             await fetch('/api/user/delete-account', {
               method: 'POST',
               credentials: 'include',
@@ -1424,12 +1429,13 @@ export const AuthProvider = ({ children }) => {
         );
       }
 
-      // Mark explicit sign-out and clear all client state AFTER Supabase deletion succeeds
+      // Mark explicit sign-out and clear all client state + IndexedDB AFTER Supabase deletion succeeds
       explicitSignOutRef.current = true;
       lastLoadedTokenRef.current = '';
       clearUserOnboardedMark(uid, email);
       clearSignupOnboardingPending();
       setSignupOnboardingPendingState(false);
+      await clearAllPhotoData().catch(() => {});
       resetClientAccountState();
       try {
         localStorage.clear();

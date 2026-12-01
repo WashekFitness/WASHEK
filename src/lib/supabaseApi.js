@@ -37,6 +37,7 @@ import {
   storePhotoRecord,
   getAllPhotoRecords,
   deletePhotoData,
+  clearAllPhotoData,
   pruneLegacyLocalStoragePhotos,
 } from '@/lib/photoDb';
 
@@ -466,6 +467,7 @@ export function resetClientAccountState() {
   } catch {
     // ignore
   }
+  clearAllPhotoData().catch(() => {});
   invalidateCurrentUserCache();
 }
 
@@ -1262,6 +1264,15 @@ function sanitizeForSupabase(table, payload) {
       clean[key] = val;
     }
   }
+  if (table === 'progress_photos' && typeof clean.photo_url === 'string') {
+    const trimmedUrl = clean.photo_url.trim();
+    if (
+      (trimmedUrl.startsWith('data:') || trimmedUrl.startsWith('blob:')) &&
+      trimmedUrl.length > 512
+    ) {
+      clean.photo_url = clean.id ? `idb://${clean.id}` : '';
+    }
+  }
   return clean;
 }
 
@@ -1946,6 +1957,29 @@ function entity(table) {
         // Fallback
       }
 
+      // 0. If this entity references a Supabase Storage file, remove the remote upload cleanly too
+      if (table === 'progress_photos' || table === 'form_analyses') {
+        try {
+          const localList = getLocalEntityRecords(table, validUserId);
+          let match = localList.find((item) => item?.id === id) || null;
+          if (!match && table === 'progress_photos') {
+            const idbRecords = await getAllPhotoRecords();
+            match = idbRecords.find((item) => item?.id === id) || null;
+          }
+          const mediaPath =
+            match?.storage_path ||
+            match?.path ||
+            match?.photo_url ||
+            match?.video_url ||
+            null;
+          if (mediaPath && getStoragePath(mediaPath)) {
+            deleteFile(mediaPath).catch(() => {});
+          }
+        } catch {
+          // Non-blocking pre-lookup
+        }
+      }
+
       // 1. Remove from local storage & IndexedDB
       removeLocalEntityRecord(table, validUserId, id);
       if (table === 'progress_photos') {
@@ -2165,8 +2199,16 @@ async function uploadFile(input, folder = 'uploads') {
   let uploadErr = null;
   let uploadedBucket = null;
 
-  // 1. Direct browser upload when an active Supabase auth session matches
-  if (!user?._isLocalVault && activeSession?.user?.id) {
+  // 1. Direct browser upload only when an active, non-expired Supabase auth session matches
+  const directSessionExpMs = Number(activeSession?.expires_at || 0) * 1000;
+  const isDirectSessionFresh = Boolean(
+    !user?._isLocalVault &&
+      activeSession?.user?.id &&
+      activeSession?.access_token &&
+      (!directSessionExpMs || directSessionExpMs - Date.now() > 15000)
+  );
+
+  if (isDirectSessionFresh) {
     for (const bucket of bucketsToTry) {
       try {
         const { error } = await supabase.storage.from(bucket).upload(path, file, {
@@ -2179,17 +2221,13 @@ async function uploadFile(input, folder = 'uploads') {
           break;
         }
         uploadErr = error;
-        const msg = String(error.message || '').toLowerCase();
-        if (!msg.includes('bucket') && !msg.includes('not found') && error.statusCode !== '404' && error.status !== 404) {
-          break;
-        }
       } catch (err) {
         uploadErr = err;
       }
     }
   }
 
-  // 2. Reliable backend proxy upload (handles vault sessions, expired JWTs, and auto-provisions bucket)
+  // 2. Reliable backend proxy upload (handles vault sessions, expired JWTs, RLS, and auto-provisions private bucket)
   if (!uploadedBucket) {
     try {
       const fileDataUrl = await fileToDataUrl(file);
@@ -2284,6 +2322,113 @@ async function deleteFile(value) {
   }
 
   return false;
+}
+
+async function purgeUserFiles(extraPrefixes = []) {
+  const bucketsToTry = Array.from(
+    new Set([MEDIA_BUCKET, 'user-media', 'washek-media', 'media'].filter(Boolean))
+  );
+
+  const prefixSet = new Set(
+    (Array.isArray(extraPrefixes) ? extraPrefixes : [])
+      .map((p) => String(p || '').trim().replace(/^\/+|\/+$/g, ''))
+      .filter(Boolean)
+  );
+
+  let activeUid = '';
+  try {
+    const activeSession = await ensureSupabaseSessionReady();
+    if (activeSession?.user?.id) {
+      activeUid = String(activeSession.user.id).trim();
+      prefixSet.add(activeUid);
+    }
+  } catch {
+    // ignore session check
+  }
+
+  try {
+    const user = await requireUser().catch(() => null);
+    if (user?.id) {
+      prefixSet.add(String(user.id).trim());
+      prefixSet.add(ensureValidUuid(user.id));
+    }
+    if (user?.uid) prefixSet.add(String(user.uid).trim());
+  } catch {
+    // ignore
+  }
+
+  const explicitPaths = new Set();
+  if (activeUid) {
+    const collectTablePaths = async (table, col) => {
+      try {
+        const { data } = await supabase.from(table).select(col).eq(table === 'profiles' ? 'id' : 'user_id', activeUid);
+        if (Array.isArray(data)) {
+          for (const row of data) {
+            const p = getStoragePath(row?.[col]);
+            if (p) explicitPaths.add(p);
+          }
+        }
+      } catch {
+        // ignore missing table/column
+      }
+    };
+    await Promise.all([
+      collectTablePaths('progress_photos', 'photo_url'),
+      collectTablePaths('form_analyses', 'video_url'),
+      collectTablePaths('profiles', 'avatar_url'),
+    ]);
+  }
+
+  for (const bucket of bucketsToTry) {
+    const pathsToRemove = new Set();
+    for (const rawPath of explicitPaths) {
+      let clean = rawPath;
+      if (clean.startsWith(`${bucket}/`)) clean = clean.slice(bucket.length + 1);
+      if (clean) pathsToRemove.add(clean);
+    }
+
+    const collectUnderPrefix = async (prefix, depth = 0) => {
+      if (!prefix || depth > 5) return;
+      let offset = 0;
+      const pageSize = 100;
+      while (true) {
+        try {
+          const { data: items, error } = await supabase.storage
+            .from(bucket)
+            .list(prefix, { limit: pageSize, offset });
+          if (error || !Array.isArray(items) || items.length === 0) break;
+          for (const item of items) {
+            if (!item?.name) continue;
+            const fullPath = `${prefix}/${item.name}`;
+            if (!item.id) {
+              await collectUnderPrefix(fullPath, depth + 1);
+            } else {
+              pathsToRemove.add(fullPath);
+            }
+          }
+          if (items.length < pageSize) break;
+          offset += pageSize;
+        } catch {
+          break;
+        }
+      }
+    };
+
+    for (const prefix of prefixSet) {
+      await collectUnderPrefix(prefix);
+    }
+
+    const batchList = Array.from(pathsToRemove);
+    for (let i = 0; i < batchList.length; i += 100) {
+      try {
+        await supabase.storage.from(bucket).remove(batchList.slice(i, i + 100));
+      } catch {
+        // best-effort batch delete
+      }
+    }
+  }
+
+  return true;
 }
 
 /*
@@ -3757,6 +3902,7 @@ export const supabaseApi = {
   storage: {
     uploadFile,
     deleteFile,
+    purgeUserFiles,
     createSignedUrl,
     createSignedUrls,
     resolveMediaUrl,

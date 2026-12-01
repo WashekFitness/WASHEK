@@ -3428,38 +3428,184 @@ app.post('/api/user/delete-account', async (req, res) => {
       ).catch(() => {});
     }
 
-    // 4. Best-effort delete private Storage files under user's UUID folder
+    // 4. Exhaustively delete ALL Supabase Storage uploads tied to this account across ALL candidate buckets,
+    //    possible user prefixes, and DB-referenced paths BEFORE deleting any DB rows or Auth user.
     const storageClient = adminClient || userClient;
-    if (storageClient && targetUuid) {
-      const bucket = (process.env.SUPABASE_MEDIA_BUCKET || 'user-media').trim();
-      const removeFolder = async (prefix: string) => {
-        try {
-          let offset = 0;
-          const pageSize = 100;
-          const paths: string[] = [];
-          while (true) {
-            const { data: files, error: listErr } = await storageClient.storage
-              .from(bucket)
-              .list(prefix, { limit: pageSize, offset });
-            if (listErr || !files || files.length === 0) break;
-            for (const f of files) {
-              if (!f.id && f.name) {
-                await removeFolder(`${prefix}/${f.name}`);
-              } else if (f.name) {
-                paths.push(`${prefix}/${f.name}`);
-              }
-            }
-            if (files.length < pageSize) break;
-            offset += pageSize;
+    let totalStorageFilesRemoved = 0;
+    const storageCleanupErrors: string[] = [];
+
+    if (storageClient) {
+      const candidateBuckets = Array.from(
+        new Set(
+          [
+            process.env.SUPABASE_MEDIA_BUCKET,
+            process.env.VITE_SUPABASE_MEDIA_BUCKET,
+            'user-media',
+            'washek-media',
+            'media',
+          ]
+            .map((b) => String(b || '').trim())
+            .filter(Boolean)
+        )
+      );
+
+      const candidatePrefixes = new Set<string>();
+      const addPrefix = (val: any) => {
+        const clean = String(val || '').trim().replace(/^\/+|\/+$/g, '');
+        if (clean) candidatePrefixes.add(clean);
+      };
+      addPrefix(targetUuid);
+      addPrefix(verifiedCallerUid);
+      addPrefix(cleanId);
+      addPrefix(targetId);
+      if (cleanId) addPrefix(toDeterministicUuid(cleanId));
+      if (targetId) addPrefix(toDeterministicUuid(targetId));
+      if (targetEmail) {
+        addPrefix(targetEmail);
+        addPrefix(toDeterministicUuid(targetEmail));
+      }
+
+      // Collect any explicit storage paths stored on DB records before rows are wiped
+      const dbReferencedPaths = new Set<string>();
+      const extractPathsFromRows = (rows: any[], columns: string[]) => {
+        if (!Array.isArray(rows)) return;
+        for (const row of rows) {
+          for (const col of columns) {
+            const p = getServerStoragePath(row?.[col]);
+            if (p) dbReferencedPaths.add(p);
           }
-          if (paths.length > 0) {
-            await storageClient.storage.from(bucket).remove(paths);
-          }
-        } catch {
-          // best-effort storage cleanup
         }
       };
-      await removeFolder(targetUuid);
+
+      const fetchTableMediaRefs = async (table: string, cols: string[]) => {
+        const selectStr = cols.join(',');
+        if (targetUuid) {
+          try {
+            const { data } = await dbClient
+              .from(table)
+              .select(selectStr)
+              .eq(table === 'profiles' ? 'id' : 'user_id', targetUuid);
+            extractPathsFromRows(data || [], cols);
+          } catch {
+            // ignore missing table/column
+          }
+        }
+        if (targetEmail && table !== 'profiles') {
+          for (const emailCol of ['email', 'created_by']) {
+            try {
+              const { data } = await dbClient.from(table).select(selectStr).eq(emailCol, targetEmail);
+              extractPathsFromRows(data || [], cols);
+            } catch {
+              // ignore missing column
+            }
+          }
+        }
+      };
+
+      await Promise.all([
+        fetchTableMediaRefs('progress_photos', ['photo_url']),
+        fetchTableMediaRefs('form_analyses', ['video_url']),
+        fetchTableMediaRefs('profiles', ['avatar_url', 'photo_url']),
+      ]);
+
+      const isIgnorableBucketError = (err: any) => {
+        const msg = String(err?.message || err?.error || '').toLowerCase();
+        const code = String(err?.statusCode || err?.status || '');
+        return (
+          code === '404' ||
+          msg.includes('not found') ||
+          msg.includes('does not exist') ||
+          msg.includes('no such bucket')
+        );
+      };
+
+      const collectPathsUnderPrefix = async (bucket: string, prefix: string, outSet: Set<string>, depth = 0) => {
+        if (!prefix || depth > 6) return;
+        let offset = 0;
+        const pageSize = 100;
+        const subFolders: string[] = [];
+
+        while (true) {
+          const { data: items, error: listErr } = await storageClient.storage
+            .from(bucket)
+            .list(prefix, { limit: pageSize, offset });
+
+          if (listErr) {
+            if (!isIgnorableBucketError(listErr)) {
+              storageCleanupErrors.push(`[${bucket}/${prefix}] ${listErr.message || String(listErr)}`);
+            }
+            break;
+          }
+          if (!Array.isArray(items) || items.length === 0) break;
+
+          for (const item of items) {
+            if (!item?.name) continue;
+            const fullPath = `${prefix}/${item.name}`;
+            if (!item.id) {
+              subFolders.push(fullPath);
+            } else {
+              outSet.add(fullPath);
+            }
+          }
+
+          if (items.length < pageSize) break;
+          offset += pageSize;
+        }
+
+        for (const sub of subFolders) {
+          await collectPathsUnderPrefix(bucket, sub, outSet, depth + 1);
+        }
+      };
+
+      for (const bucket of candidateBuckets) {
+        const bucketPathsToDelete = new Set<string>();
+
+        for (const refPath of dbReferencedPaths) {
+          let clean = refPath;
+          if (clean.startsWith(`${bucket}/`)) {
+            clean = clean.slice(bucket.length + 1);
+          }
+          if (clean) bucketPathsToDelete.add(clean);
+        }
+
+        for (const prefix of candidatePrefixes) {
+          await collectPathsUnderPrefix(bucket, prefix, bucketPathsToDelete);
+        }
+
+        const allPaths = Array.from(bucketPathsToDelete);
+        for (let i = 0; i < allPaths.length; i += 100) {
+          const chunk = allPaths.slice(i, i + 100);
+          try {
+            const { error: remErr } = await storageClient.storage.from(bucket).remove(chunk);
+            if (remErr && !isIgnorableBucketError(remErr)) {
+              storageCleanupErrors.push(`[${bucket} remove] ${remErr.message || String(remErr)}`);
+            } else {
+              totalStorageFilesRemoved += chunk.length;
+            }
+          } catch (remEx: any) {
+            if (!isIgnorableBucketError(remEx)) {
+              storageCleanupErrors.push(`[${bucket} remove ex] ${remEx?.message || String(remEx)}`);
+            }
+          }
+        }
+
+        // Verification pass for prefixes that had files to guarantee zero leftovers
+        if (allPaths.length > 0) {
+          const leftoverSet = new Set<string>();
+          for (const prefix of candidatePrefixes) {
+            await collectPathsUnderPrefix(bucket, prefix, leftoverSet);
+          }
+          if (leftoverSet.size > 0) {
+            const leftovers = Array.from(leftoverSet);
+            for (let i = 0; i < leftovers.length; i += 100) {
+              const { error: retryRemErr } = await storageClient.storage.from(bucket).remove(leftovers.slice(i, i + 100));
+              if (retryRemErr && !isIgnorableBucketError(retryRemErr)) {
+                storageCleanupErrors.push(`[${bucket} verify-remove] ${retryRemErr.message || String(retryRemErr)}`);
+              }
+            }
+          }
+        }
+      }
     }
 
     // 5. Delete all Supabase user data tables
@@ -3584,9 +3730,11 @@ app.post('/api/user/delete-account', async (req, res) => {
     res.json({
       success: true,
       supabaseDeleted: true,
-      message: 'User account and all associated data permanently deleted from Supabase.',
+      message: 'User account and all associated data & uploads permanently deleted from Supabase.',
       subscriptionCanceled: stripeCanceled || !hasBillableProfileSub,
       canceledSubscriptionIds: cancelResult.canceledIds,
+      storageFilesRemoved: totalStorageFilesRemoved,
+      storageCleanupOk: storageCleanupErrors.length === 0,
     });
   } catch (err: any) {
     console.error('[API] delete-account error:', err);
@@ -7330,6 +7478,9 @@ app.post('/api/storage/upload', async (req, res) => {
     if (!fileBuffer.length) {
       return res.status(400).json({ success: false, error: 'Uploaded file is empty.' });
     }
+    if (fileBuffer.length > 25 * 1024 * 1024) {
+      return res.status(413).json({ success: false, error: 'Uploaded file exceeds the 25MB size limit.' });
+    }
 
     const safeFolder = String(folder || 'uploads')
       .replace(/[^a-zA-Z0-9/_-]/g, '_')
@@ -7340,8 +7491,19 @@ app.post('/api/storage/upload', async (req, res) => {
       .slice(0, 100) || 'upload';
     const objectPath = `${identity.uid}/${safeFolder}/${crypto.randomUUID()}-${safeName}`;
 
-    const envBucket = process.env.VITE_SUPABASE_MEDIA_BUCKET || process.env.SUPABASE_MEDIA_BUCKET || 'user-media';
-    const buckets = Array.from(new Set([envBucket, 'user-media', 'washek-media', 'media'].filter(Boolean)));
+    const envBucket = process.env.SUPABASE_MEDIA_BUCKET || process.env.VITE_SUPABASE_MEDIA_BUCKET || 'user-media';
+    const buckets = Array.from(
+      new Set(
+        [
+          process.env.SUPABASE_MEDIA_BUCKET,
+          process.env.VITE_SUPABASE_MEDIA_BUCKET,
+          envBucket,
+          'user-media',
+          'washek-media',
+          'media',
+        ].filter(Boolean)
+      )
+    );
 
     if (identity.adminDb) {
       try {
@@ -7568,6 +7730,40 @@ app.post('/api/entity/sync', async (req, res) => {
       if (!id) {
         return res.status(400).json({ success: false, error: 'Record id is required.' });
       }
+
+      if (table === 'progress_photos' || table === 'form_analyses') {
+        try {
+          const col = table === 'progress_photos' ? 'photo_url' : 'video_url';
+          const { data: existingRow } = await db
+            .from(table)
+            .select(col)
+            .eq('id', String(id))
+            .eq('user_id', ownerUid)
+            .maybeSingle();
+          const refPath = getServerStoragePath(existingRow?.[col]);
+          if (refPath && isOwnedStoragePath(refPath, identity.uid, identity.rawUserId)) {
+            const buckets = Array.from(
+              new Set(
+                [
+                  process.env.SUPABASE_MEDIA_BUCKET,
+                  process.env.VITE_SUPABASE_MEDIA_BUCKET,
+                  'user-media',
+                  'washek-media',
+                  'media',
+                ].filter(Boolean)
+              )
+            );
+            for (const b of buckets) {
+              let targetPath = refPath;
+              if (targetPath.startsWith(`${b}/`)) targetPath = targetPath.slice(b.length + 1);
+              await db.storage.from(b).remove([targetPath]).catch(() => {});
+            }
+          }
+        } catch {
+          // Non-blocking storage cleanup on row delete
+        }
+      }
+
       const { error } = await db
         .from(table)
         .delete()
@@ -7595,6 +7791,14 @@ app.post('/api/entity/sync', async (req, res) => {
 
     if (operation === 'insert') {
       const rowId = rawObj.id && isValidUUID(rawObj.id) ? rawObj.id : crypto.randomUUID();
+      if (
+        table === 'progress_photos' &&
+        typeof rawObj.photo_url === 'string' &&
+        (rawObj.photo_url.startsWith('data:') || rawObj.photo_url.startsWith('blob:')) &&
+        rawObj.photo_url.length > 512
+      ) {
+        rawObj.photo_url = `idb://${rowId}`;
+      }
       const candidate = { ...rawObj, id: table === 'profiles' ? ownerUid : rowId };
 
       for (let attempt = 0; attempt < 8; attempt++) {
@@ -7625,6 +7829,14 @@ app.post('/api/entity/sync', async (req, res) => {
     const updatePatch = { ...rawObj };
     delete updatePatch.id;
     delete updatePatch.user_id;
+    if (
+      table === 'progress_photos' &&
+      typeof updatePatch.photo_url === 'string' &&
+      (updatePatch.photo_url.startsWith('data:') || updatePatch.photo_url.startsWith('blob:')) &&
+      updatePatch.photo_url.length > 512
+    ) {
+      updatePatch.photo_url = `idb://${targetId}`;
+    }
 
     for (let attempt = 0; attempt < 8; attempt++) {
       let query = db.from(table).update(updatePatch).eq(table === 'profiles' ? 'id' : 'id', targetId);

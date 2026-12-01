@@ -318,7 +318,7 @@ function formatPhotoDateHeading(
    PHOTO COMPRESSION FOR INSTANT UPLOAD & RAPID AI ANALYSIS
    ========================================================== */
 
-async function compressImageFile(file, maxDimension = 1600, quality = 0.86) {
+async function compressImageFile(file, maxDimension = 1080, quality = 0.78) {
   if (!file || (file.type && !file.type.startsWith('image/'))) return file;
   return new Promise((resolve) => {
     let settled = false;
@@ -336,7 +336,7 @@ async function compressImageFile(file, maxDimension = 1600, quality = 0.86) {
       img.onload = () => {
         URL.revokeObjectURL(url);
         let { width, height } = img;
-        if (width <= maxDimension && height <= maxDimension && file.size < 500 * 1024) {
+        if (width <= maxDimension && height <= maxDimension && file.size < 160 * 1024 && (file.type === 'image/webp' || file.type === 'image/jpeg')) {
           finish(file);
           return;
         }
@@ -359,16 +359,26 @@ async function compressImageFile(file, maxDimension = 1600, quality = 0.86) {
             return;
           }
           ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          // Prefer WebP when supported (~35-50% smaller than JPEG at identical visual detail), else JPEG
+          const supportsWebp = (() => {
+            try {
+              return canvas.toDataURL('image/webp', quality).startsWith('data:image/webp');
+            } catch {
+              return false;
+            }
+          })();
+          const targetMime = supportsWebp ? 'image/webp' : 'image/jpeg';
+          const ext = supportsWebp ? 'webp' : 'jpg';
           canvas.toBlob(
             (blob) => {
               if (!blob) {
                 finish(file);
                 return;
               }
-              const cleanName = (file.name || 'photo').replace(/\.[^/.]+$/, '') + '.jpg';
-              finish(new File([blob], cleanName, { type: 'image/jpeg' }));
+              const cleanName = (file.name || 'photo').replace(/\.[^/.]+$/, '') + `.${ext}`;
+              finish(new File([blob], cleanName, { type: targetMime }));
             },
-            'image/jpeg',
+            targetMime,
             quality
           );
         } catch {
@@ -1019,6 +1029,24 @@ export default function ProgressPhotos() {
 
             if (photo?.id && finalUrl && finalUrl.startsWith('data:')) {
               await storePhotoData(photo.id, finalUrl);
+            } else if (photo?.id && !idbData && finalUrl && finalUrl.startsWith('http')) {
+              // Hybrid hydration: cache remote Supabase Storage image locally in IndexedDB for offline/instant loads
+              fetch(finalUrl)
+                .then((res) => (res.ok ? res.blob() : null))
+                .then((blob) => {
+                  if (!blob || !blob.type.startsWith('image/')) return;
+                  const reader = new FileReader();
+                  reader.onloadend = () => {
+                    if (typeof reader.result === 'string' && reader.result.startsWith('data:image/')) {
+                      storePhotoData(photo.id, reader.result).catch(() => {});
+                      setCachedPhotoMap((prev) =>
+                        prev[photo.id] ? prev : { ...prev, [photo.id]: reader.result }
+                      );
+                    }
+                  };
+                  reader.readAsDataURL(blob);
+                })
+                .catch(() => {});
             }
             if (photo?.id && finalUrl) {
               clearPhotoFailed(photo.id);
@@ -1036,8 +1064,11 @@ export default function ProgressPhotos() {
       enabled: true,
     });
 
+  const syncedCloudIdsRef = useRef(new Set());
+
   /*
-   * Hydrate photo data from IndexedDB into in-memory cachedPhotoMap
+   * Hydrate photo data from IndexedDB into in-memory cachedPhotoMap, and automatically
+   * backfill any local-only (idb:// or legacy base64) photos into Supabase Storage.
    */
   useEffect(() => {
     if (!Array.isArray(photos) || photos.length === 0) return;
@@ -1045,18 +1076,54 @@ export default function ProgressPhotos() {
 
     photos.forEach(async (p) => {
       if (!p?.id) return;
-      const stored = await getPhotoData(p.id);
+      let stored = await getPhotoData(p.id);
       if (stored && active) {
         clearPhotoFailed(p.id);
         setCachedPhotoMap((prev) => (prev[p.id] === stored ? prev : { ...prev, [p.id]: stored }));
-        return;
+      } else {
+        const candidate = getCandidatePhotoUrl(p, cachedPhotoMap);
+        if (candidate && candidate.startsWith('data:')) {
+          stored = candidate;
+          await storePhotoData(p.id, candidate);
+          if (active) {
+            clearPhotoFailed(p.id);
+            setCachedPhotoMap((prev) => (prev[p.id] === candidate ? prev : { ...prev, [p.id]: candidate }));
+          }
+        }
       }
-      const candidate = getCandidatePhotoUrl(p, cachedPhotoMap);
-      if (candidate && candidate.startsWith('data:')) {
-        await storePhotoData(p.id, candidate);
-        if (active) {
-          clearPhotoFailed(p.id);
-          setCachedPhotoMap((prev) => (prev[p.id] === candidate ? prev : { ...prev, [p.id]: candidate }));
+
+      const rawPhotoUrl = String(p?.photo_url || '').trim();
+      const needsCloudUpload =
+        stored &&
+        stored.startsWith('data:image/') &&
+        (!rawPhotoUrl || rawPhotoUrl.startsWith('idb://') || rawPhotoUrl.startsWith('data:'));
+
+      if (
+        needsCloudUpload &&
+        typeof navigator !== 'undefined' &&
+        navigator.onLine !== false &&
+        !syncedCloudIdsRef.current.has(p.id)
+      ) {
+        syncedCloudIdsRef.current.add(p.id);
+        try {
+          const res = await fetch(stored);
+          const rawBlob = await res.blob();
+          const rawFile = new File([rawBlob], `progress-${p.id}.jpg`, {
+            type: rawBlob.type || 'image/jpeg',
+          });
+          const compressedFile = await compressImageFile(rawFile, 1080, 0.78);
+          const uploaded = await supabaseApi.storage.uploadFile({
+            file: compressedFile,
+            folder: 'progress-photos',
+          });
+          if (uploaded?.path) {
+            await supabaseApi.entities.ProgressPhoto.update(p.id, {
+              photo_url: uploaded.path,
+            });
+          }
+        } catch {
+          // Will retry on next mount/online sync if upload failed
+          syncedCloudIdsRef.current.delete(p.id);
         }
       }
     });
@@ -1422,9 +1489,9 @@ export default function ProgressPhotos() {
 
     setUploading(true);
     try {
-      const fileToUpload = await compressImageFile(pendingFile, 1200, 0.82);
+      const fileToUpload = await compressImageFile(pendingFile, 1080, 0.78);
 
-      // Convert compressed image to durable data URL so it displays permanently and never 404s
+      // Convert compressed image to durable data URL so it displays instantaneously from IndexedDB (offline & online)
       let durableDataUrl = await new Promise((resolve) => {
         try {
           const reader = new FileReader();
@@ -1444,7 +1511,6 @@ export default function ProgressPhotos() {
         typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
           ? crypto.randomUUID()
           : `00000000-0000-4000-a000-${Date.now().toString(16).padStart(12, '0').slice(-12)}`;
-      const finalPhotoUrl = durableDataUrl || (typeof pendingFilePreview === 'string' && pendingFilePreview.startsWith('data:') ? pendingFilePreview : null);
 
       if (durableDataUrl && durableDataUrl.startsWith('data:')) {
         await storePhotoData(newPhotoId, durableDataUrl);
@@ -1452,7 +1518,7 @@ export default function ProgressPhotos() {
         setCachedPhotoMap((prev) => ({ ...prev, [newPhotoId]: durableDataUrl }));
       }
 
-      // Upload to Supabase Storage under progress-photos so it persists until deleted by the user
+      // Upload compressed binary to Supabase Storage (private per-user bucket); retry automatically on next open if offline
       let uploadedPath = null;
       let uploadedUrl = null;
       let remoteUploadError = null;
@@ -1469,11 +1535,12 @@ export default function ProgressPhotos() {
       }
 
       if (!uploadedPath && remoteUploadError) {
-        toast.warning('Photo saved locally on this device, but cloud storage sync could not complete.');
+        toast.warning('Photo saved locally on this device; cloud sync will retry automatically.');
       }
 
-      const recordPhotoUrl = uploadedPath || finalPhotoUrl || `idb://${newPhotoId}`;
-      const recordResolvedUrl = uploadedUrl || finalPhotoUrl || pendingFilePreview || null;
+      // Never store raw base64 data URLs inside the Supabase Postgres table — always store the storage path (or idb:// pointer if offline)
+      const recordPhotoUrl = uploadedPath || `idb://${newPhotoId}`;
+      const recordResolvedUrl = uploadedUrl || (durableDataUrl && durableDataUrl.startsWith('data:') ? durableDataUrl : null);
 
       await createMutation.mutateAsync({
         id: newPhotoId,
@@ -2055,8 +2122,13 @@ insights must contain personalized coaching analysis.
         return next;
       });
       const remoteCandidate = target.storage_path || target.path || target.photo_url;
-      if (remoteCandidate && !String(remoteCandidate).startsWith('data:') && !String(remoteCandidate).startsWith('blob:')) {
-        supabaseApi.storage.deleteFile?.(remoteCandidate).catch(() => {});
+      if (
+        remoteCandidate &&
+        !String(remoteCandidate).startsWith('data:') &&
+        !String(remoteCandidate).startsWith('blob:') &&
+        !String(remoteCandidate).startsWith('idb://')
+      ) {
+        await supabaseApi.storage.deleteFile?.(remoteCandidate).catch(() => {});
       }
       await deleteMutation.mutateAsync(id);
     } catch {
