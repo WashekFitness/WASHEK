@@ -20,6 +20,7 @@ import {
   Shield,
   HeartPulse,
   Compass,
+  Download,
 } from 'lucide-react';
 
 import { useQuery } from '@tanstack/react-query';
@@ -39,7 +40,7 @@ import {
 } from '@/lib/countries';
 
 import { cn } from '@/lib/utils';
-import { supabase } from '@/lib/supabase';
+import { supabase, readNativeSupabaseStorageSession } from '@/lib/supabase';
 import { supabaseApi } from '@/lib/supabaseApi';
 import { useAuth } from '@/lib/AuthContext';
 import { markQuickStartCompleted, openQuickStartTutorial } from '@/lib/quickStartTutorial';
@@ -502,6 +503,7 @@ export default function AppSettingsModal({ triggerClassName, iconClassName } = {
   const [confirmNewPassword, setConfirmNewPassword] = useState('');
   const [changingPassword, setChangingPassword] = useState(false);
   const [deletingAccount, setDeletingAccount] = useState(false);
+  const [exportingData, setExportingData] = useState(false);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
 
@@ -723,6 +725,83 @@ export default function AppSettingsModal({ triggerClassName, iconClassName } = {
       );
     } finally {
       setDeletingAccount(false);
+    }
+  };
+
+  const handleExportData = async () => {
+    if (exportingData) return;
+    setExportingData(true);
+    try {
+      let accessToken = '';
+      let refreshToken = '';
+      let srvToken = '';
+      let uid = user?.id || '';
+      let email = user?.email || '';
+
+      try {
+        const nativeSess = readNativeSupabaseStorageSession();
+        accessToken =
+          localStorage.getItem('washek_auth_token') ||
+          nativeSess?.access_token ||
+          '';
+        refreshToken =
+          localStorage.getItem('washek_refresh_token') ||
+          nativeSess?.refresh_token ||
+          '';
+        srvToken = localStorage.getItem('washek_srv_session') || '';
+        const { data: sessionData } = await supabase.auth.getSession();
+        if (sessionData?.session?.access_token) {
+          accessToken = sessionData.session.access_token;
+        }
+        if (sessionData?.session?.refresh_token) {
+          refreshToken = sessionData.session.refresh_token;
+        }
+        if (sessionData?.session?.user) {
+          uid = sessionData.session.user.id || uid;
+          email = sessionData.session.user.email || email;
+        }
+      } catch {
+        // ignore storage/session lookup failure
+      }
+
+      const response = await fetch('/api/user/export-data', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+          ...(refreshToken ? { 'x-washek-refresh-token': refreshToken } : {}),
+          ...(srvToken ? { 'x-washek-server-session': srvToken } : {}),
+        },
+        body: JSON.stringify({
+          userId: uid || undefined,
+          email: email || undefined,
+          refreshToken: refreshToken || undefined,
+          serverSessionToken: srvToken || undefined,
+        }),
+      });
+
+      const payload = await response.json().catch(() => null);
+      if (!response.ok || !payload?.success) {
+        throw new Error(payload?.error || 'Unable to export your account data right now.');
+      }
+
+      const jsonText = JSON.stringify(payload.exportData || payload, null, 2);
+      const blob = new Blob([jsonText], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      const dateStr = new Date().toISOString().slice(0, 10);
+      anchor.href = url;
+      anchor.download = `washek-data-export-${dateStr}.json`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+      setTimeout(() => URL.revokeObjectURL(url), 1500);
+      toast.success('Your data export has downloaded.');
+    } catch (exportErr) {
+      toast.error(exportErr?.message || 'Unable to export your data right now.');
+    } finally {
+      setExportingData(false);
     }
   };
 
@@ -1366,6 +1445,43 @@ export default function AppSettingsModal({ triggerClassName, iconClassName } = {
                         <>
                           <LogOut className="w-4 h-4" />
                           <span>Log Out</span>
+                        </>
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleExportData}
+                      disabled={exportingData || deletingAccount}
+                      className="
+                        w-full
+                        h-12
+                        rounded-xl
+                        border
+                        border-border
+                        bg-muted/30
+                        text-sm
+                        font-semibold
+                        hover:border-primary/40
+                        hover:bg-muted
+                        transition-all
+                        pointer-events-auto
+                        touch-manipulation
+                        flex
+                        items-center
+                        justify-center
+                        gap-2
+                      "
+                    >
+                      {exportingData ? (
+                        <>
+                          <div className="w-4 h-4 border-2 border-primary border-t-transparent rounded-full animate-spin" />
+                          <span>Preparing Data Export...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Download className="w-4 h-4 text-primary" />
+                          <span>Export My Data (JSON)</span>
                         </>
                       )}
                     </button>

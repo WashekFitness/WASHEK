@@ -1,4 +1,5 @@
 import { useEffect, useState, useRef, useCallback } from 'react';
+import { Link } from 'react-router-dom';
 
 import {
   Check,
@@ -247,6 +248,7 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
   const [localizedPrices, setLocalizedPrices] = useState(() => ({ ...STRIPE_DEFAULT_PRICES }));
   const [loadingPrices, setLoadingPrices] = useState(false);
   const [loadingSubscription, setLoadingSubscription] = useState(true);
+  const [acceptedAutoRenewal, setAcceptedAutoRenewal] = useState(false);
   const checkoutPollTimerRef = useRef(null);
   const checkoutRedirectTimerRef = useRef(null);
   const lastSyncEventRef = useRef(0);
@@ -731,6 +733,13 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
       return;
     }
 
+    if (!acceptedAutoRenewal) {
+      const msg = 'Please confirm the automatic monthly renewal terms before starting checkout.';
+      setCardError({ planKey: plan.planKey, message: msg });
+      toast.error(msg);
+      return;
+    }
+
     setLoadingPlan(plan.planKey);
     setError('');
     setCardError(null);
@@ -1196,7 +1205,7 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
                 Included with your {currentPlan.charAt(0).toUpperCase() + currentPlan.slice(1)} plan
               </div>
             ) : (
-              <div className="space-y-2">
+              <div className="space-y-2.5">
                 {pendingCheckoutLink?.planKey === plan.planKey && pendingCheckoutLink?.url ? (
                   <a
                     href={pendingCheckoutLink.url}
@@ -1207,20 +1216,44 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
                     Continue to Stripe Checkout
                   </a>
                 ) : (
-                  <Button
-                    className={`w-full h-11 rounded-xl font-heading font-semibold text-sm tracking-wide ${plan.buttonClass}`}
-                    onClick={() => handleCheckout(plan)}
-                    disabled={!!loadingPlan || loadingPrices}
-                  >
-                    {loadingPlan === plan.planKey ? (
-                      <>
-                        <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                        Opening Stripe Checkout…
-                      </>
-                    ) : (
-                      `Subscribe to ${plan.name}`
-                    )}
-                  </Button>
+                  <>
+                    <label className="flex items-start gap-2.5 p-2.5 rounded-xl bg-muted/40 border border-border/60 cursor-pointer text-left select-none">
+                      <input
+                        type="checkbox"
+                        checked={acceptedAutoRenewal}
+                        onChange={(e) => {
+                          setAcceptedAutoRenewal(e.target.checked);
+                          if (e.target.checked && cardError?.planKey === plan.planKey) {
+                            setCardError(null);
+                          }
+                        }}
+                        className="mt-0.5 h-3.5 w-3.5 rounded border-border accent-primary shrink-0 cursor-pointer"
+                      />
+                      <span className="text-[11px] text-muted-foreground leading-relaxed">
+                        {hasUsedTrial
+                          ? `I authorize automatic monthly charges of ${localizedPrice || plan.defaultPrice || 'the selected plan rate'}/mo until canceled, under the `
+                          : `After my 7-day free trial ($0 today), I authorize automatic monthly charges of ${localizedPrice || plan.defaultPrice || 'the selected plan rate'}/mo unless I cancel before the trial ends, under the `}
+                        <Link to="/terms" className="text-primary underline hover:text-primary/80">
+                          Terms of Service
+                        </Link>
+                        . Cancel anytime in Profile.
+                      </span>
+                    </label>
+                    <Button
+                      className={`w-full h-11 rounded-xl font-heading font-semibold text-sm tracking-wide ${plan.buttonClass}`}
+                      onClick={() => handleCheckout(plan)}
+                      disabled={!!loadingPlan || loadingPrices || !acceptedAutoRenewal}
+                    >
+                      {loadingPlan === plan.planKey ? (
+                        <>
+                          <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                          Opening Stripe Checkout…
+                        </>
+                      ) : (
+                        `Subscribe to ${plan.name}`
+                      )}
+                    </Button>
+                  </>
                 )}
                 {cardError?.planKey === plan.planKey && cardError?.message && (
                   <p className="text-[11px] text-destructive font-medium text-center">
@@ -1230,11 +1263,11 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
                 <p className="text-[11px] text-center text-muted-foreground font-medium">
                   {localizedPrice
                     ? hasUsedTrial
-                      ? `${localizedPrice}/mo · Cancel anytime`
-                      : `7-day free trial ($0 today), then ${localizedPrice}/mo · Cancel anytime`
+                      ? `${localizedPrice}/mo · Auto-renews monthly · Cancel anytime`
+                      : `7-day free trial ($0 today), then ${localizedPrice}/mo · Auto-renews monthly · Cancel anytime`
                     : loadingPrices
                       ? 'Loading localized price…'
-                      : 'Cancel anytime'}
+                      : 'Auto-renews monthly · Cancel anytime'}
                 </p>
               </div>
             )}

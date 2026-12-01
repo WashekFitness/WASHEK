@@ -328,7 +328,7 @@ export async function generateNewProgram(options = {}) {
     });
 
     const timeoutPromise = new Promise((_, reject) =>
-      setTimeout(() => reject(new Error('AI timeout')), 22000)
+      setTimeout(() => reject(new Error('AI timeout')), 40000)
     );
 
     const parsed = await Promise.race([aiPromise, timeoutPromise]);

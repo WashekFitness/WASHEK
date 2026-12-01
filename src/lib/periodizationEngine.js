@@ -24,6 +24,10 @@ import {
   resolveWorkoutDays,
   stripLeadingDayPrefix,
 } from './workoutSchedule.js';
+import {
+  parseAthleteSkillAndStrengthCalibration,
+  selectCalibratedSkillExercise,
+} from './athleteCalibration.js';
 
 function parseRepRange(repStr) {
   const str = String(repStr || '').trim();
@@ -646,39 +650,43 @@ export function build12WeekMicrocycles(baseWeek1, options = {}) {
  */
 function buildGoalTailoredDayExercises(
   trainingType,
-  { focusAreas = {}, wantsSkills = false, skillGoals = {}, isWeights = false, isFatLossOrEndurance = false }
+  { focusAreas = {}, wantsSkills = false, skillGoals = {}, isWeights = false, isFatLossOrEndurance = false, calibration = null }
 ) {
+  const cal = calibration || parseAthleteSkillAndStrengthCalibration({});
+  const isAdvanced = cal.effectiveLevel === 'advanced' || cal.effectiveLevel === 'elite';
+  const dumbbellsOnly = cal.dumbbellsOnly;
+
   if (isWeights || trainingType === 'weights') {
     if (focusAreas.chest) {
       return [
         {
-          name: 'Incline Dumbbell Press',
-          sets: 3,
-          reps: '8-12',
-          rest_seconds: 90,
-          notes: 'Targeted upper-chest hypertrophy with 3s eccentric control, 2 RIR.',
+          name: dumbbellsOnly ? 'Heavy Incline Dumbbell Press' : isAdvanced ? 'Incline Barbell Bench Press (3s Eccentric)' : 'Incline Dumbbell Press',
+          sets: isAdvanced ? 4 : 3,
+          reps: isAdvanced ? '6-10' : '8-12',
+          rest_seconds: isAdvanced ? 120 : 90,
+          notes: 'Targeted upper-chest hypertrophy with 3s eccentric control, 1-2 RIR.',
           activation_cue: 'Keep shoulder blades retracted into bench.',
         },
         {
-          name: 'Cable Chest Fly (Mid-Height)',
+          name: isAdvanced && !dumbbellsOnly ? 'Weighted Chest-Lean Dips' : 'Cable Chest Fly (Mid-Height)',
           sets: 3,
-          reps: '12-15',
-          rest_seconds: 60,
+          reps: isAdvanced ? '8-10' : '12-15',
+          rest_seconds: isAdvanced ? 90 : 60,
           notes: 'Controlled pectoral stretch and squeeze without shoulder roll.',
           activation_cue: 'Sweep elbows together rather than locking wrists.',
         },
         {
-          name: 'Neutral-Grip Lat Pulldown',
+          name: isAdvanced && !dumbbellsOnly ? 'Weighted Pull-ups / Chest-Supported Row' : 'Neutral-Grip Lat Pulldown',
           sets: 3,
-          reps: '10-12',
-          rest_seconds: 75,
+          reps: isAdvanced ? '8-10' : '10-12',
+          rest_seconds: 90,
           notes: 'Balance pushing volume with clean scapular depression.',
           activation_cue: 'Pull elbows down toward hip pockets.',
         },
         {
-          name: 'Hanging Knee / Leg Raises',
+          name: isAdvanced ? 'Strict Hanging Toes-to-Bar' : 'Hanging Knee / Leg Raises',
           sets: 3,
-          reps: '12-15',
+          reps: isAdvanced ? '10-12' : '12-15',
           rest_seconds: 60,
           notes: 'Curl pelvis smoothly without swinging.',
           activation_cue: 'Brace core tightly on every rep.',
@@ -689,16 +697,16 @@ function buildGoalTailoredDayExercises(
       return [
         {
           name: 'Chest-Supported Dumbbell Row',
-          sets: 3,
-          reps: '10-12',
+          sets: isAdvanced ? 4 : 3,
+          reps: isAdvanced ? '8-10' : '10-12',
           rest_seconds: 90,
-          notes: 'Zero lower-back shear; pause 1s at peak upper-back contraction (2 RIR).',
+          notes: 'Zero lower-back shear; pause 1s at peak upper-back contraction (1-2 RIR).',
           activation_cue: 'Retract shoulder blades before bending elbows.',
         },
         {
-          name: 'Neutral-Grip Lat Pulldown',
+          name: isAdvanced ? 'Weighted Pull-ups (or Heavy Neutral Lat Pulldown)' : 'Neutral-Grip Lat Pulldown',
           sets: 3,
-          reps: '10-12',
+          reps: isAdvanced ? '6-10' : '10-12',
           rest_seconds: 90,
           notes: 'Full lat stretch overhead to upper-chest squeeze.',
           activation_cue: 'Keep chest tall and ribs stacked.',
@@ -712,12 +720,12 @@ function buildGoalTailoredDayExercises(
           activation_cue: 'Keep traps relaxed and neck long.',
         },
         {
-          name: 'Rope Face Pulls with External Rotation',
+          name: dumbbellsOnly ? 'Dumbbell Prone Rear Delt Fly' : 'Rope Face Pulls with External Rotation',
           sets: 3,
           reps: '15-20',
           rest_seconds: 60,
           notes: 'Rotator cuff health and posture alignment.',
-          activation_cue: 'Pull rope toward forehead and rotate thumbs back.',
+          activation_cue: 'Pull toward forehead and rotate thumbs back.',
         },
       ];
     }
@@ -725,10 +733,10 @@ function buildGoalTailoredDayExercises(
       return [
         {
           name: 'Standing Dumbbell Lateral Raises',
-          sets: 3,
+          sets: isAdvanced ? 4 : 3,
           reps: '12-15',
           rest_seconds: 60,
-          notes: 'High stimulus-to-fatigue medial delt volume (2 RIR).',
+          notes: 'High stimulus-to-fatigue medial delt volume (1-2 RIR).',
           activation_cue: 'Push dumbbells away from hips rather than shrugging.',
         },
         {
@@ -740,7 +748,7 @@ function buildGoalTailoredDayExercises(
           activation_cue: 'Control the 3s eccentric lowering phase.',
         },
         {
-          name: 'Overhead Cable Triceps Extension',
+          name: dumbbellsOnly ? 'Overhead Dumbbell Triceps Extension' : 'Overhead Cable Triceps Extension',
           sets: 3,
           reps: '10-12',
           rest_seconds: 60,
@@ -748,12 +756,12 @@ function buildGoalTailoredDayExercises(
           activation_cue: 'Keep upper arms locked near ears.',
         },
         {
-          name: 'Cable Pallof Press & Core Brace',
+          name: isAdvanced ? 'Heavy Farmer / Suitcase Carry' : 'Cable Pallof Press & Core Brace',
           sets: 3,
-          reps: '12 each side',
-          rest_seconds: 45,
+          reps: isAdvanced ? '40s' : '12 each side',
+          rest_seconds: 60,
           notes: 'Anti-rotation trunk stability with minimal CNS fatigue.',
-          activation_cue: 'Squeeze glutes and resist cable rotation.',
+          activation_cue: 'Squeeze glutes and brace ribcage.',
         },
       ];
     }
@@ -761,15 +769,15 @@ function buildGoalTailoredDayExercises(
       {
         name: 'Incline Dumbbell Press',
         sets: 3,
-        reps: '10-12',
+        reps: isAdvanced ? '6-10' : '10-12',
         rest_seconds: 90,
-        notes: 'Upper-body hypertrophy stimulus with 2 RIR fatigue cap.',
+        notes: 'Upper-body hypertrophy stimulus with 1-2 RIR fatigue cap.',
         activation_cue: 'Keep target muscle under tension throughout full ROM.',
       },
       {
         name: 'Chest-Supported Dumbbell Row',
         sets: 3,
-        reps: '10-12',
+        reps: isAdvanced ? '8-10' : '10-12',
         rest_seconds: 90,
         notes: 'Upper-back thickness without spinal fatigue.',
         activation_cue: 'Depress shoulder blades first.',
@@ -783,7 +791,7 @@ function buildGoalTailoredDayExercises(
         activation_cue: 'Keep traps relaxed and neck long.',
       },
       {
-        name: isFatLossOrEndurance ? 'Kettlebell / Dumbbell Farmer Carry' : 'Hanging Knee / Leg Raises',
+        name: isFatLossOrEndurance ? 'Kettlebell / Dumbbell Farmer Carry' : isAdvanced ? 'Strict Hanging Toes-to-Bar' : 'Hanging Knee / Leg Raises',
         sets: 3,
         reps: isFatLossOrEndurance ? '40s' : '12-15',
         rest_seconds: 60,
@@ -795,80 +803,86 @@ function buildGoalTailoredDayExercises(
     ];
   }
 
-  // Calisthenics / Weighted Calisthenics / Hybrid skill & focus selection
+  // Calisthenics / Weighted Calisthenics / Hybrid skill & focus selection — calibrated to athlete's current mastery
   const list = [];
   if (wantsSkills && skillGoals.muscleUp) {
-    list.push({
-      name: 'Explosive Chest-to-Bar Pull-ups',
-      sets: 3,
-      reps: '4-6',
-      rest_seconds: 120,
-      notes: 'Skill speed work first while fresh: drive bar fast toward sternum, stop before form slows.',
-      activation_cue: 'Snap elbows downward past ribs aggressively.',
-    });
-    list.push({
-      name: 'Straight Bar Dips (Muscle-Up Transition Lockout)',
-      sets: 3,
-      reps: '6-8',
-      rest_seconds: 90,
-      notes: 'Reinforces the top pressing phase of a strict bar muscle-up (2 RIR).',
-      activation_cue: 'Lean chest gently over the bar at the bottom.',
-    });
+    const calibratedMu = selectCalibratedSkillExercise('muscleUp', cal, false);
+    if (calibratedMu) list.push(calibratedMu);
+    list.push(
+      isAdvanced
+        ? {
+            name: 'Deep Weighted Parallel Bar Dips',
+            sets: 3,
+            reps: '5-8',
+            rest_seconds: 120,
+            notes: 'High-output pressing power for explosive muscle-up lockout (1-2 RIR).',
+            activation_cue: 'Depress shoulders cleanly at bottom stretch.',
+          }
+        : {
+            name: 'Straight Bar Dips (Muscle-Up Transition Lockout)',
+            sets: 3,
+            reps: '6-8',
+            rest_seconds: 90,
+            notes: 'Reinforces the top pressing phase of a strict bar muscle-up (2 RIR).',
+            activation_cue: 'Lean chest gently over the bar at the bottom.',
+          }
+    );
   } else if (wantsSkills && (skillGoals.planche || skillGoals.handstand)) {
-    list.push({
-      name: skillGoals.planche ? 'Pseudo-Planche Push-ups & Lean' : 'Chest-to-Wall Handstand Shoulder Taps / Hold',
-      sets: 3,
-      reps: skillGoals.planche ? '6-8' : '25-35s',
-      rest_seconds: 90,
-      notes: 'High-quality straight-arm / overhead skill practice stopped well before breakdown.',
-      activation_cue: 'Protract scapulae and lock elbows completely.',
-    });
+    const calibratedPushSkill = selectCalibratedSkillExercise(
+      skillGoals.planche ? 'planche' : 'handstand',
+      cal,
+      false
+    );
+    if (calibratedPushSkill) list.push(calibratedPushSkill);
   } else if (focusAreas.chest) {
     list.push({
-      name: 'Decline / Deficit Tempo Push-ups',
+      name: isAdvanced ? 'Ring / Weighted Deficit Push-ups' : 'Decline / Deficit Tempo Push-ups',
       sets: 3,
-      reps: '10-14',
-      rest_seconds: 75,
-      notes: 'Deep chest stretch with 3s lowering, 2 RIR.',
+      reps: isAdvanced ? '8-12' : '10-14',
+      rest_seconds: 90,
+      notes: 'Deep chest stretch with 3s lowering, 1-2 RIR.',
       activation_cue: 'Maintain rigid hollow-body plank.',
     });
   }
 
   if (wantsSkills && skillGoals.frontLever) {
-    list.push({
-      name: 'Tuck Front Lever Hold / Scapular Raises',
-      sets: 3,
-      reps: '15-20s',
-      rest_seconds: 90,
-      notes: 'Pull shoulder blades down into straight-arm horizontal lever tension.',
-      activation_cue: 'Lock arms straight and squeeze lats.',
-    });
+    const calibratedFl = selectCalibratedSkillExercise('frontLever', cal, false);
+    if (calibratedFl) list.push(calibratedFl);
   } else if (focusAreas.back || list.length < 2) {
     list.push({
-      name: 'Neutral-Grip Pull-ups (or Inverted Rows)',
+      name: isAdvanced ? 'Weighted Strict Pull-ups (Full ROM)' : 'Neutral-Grip Pull-ups (or Inverted Rows)',
       sets: 3,
-      reps: '8-10',
-      rest_seconds: 90,
-      notes: 'Clean vertical/horizontal back volume stopping 2 reps shy of failure.',
+      reps: isAdvanced ? '5-8' : '8-10',
+      rest_seconds: isAdvanced ? 120 : 90,
+      notes: 'Clean vertical/horizontal back volume stopping 1-2 reps shy of failure.',
       activation_cue: 'Drive elbows straight toward hips.',
     });
   }
 
   if (list.length < 3) {
     list.push({
-      name: focusAreas.shoulders ? 'Pike Push-ups' : 'Inverted Horizontal Rows',
+      name: isAdvanced
+        ? 'Weighted / Ring Inverted Horizontal Rows (Feet Elevated)'
+        : focusAreas.shoulders
+          ? 'Pike Push-ups'
+          : 'Inverted Horizontal Rows',
       sets: 3,
       reps: '8-12',
       rest_seconds: 75,
-      notes: 'Balanced upper hypertrophy at controlled 2 RIR effort.',
+      notes: 'Balanced upper hypertrophy at controlled 1-2 RIR effort.',
       activation_cue: 'Keep torso tight and neck neutral.',
     });
   }
 
   list.push({
-    name: wantsSkills && skillGoals.lsit ? 'Tucked L-Sit on Floor / Parallettes' : 'Hollow Body Hold',
+    name:
+      isAdvanced || (wantsSkills && skillGoals.lsit)
+        ? isAdvanced
+          ? 'V-Sit / Full L-Sit Compression & Dragon Flag Raises'
+          : 'L-Sit on Parallettes / Floor'
+        : 'Hollow Body Hold',
     sets: 3,
-    reps: wantsSkills && skillGoals.lsit ? '15-20s' : '30-40s',
+    reps: isAdvanced ? '15-20s / 6 reps' : wantsSkills && skillGoals.lsit ? '15-20s' : '30-40s',
     rest_seconds: 60,
     notes: 'Press lower back flat and build compression strength without systemic fatigue.',
     activation_cue: 'Posterior pelvic tilt with ribs tucked.',
@@ -1128,47 +1142,35 @@ function tailorDaysToScheduleAndGoals(days, options = {}, prefs = {}) {
     }),
   }));
 
-  // Inject requested specific skill or lagging muscle movement into Day 1/2/3 while fresh
+  const calibration = parseAthleteSkillAndStrengthCalibration(options);
+
+  // Inject calibrated skill progression into Day 1/2/3 while fresh (NEVER regressing below mastered level)
   if (wantsSkills && (skillGoals.muscleUp || skillGoals.handstand || skillGoals.frontLever || skillGoals.planche)) {
     const pushDayIdx = 0;
     const pullDayIdx = trainingType === 'calisthenics' ? 2 : 1;
+
     if (skillGoals.handstand && tunedDays[pushDayIdx]?.exercises?.[0]) {
-      tunedDays[pushDayIdx].exercises[0] = {
-        name: 'Chest-to-Wall Handstand Alignment Hold',
-        sets: scheduleFatigue.isEveryDay ? 3 : 4,
-        reps: '25-35s',
-        rest_seconds: 90,
-        notes: 'High-priority handstand skill practice while CNS is fresh; stop 2-3s before form breaks.',
-        activation_cue: 'Push tall through shoulders and lock ribs down.',
-      };
+      const calibratedHs = selectCalibratedSkillExercise('handstand', calibration, scheduleFatigue.isEveryDay);
+      if (calibratedHs) {
+        tunedDays[pushDayIdx].exercises[0] = calibratedHs;
+      }
     } else if (skillGoals.planche && tunedDays[pushDayIdx]?.exercises?.[0]) {
-      tunedDays[pushDayIdx].exercises[0] = {
-        name: 'Pseudo-Planche Push-ups (Controlled Protraction)',
-        sets: scheduleFatigue.isEveryDay ? 3 : 4,
-        reps: '6-8',
-        rest_seconds: 90,
-        notes: 'Planche strength foundation; stop 2 reps before wrist/form fatigue.',
-        activation_cue: 'Lean shoulders forward of wrists and protract scapulae.',
-      };
+      const calibratedPlanche = selectCalibratedSkillExercise('planche', calibration, scheduleFatigue.isEveryDay);
+      if (calibratedPlanche) {
+        tunedDays[pushDayIdx].exercises[0] = calibratedPlanche;
+      }
     }
-    if (skillGoals.muscleUp && tunedDays[pullDayIdx]?.exercises?.[0]) {
-      tunedDays[pullDayIdx].exercises[0] = {
-        name: 'Explosive High Pull-ups (Chest-to-Bar)',
-        sets: scheduleFatigue.isEveryDay ? 3 : 4,
-        reps: '4-6',
-        rest_seconds: 120,
-        notes: 'Muscle-up pulling speed foundation performed fresh (2 RIR).',
-        activation_cue: 'Initiate with lats and drive elbows down fast.',
-      };
-    } else if (skillGoals.frontLever && tunedDays[pullDayIdx]?.exercises?.[0]) {
-      tunedDays[pullDayIdx].exercises[0] = {
-        name: 'Tuck Front Lever Hold / Negatives',
-        sets: scheduleFatigue.isEveryDay ? 3 : 4,
-        reps: '15-20s',
-        rest_seconds: 90,
-        notes: 'Front lever pulling skill performed first while CNS is fresh.',
-        activation_cue: 'Keep elbows locked straight and depress shoulder blades.',
-      };
+
+    if (skillGoals.frontLever && tunedDays[pullDayIdx]?.exercises?.[0]) {
+      const calibratedFl = selectCalibratedSkillExercise('frontLever', calibration, scheduleFatigue.isEveryDay);
+      if (calibratedFl) {
+        tunedDays[pullDayIdx].exercises[0] = calibratedFl;
+      }
+    } else if (skillGoals.muscleUp && tunedDays[pullDayIdx]?.exercises?.[0]) {
+      const calibratedMu = selectCalibratedSkillExercise('muscleUp', calibration, scheduleFatigue.isEveryDay);
+      if (calibratedMu) {
+        tunedDays[pullDayIdx].exercises[0] = calibratedMu;
+      }
     }
   }
 
@@ -1243,6 +1245,7 @@ function tailorDaysToScheduleAndGoals(days, options = {}, prefs = {}) {
         skillGoals,
         isWeights: trainingType === 'weights',
         isFatLossOrEndurance,
+        calibration,
       }),
     };
 
@@ -1319,12 +1322,14 @@ function tailorDaysToScheduleAndGoals(days, options = {}, prefs = {}) {
 
 export function buildScientificBaselineWeekOne(options = {}) {
   const trainingType = options.trainingType || 'calisthenics';
-  const level = options.level || options.fitnessLevel || 'intermediate';
+  const calibration = parseAthleteSkillAndStrengthCalibration(options);
+  const level = calibration.effectiveLevel;
   const isBeginner = level === 'beginner';
   const isElite = level === 'elite';
   const isAdvanced = level === 'advanced' || isElite;
   const wantsSkills = hasLearnSkillsGoal({ trainingType, ...options });
   const prefs = parseOnboardingPreferences(options);
+  const dumbbellsOnly = calibration.dumbbellsOnly;
 
   let baseWeek;
 
@@ -1333,53 +1338,69 @@ export function buildScientificBaselineWeekOne(options = {}) {
       week_number: 1,
       mesocycle_index: 0,
       week_type: 'Foundation',
-      predicted_focus: 'Movement Baseline: Establish movement mechanics, cadence & base capacity.',
-      target_rir: '2-3 RIR',
+      predicted_focus: `Movement Baseline (${level}): Calibrated compound loading, tempo & progressive overload.`,
+      target_rir: isAdvanced ? '1-2 RIR' : '2-3 RIR',
       volume_delta: 'Baseline (100%)',
       days: [
         {
-          day_name: 'Day 1 - Upper Push Hypertrophy',
+          day_name: 'Day 1 - Upper Push Strength & Hypertrophy',
           workout_type: 'Upper Body Push',
           exercises: [
             {
-              name: 'Barbell Bench Press',
+              name: dumbbellsOnly
+                ? isAdvanced
+                  ? 'Heavy Flat Dumbbell Press (1-Second Pause)'
+                  : 'Flat Dumbbell Bench Press'
+                : isElite
+                  ? 'Competition Pause Barbell Bench Press'
+                  : isAdvanced
+                    ? 'Heavy Barbell Bench Press (Controlled Pause)'
+                    : 'Barbell Bench Press',
               sets: isBeginner ? 3 : 4,
-              reps: isBeginner ? '8-10' : '6-8',
-              rest_seconds: 120,
-              notes: 'Retract scapulae into bench, 3s eccentric, leave 1-2 RIR to manage CNS fatigue and accelerate strength gains.',
+              reps: isBeginner ? '8-10' : isElite ? '4-6' : isAdvanced ? '5-7' : '6-8',
+              rest_seconds: isAdvanced ? 150 : 120,
+              notes: isAdvanced
+                ? 'Heavy primary press tailored to your lifting background: controlled 2-3s eccentric, brief pause on chest, 1-2 RIR.'
+                : 'Retract scapulae into bench, 3s eccentric, leave 1-2 RIR to manage CNS fatigue and accelerate strength gains.',
               activation_cue: 'Pack lats and maintain unbroken leg drive.',
             },
             {
-              name: 'Incline Dumbbell Press',
+              name: isAdvanced && !dumbbellsOnly ? 'Weighted Parallel Bar Dips (Chest Lean)' : 'Incline Dumbbell Press',
               sets: 3,
-              reps: '8-10',
-              rest_seconds: 90,
-              notes: 'Set bench at 30 degrees. Focus on clavicular chest contraction at the apex (1-2 RIR).',
+              reps: isAdvanced ? '6-8' : '8-10',
+              rest_seconds: isAdvanced ? 120 : 90,
+              notes: isAdvanced
+                ? 'High-tension upper/lower chest overload at 1-2 RIR with strict full range.'
+                : 'Set bench at 30 degrees. Focus on clavicular chest contraction at the apex (1-2 RIR).',
               activation_cue: 'Keep elbows tucked at 45-degree angle.',
             },
             {
-              name: 'Standing Overhead Barbell Press',
+              name: dumbbellsOnly
+                ? 'Seated Heavy Dumbbell Shoulder Press'
+                : isAdvanced
+                  ? 'Standing Overhead Barbell Press (Strict)'
+                  : 'Standing Overhead Barbell Press',
               sets: 3,
-              reps: '6-8',
+              reps: isBeginner ? '8-10' : '5-8',
               rest_seconds: 120,
-              notes: 'Squeeze glutes and brace core. Press vertical bar path overhead, 1-2 RIR to protect shoulder stabilizers.',
+              notes: 'Squeeze glutes and brace core. Press vertical path overhead, 1-2 RIR to protect shoulder stabilizers.',
               activation_cue: 'Lock ribcage down to prevent lumbar hyperextension.',
             },
             {
               name: 'Dumbbell Lateral Raises',
-              sets: 3,
+              sets: isAdvanced ? 4 : 3,
               reps: '12-15',
               rest_seconds: 60,
               notes: 'Lead with elbows, slight forward lean in scapular plane.',
               activation_cue: 'Depress traps and isolate medial deltoids.',
             },
             {
-              name: 'Triceps Cable Rope Pushdowns',
+              name: dumbbellsOnly ? 'Overhead Dumbbell Triceps Extension' : 'Triceps Cable Rope Pushdowns',
               sets: 3,
               reps: '10-12',
               rest_seconds: 60,
-              notes: 'Spread rope handles at lockout for maximal lateral head recruitment.',
-              activation_cue: 'Pin elbows firmly against ribcage.',
+              notes: 'Full stretch and controlled squeeze at lockout.',
+              activation_cue: 'Keep upper arms pinned steady.',
             },
           ],
         },
@@ -1388,18 +1409,26 @@ export function buildScientificBaselineWeekOne(options = {}) {
           workout_type: 'Upper Body Pull',
           exercises: [
             {
-              name: 'Barbell Bent-Over Row',
+              name: isBeginner
+                ? 'Chest-Supported Dumbbell Row'
+                : dumbbellsOnly
+                  ? 'Heavy Single-Arm Dumbbell Row'
+                  : isAdvanced
+                    ? 'Heavy Pendlay / Barbell Bent-Over Row'
+                    : 'Barbell Bent-Over Row',
               sets: isBeginner ? 3 : 4,
-              reps: '8-10',
-              rest_seconds: 120,
-              notes: 'Hinge hips to 45 degrees, pull bar to navel, 1-2 RIR for high stimulus-to-fatigue ratio.',
+              reps: isAdvanced ? '5-8' : '8-10',
+              rest_seconds: isAdvanced ? 150 : 120,
+              notes: 'Pull cleanly with zero momentum bounce, 1-2 RIR for maximal upper-back tension.',
               activation_cue: 'Initiate pull through scapular retraction.',
             },
             {
-              name: 'Neutral-Grip Lat Pulldown',
-              sets: 3,
-              reps: '8-10',
-              rest_seconds: 90,
+              name: isAdvanced
+                ? 'Weighted Pull-ups (or Heavy Neutral Lat Pulldown)'
+                : 'Neutral-Grip Lat Pulldown',
+              sets: isAdvanced ? 4 : 3,
+              reps: isAdvanced ? '6-8' : '8-10',
+              rest_seconds: isAdvanced ? 120 : 90,
               notes: 'Drive elbows down to waist, achieve full lat stretch at apex (1-2 RIR).',
               activation_cue: 'Depress shoulder blades before bending elbows.',
             },
@@ -1420,11 +1449,11 @@ export function buildScientificBaselineWeekOne(options = {}) {
               activation_cue: 'Keep upper arms strictly perpendicular to floor.',
             },
             {
-              name: 'Rope Face Pulls with External Rotation',
+              name: dumbbellsOnly ? 'Dumbbell Prone Y-T-W Scapular Raises' : 'Rope Face Pulls with External Rotation',
               sets: 3,
               reps: '15-20',
               rest_seconds: 60,
-              notes: 'Pull to eye level, rotating hands backward to target rotator cuff.',
+              notes: 'Rotator cuff resilience and rear-shoulder balance.',
               activation_cue: 'Activate lower traps and rhomboids.',
             },
           ],
@@ -1434,20 +1463,32 @@ export function buildScientificBaselineWeekOne(options = {}) {
           workout_type: 'Lower Body Strength',
           exercises: [
             {
-              name: 'Barbell Back Squat',
+              name: dumbbellsOnly
+                ? isAdvanced
+                  ? 'Heavy Dumbbell Bulgarian Split Squat (Deficit)'
+                  : 'Dumbbell Goblet Squats'
+                : isElite
+                  ? 'Heavy Barbell Back Squat (Competition Depth)'
+                  : isAdvanced
+                    ? 'Heavy Barbell Back Squat'
+                    : 'Barbell Back Squat',
               sets: isBeginner ? 3 : 4,
-              reps: isBeginner ? '8-10' : '6-8',
-              rest_seconds: 150,
-              notes: 'Descend to parallel with upright torso, 1-2 RIR to protect lower back and maximize quad recruitment.',
+              reps: isBeginner ? '8-10' : isElite ? '4-6' : isAdvanced ? '5-6' : '6-8',
+              rest_seconds: isAdvanced ? 180 : 150,
+              notes: 'Controlled descent with upright brace, 1-2 RIR to drive lower-body strength safely.',
               activation_cue: 'Screw feet into floor and spread the knees.',
             },
             {
-              name: 'Romanian Deadlift (RDL)',
-              sets: 3,
-              reps: '8-10',
+              name: dumbbellsOnly
+                ? 'Heavy Dumbbell Romanian Deadlift (RDL)'
+                : isElite
+                  ? 'Deficit / Heavy Barbell Romanian Deadlift (RDL)'
+                  : 'Romanian Deadlift (RDL)',
+              sets: isAdvanced ? 4 : 3,
+              reps: isAdvanced ? '6-8' : '8-10',
               rest_seconds: 120,
-              notes: 'Hinge hips back, flat spine, 1-2 RIR to manage spinal fatigue while loading hamstrings.',
-              activation_cue: 'Keep bar tight against shins and lats engaged.',
+              notes: 'Hinge hips back, flat spine, 1-2 RIR to load hamstrings without lower-back breakdown.',
+              activation_cue: 'Keep load tight against legs and lats engaged.',
             },
             {
               name: 'Bulgarian Split Squats',
@@ -1468,15 +1509,15 @@ export function buildScientificBaselineWeekOne(options = {}) {
           ],
         },
         {
-          day_name: 'Day 4 - Full Body Hypertrophy & Core',
-          workout_type: 'Full Body Power & Core',
+          day_name: 'Day 4 - Upper Hypertrophy & Core Strength',
+          workout_type: 'Upper & Core Power',
           exercises: [
             {
               name: 'Dumbbell Arnold Press',
               sets: 3,
-              reps: '8-10',
+              reps: isAdvanced ? '6-8' : '8-10',
               rest_seconds: 90,
-              notes: 'Rotate from palms facing chest to palms facing forward at lockout.',
+              notes: 'Rotate cleanly from chest to vertical lockout at 1-2 RIR.',
               activation_cue: 'Maintain neutral spine throughout press.',
             },
             {
@@ -1488,17 +1529,17 @@ export function buildScientificBaselineWeekOne(options = {}) {
               activation_cue: 'Focus on chest squeeze, not hand collision.',
             },
             {
-              name: 'Seated Cable Row (Close-Grip V-Bar)',
+              name: dumbbellsOnly ? 'Chest-Supported Dumbbell Row' : 'Seated Cable Row (Close-Grip V-Bar)',
               sets: 3,
               reps: '10-12',
               rest_seconds: 75,
-              notes: 'Keep torso upright, pull handle to belly button.',
+              notes: 'Keep torso upright, pull handle cleanly to navel.',
               activation_cue: 'Banish shoulder elevation; pin lats down.',
             },
             {
-              name: 'Hanging Leg / Knee Raises',
+              name: isAdvanced ? 'Weighted Hanging Toes-to-Bar / Leg Raises' : 'Hanging Leg / Knee Raises',
               sets: 3,
-              reps: '12-15',
+              reps: isAdvanced ? '10-12' : '12-15',
               rest_seconds: 60,
               notes: 'Roll pelvis upward toward ribs rather than swinging hips.',
               activation_cue: 'Posterior pelvic tilt with hollow abdominal brace.',
@@ -1508,28 +1549,54 @@ export function buildScientificBaselineWeekOne(options = {}) {
       ],
     };
   } else if (trainingType === 'weighted_calisthenics') {
+    const hsExercise = wantsSkills ? selectCalibratedSkillExercise('handstand', calibration, false) : null;
+    const flExercise = wantsSkills && (calibration.wantsFrontLever || isAdvanced) ? selectCalibratedSkillExercise('frontLever', calibration, false) : null;
+    const plancheExercise = wantsSkills && calibration.wantsPlanche ? selectCalibratedSkillExercise('planche', calibration, false) : null;
+    const muExercise = wantsSkills && (calibration.wantsMuscleUp || isAdvanced) ? selectCalibratedSkillExercise('muscleUp', calibration, false) : null;
+
     baseWeek = {
       week_number: 1,
       mesocycle_index: 0,
       week_type: 'Foundation',
-      predicted_focus: 'Movement Baseline: Establish movement mechanics, cadence & base capacity.',
-      target_rir: '2-3 RIR',
+      predicted_focus: `Movement Baseline (${level}): Calibrated weighted calisthenics strength, skill mastery & progressive overload.`,
+      target_rir: isAdvanced ? '1-2 RIR' : '2-3 RIR',
       volume_delta: 'Baseline (100%)',
       days: [
         {
           day_name: 'Day 1 - Weighted Push Strength',
           workout_type: 'Weighted Push & Scapular Control',
           exercises: [
-            {
-              name: 'Weighted Parallel Bar Dips',
+            plancheExercise || hsExercise || {
+              name: isElite ? 'Heavy Weighted Parallel Bar Dips (Top Set + Backoff)' : 'Weighted Parallel Bar Dips',
               sets: 4,
-              reps: isBeginner ? '6-8' : '5-6',
-              rest_seconds: 150,
-              notes: 'Slight forward lean, lower to 90 degrees elbow flexion, 1-2 RIR to protect shoulders and maximize power.',
+              reps: isBeginner ? '6-8' : isElite ? '4-6' : '5-6',
+              rest_seconds: isAdvanced ? 150 : 120,
+              notes: 'Slight forward lean, full controlled depth, 1-2 RIR to protect shoulders and maximize pressing power.',
               activation_cue: 'Depress scapulae actively and lock core into hollow body.',
             },
+            ...(plancheExercise || hsExercise
+              ? [
+                  {
+                    name: 'Weighted Parallel Bar Dips',
+                    sets: isAdvanced ? 4 : 3,
+                    reps: isBeginner ? '6-8' : '5-6',
+                    rest_seconds: 150,
+                    notes: 'Heavy weighted vertical-ish push overload at 1-2 RIR.',
+                    activation_cue: 'Depress scapulae actively and lock core.',
+                  },
+                ]
+              : [
+                  {
+                    name: isAdvanced ? 'Strict Wall / Parallette Handstand Push-ups' : 'Elevated Pike Push-ups',
+                    sets: 3,
+                    reps: isAdvanced ? '5-8' : '6-8',
+                    rest_seconds: isAdvanced ? 120 : 90,
+                    notes: 'Overhead pressing power aligned with your strength level (1-2 RIR).',
+                    activation_cue: 'Active shoulder elevation at top lockout.',
+                  },
+                ]),
             {
-              name: 'Weighted Push-ups (Plate on Back)',
+              name: isAdvanced ? 'Weighted Ring Push-ups / Deep Deficit Weighted Push-ups' : 'Weighted Push-ups (Plate on Back)',
               sets: 3,
               reps: '8-10',
               rest_seconds: 90,
@@ -1537,15 +1604,7 @@ export function buildScientificBaselineWeekOne(options = {}) {
               activation_cue: 'Push ground away to engage serratus anterior.',
             },
             {
-              name: 'Elevated Pike Push-ups',
-              sets: 3,
-              reps: '6-8',
-              rest_seconds: 90,
-              notes: 'Feet on box, head travels forward of hands in tripod path.',
-              activation_cue: 'Active shoulder elevation at top lockout.',
-            },
-            {
-              name: 'Hanging Strict Knee/Toes to Bar',
+              name: isAdvanced ? 'Strict Hanging Toes-to-Bar / Weighted Leg Raises' : 'Hanging Strict Knee/Toes to Bar',
               sets: 3,
               reps: '8-10',
               rest_seconds: 60,
@@ -1558,36 +1617,49 @@ export function buildScientificBaselineWeekOne(options = {}) {
           day_name: 'Day 2 - Weighted Pull Strength',
           workout_type: 'Weighted Pull & Lat Activation',
           exercises: [
-            {
-              name: 'Weighted Strict Pull-ups',
+            flExercise || muExercise || {
+              name: isElite ? 'Heavy Weighted Strict Pull-ups (Streetlifting Comp Cadence)' : 'Weighted Strict Pull-ups',
               sets: 4,
               reps: isBeginner ? '5-6' : '4-5',
               rest_seconds: 150,
               notes: 'Full dead hang to chin clearly cleared over bar. 1-2 RIR to build raw strength without elbow fatigue.',
               activation_cue: 'Drive elbows down into back pockets.',
             },
+            ...(flExercise || muExercise
+              ? [
+                  {
+                    name: 'Weighted Strict Pull-ups',
+                    sets: 4,
+                    reps: isBeginner ? '5-6' : '4-5',
+                    rest_seconds: 150,
+                    notes: 'Primary loaded vertical pulling strength after skill work (1-2 RIR).',
+                    activation_cue: 'Drive elbows down into back pockets.',
+                  },
+                ]
+              : [
+                  {
+                    name: isAdvanced ? 'Heavy Neutral-Grip Weighted Chin-ups' : 'Neutral-Grip Weighted Chin-ups',
+                    sets: 3,
+                    reps: isAdvanced ? '5-6' : '6-8',
+                    rest_seconds: 120,
+                    notes: 'Focus on eccentric control for 3 seconds on the descent.',
+                    activation_cue: 'Full bicep and lat engagement at top apex.',
+                  },
+                ]),
             {
-              name: 'Neutral-Grip Weighted Chin-ups',
-              sets: 3,
-              reps: '6-8',
-              rest_seconds: 120,
-              notes: 'Focus on eccentric control for 3 seconds on the descent.',
-              activation_cue: 'Full bicep and lat engagement at top apex.',
-            },
-            {
-              name: 'Weighted Inverted Horizontal Rows',
+              name: isAdvanced ? 'Weighted Front-Lever / Rings Inverted Horizontal Rows' : 'Weighted Inverted Horizontal Rows',
               sets: 3,
               reps: '8-10',
               rest_seconds: 90,
-              notes: 'Heels on box or floor, pull rings/bar to lower sternum.',
+              notes: 'Heels on box or floor, pull rings/bar cleanly to lower sternum.',
               activation_cue: 'Pinch shoulder blades hard at peak squeeze.',
             },
             {
-              name: 'Active Scapular Pull-up Shrugs',
+              name: isAdvanced ? 'Weighted Scapular Pull-ups & Straight-Arm Pulldowns' : 'Active Scapular Pull-up Shrugs',
               sets: 3,
-              reps: '10-12',
+              reps: '8-12',
               rest_seconds: 60,
-              notes: 'Keep arms locked straight, elevate and depress solely via scapulae.',
+              notes: 'Keep arms locked straight, depress strongly via lower traps.',
               activation_cue: 'Isolate lower and middle trapezius recruitment.',
             },
           ],
@@ -1597,15 +1669,15 @@ export function buildScientificBaselineWeekOne(options = {}) {
           workout_type: 'Leg Strength & Posterior Chain',
           exercises: [
             {
-              name: 'Barbell / Kettlebell Goblet Squats',
+              name: isAdvanced ? 'Heavy Barbell Back Squat (or Weighted Pistol Squat)' : 'Barbell / Kettlebell Goblet Squats',
               sets: 4,
-              reps: '8-10',
-              rest_seconds: 120,
-              notes: 'Deep squat with upright torso, knees tracking over toes.',
-              activation_cue: 'Brace abdominal wall against weight.',
+              reps: isAdvanced ? '5-8' : '8-10',
+              rest_seconds: isAdvanced ? 150 : 120,
+              notes: 'Deep squat with upright torso and strong bracing (1-2 RIR).',
+              activation_cue: 'Brace abdominal wall hard before descending.',
             },
             {
-              name: 'Bulgarian Split Squats',
+              name: isAdvanced ? 'Weighted Bulgarian Split Squats' : 'Bulgarian Split Squats',
               sets: 3,
               reps: '8-10',
               rest_seconds: 90,
@@ -1613,17 +1685,17 @@ export function buildScientificBaselineWeekOne(options = {}) {
               activation_cue: 'Stabilize pelvic hips to prevent knee caving.',
             },
             {
-              name: 'Nordic Hamstring Curl Negatives',
+              name: isAdvanced ? 'Full / Band-Assisted Nordic Hamstring Curls' : 'Nordic Hamstring Curl Negatives',
               sets: 3,
               reps: '5-6',
               rest_seconds: 120,
-              notes: 'Slow 4-second controlled forward fall, catch with hands and push back up.',
+              notes: 'Controlled hamstring tension through full hip-extended range.',
               activation_cue: 'Fire glutes and hamstrings continuously.',
             },
             {
-              name: 'Dragon Flag Negatives / Tucked Hold',
+              name: isAdvanced ? 'Full Dragon Flags' : 'Dragon Flag Negatives / Tucked Hold',
               sets: 3,
-              reps: '5-6',
+              reps: '5-8',
               rest_seconds: 90,
               notes: 'Pivot on upper shoulders, lower rigid straight torso with control.',
               activation_cue: 'Total body tension from glutes to abdominals.',
@@ -1635,16 +1707,19 @@ export function buildScientificBaselineWeekOne(options = {}) {
               day_name: 'Day 4 - Skill Integration & Secondary Volume',
               workout_type: 'Skill & Joint Resilience',
               exercises: [
+                hsExercise ||
+                  flExercise ||
+                  plancheExercise ||
+                  muExercise || {
+                    name: isAdvanced ? 'Freestanding Handstand Balance & Press Work' : 'Chest-to-Wall Handstand Hold',
+                    sets: 4,
+                    reps: isAdvanced ? '20-35s' : '30s',
+                    rest_seconds: 90,
+                    notes: 'High-precision skill work stopped cleanly before balance/form breaks.',
+                    activation_cue: 'Posterior pelvic tilt, elevate shoulders tall.',
+                  },
                 {
-                  name: 'Chest-to-Wall Handstand Hold',
-                  sets: 4,
-                  reps: '30s',
-                  rest_seconds: 90,
-                  notes: 'Nose and toes touch wall, push floor away actively.',
-                  activation_cue: 'Posterior pelvic tilt, elevate shoulders to ears.',
-                },
-                {
-                  name: 'Ring Dips (Turnout at Lockout)',
+                  name: isAdvanced ? 'Weighted Ring Dips (Turnout at Lockout)' : 'Ring Dips (Turnout at Lockout)',
                   sets: 3,
                   reps: '6-8',
                   rest_seconds: 90,
@@ -1652,7 +1727,7 @@ export function buildScientificBaselineWeekOne(options = {}) {
                   activation_cue: 'Keep rings tucked close against torso.',
                 },
                 {
-                  name: 'L-Sit on Parallel Bars or Floor',
+                  name: isAdvanced ? 'V-Sit / Full L-Sit Compression Hold on Parallettes' : 'L-Sit on Parallel Bars or Floor',
                   sets: 3,
                   reps: '15-20s',
                   rest_seconds: 60,
@@ -1666,7 +1741,7 @@ export function buildScientificBaselineWeekOne(options = {}) {
               workout_type: 'Hypertrophy & Joint Resilience',
               exercises: [
                 {
-                  name: 'Ring Dips (Turnout at Lockout)',
+                  name: isAdvanced ? 'Weighted Ring Dips (Turnout at Lockout)' : 'Ring Dips (Turnout at Lockout)',
                   sets: 4,
                   reps: '6-8',
                   rest_seconds: 90,
@@ -1682,19 +1757,19 @@ export function buildScientificBaselineWeekOne(options = {}) {
                   activation_cue: 'Push ground away to engage serratus anterior.',
                 },
                 {
-                  name: 'Feet-Elevated Inverted Bodyweight Rows',
+                  name: isAdvanced ? 'Weighted Ring / Inverted Bodyweight Rows' : 'Feet-Elevated Inverted Bodyweight Rows',
                   sets: 3,
-                  reps: '10-12',
+                  reps: '8-12',
                   rest_seconds: 75,
                   notes: 'Pull lower chest to bar or rings with strict body line.',
                   activation_cue: 'Pinch shoulder blades together at peak squeeze.',
                 },
                 {
-                  name: 'Hollow Body Hold',
+                  name: isAdvanced ? 'Ab Wheel Rollouts (Standing / Weighted)' : 'Hollow Body Hold',
                   sets: 3,
-                  reps: '30s',
+                  reps: isAdvanced ? '8-10' : '30s',
                   rest_seconds: 60,
-                  notes: 'Lower back pressed flat into floor with full abdominal tension.',
+                  notes: 'Anti-extension core strength with rigid posterior pelvic tilt.',
                   activation_cue: 'Tuck pelvis and lock ribs down.',
                 },
               ],
@@ -1702,12 +1777,17 @@ export function buildScientificBaselineWeekOne(options = {}) {
       ],
     };
   } else if (trainingType === 'hybrid') {
+    const hsExercise = wantsSkills ? selectCalibratedSkillExercise('handstand', calibration, false) : null;
+    const flExercise = wantsSkills && (calibration.wantsFrontLever || isAdvanced) ? selectCalibratedSkillExercise('frontLever', calibration, false) : null;
+    const plancheExercise = wantsSkills && calibration.wantsPlanche ? selectCalibratedSkillExercise('planche', calibration, false) : null;
+    const muExercise = wantsSkills && (calibration.wantsMuscleUp || isAdvanced) ? selectCalibratedSkillExercise('muscleUp', calibration, false) : null;
+
     baseWeek = {
       week_number: 1,
       mesocycle_index: 0,
       week_type: 'Foundation',
-      predicted_focus: 'Movement Baseline: Establish movement mechanics, cadence & base capacity.',
-      target_rir: '2-3 RIR',
+      predicted_focus: `Movement Baseline (${level}): Calibrated hybrid skill, calisthenics & barbell/dumbbell overload.`,
+      target_rir: isAdvanced ? '1-2 RIR' : '2-3 RIR',
       volume_delta: 'Baseline (100%)',
       days: [
         {
@@ -1719,34 +1799,35 @@ export function buildScientificBaselineWeekOne(options = {}) {
             : 'Calisthenics & Weight Push Strength',
           exercises: [
             wantsSkills
-              ? {
-                  name: 'Wall-Assisted Handstand Balance',
+              ? plancheExercise ||
+                hsExercise || {
+                  name: isAdvanced ? 'Freestanding Handstand Hold & Slow HSPU Work' : 'Wall-Assisted Handstand Balance',
                   sets: 4,
-                  reps: '30s',
+                  reps: isAdvanced ? '20-35s' : '30s',
                   rest_seconds: 90,
                   notes: 'Skill practice first while CNS is fresh. Stop 2-3s before breakdown to manage fatigue.',
                   activation_cue: 'Claw floor with fingertips to control balance.',
                 }
               : {
-                  name: 'Decline / Deficit Strict Push-ups',
+                  name: isAdvanced ? 'Weighted Parallel Bar Dips (or Heavy Bench Press)' : 'Decline / Deficit Strict Push-ups',
                   sets: 4,
-                  reps: '10-12',
-                  rest_seconds: 90,
-                  notes: 'Controlled 3s lowering for upper chest hypertrophy, 1-2 RIR.',
-                  activation_cue: 'Screw hands into the floor and squeeze glutes.',
+                  reps: isAdvanced ? '5-8' : '10-12',
+                  rest_seconds: isAdvanced ? 120 : 90,
+                  notes: 'Heavy upper chest/pushing overload at 1-2 RIR.',
+                  activation_cue: 'Screw hands in and maintain hollow core.',
                 },
             {
-              name: 'Parallel Bar Dips',
+              name: isAdvanced ? 'Weighted Parallel Bar Dips' : 'Parallel Bar Dips',
               sets: 3,
-              reps: '8-10',
-              rest_seconds: 90,
+              reps: isAdvanced ? '6-8' : '8-10',
+              rest_seconds: isAdvanced ? 120 : 90,
               notes: 'Controlled descent, drive through palms, leave 1-2 RIR to protect shoulder joints.',
               activation_cue: 'Depress shoulders and brace core.',
             },
             {
-              name: 'Incline Dumbbell Bench Press',
+              name: isAdvanced && !dumbbellsOnly ? 'Heavy Incline Barbell / Dumbbell Bench Press' : 'Incline Dumbbell Bench Press',
               sets: 3,
-              reps: '8-10',
+              reps: isAdvanced ? '6-8' : '8-10',
               rest_seconds: 90,
               notes: 'Hybrid hypertrophy overload for upper pectorals (1-2 RIR).',
               activation_cue: 'Squeeze chest at top without losing scapular pinch.',
@@ -1769,28 +1850,29 @@ export function buildScientificBaselineWeekOne(options = {}) {
             ? 'Skill & Upper Pull Strength'
             : 'Calisthenics & Weight Pull Strength',
           exercises: [
+            flExercise ||
+              muExercise || {
+                name: isAdvanced ? 'Weighted Strict Pull-ups (Full ROM)' : 'Strict Bodyweight / Weighted Pull-ups',
+                sets: 4,
+                reps: isAdvanced ? '4-6' : '6-8',
+                rest_seconds: isAdvanced ? 150 : 120,
+                notes: 'Vertical pull baseline first. Dead hang to chin over bar, 1-2 RIR for clean power.',
+                activation_cue: 'Scapular pull first, then drive elbows down.',
+              },
             {
-              name: 'Strict Bodyweight / Weighted Pull-ups',
-              sets: 4,
-              reps: '6-8',
-              rest_seconds: 120,
-              notes: 'Vertical pull baseline first. Dead hang to chin over bar, 1-2 RIR for clean power.',
-              activation_cue: 'Scapular pull first, then drive elbows down.',
-            },
-            {
-              name: 'Barbell Bent-Over Row',
+              name: dumbbellsOnly ? 'Heavy Single-Arm Dumbbell Row' : isAdvanced ? 'Heavy Barbell Pendlay / Bent-Over Row' : 'Barbell Bent-Over Row',
               sets: 3,
-              reps: '8-10',
-              rest_seconds: 90,
-              notes: 'Hypertrophy volume for mid-back and lat thickness.',
+              reps: isAdvanced ? '6-8' : '8-10',
+              rest_seconds: isAdvanced ? 120 : 90,
+              notes: 'Hypertrophy & pulling strength for mid-back and lat thickness (1-2 RIR).',
               activation_cue: 'Maintain flat spine and pull toward hip crease.',
             },
             {
-              name: 'Inverted Bodyweight Row on Rings/Bar',
+              name: isAdvanced ? 'Weighted Inverted Bodyweight Rows on Rings/Bar' : 'Inverted Bodyweight Row on Rings/Bar',
               sets: 3,
-              reps: '10-12',
+              reps: '8-12',
               rest_seconds: 75,
-              notes: 'Elevate feet as needed to match 2-3 RIR target.',
+              notes: 'Elevate feet or add load as needed to match 1-2 RIR target.',
               activation_cue: 'Retract scapulae fully at top.',
             },
             {
@@ -1808,23 +1890,23 @@ export function buildScientificBaselineWeekOne(options = {}) {
           workout_type: 'Leg Power & Posterior Chain',
           exercises: [
             {
-              name: 'Barbell Back Squat',
+              name: dumbbellsOnly ? 'Heavy Dumbbell Bulgarian Split Squats' : isAdvanced ? 'Heavy Barbell Back Squat' : 'Barbell Back Squat',
               sets: 4,
-              reps: '6-8',
+              reps: isAdvanced ? '4-6' : '6-8',
               rest_seconds: 150,
-              notes: 'Core lower body strength foundation.',
+              notes: 'Core lower body strength foundation (1-2 RIR).',
               activation_cue: 'Screw feet into floor, knees track outward.',
             },
             {
-              name: 'Romanian Deadlift (RDL)',
+              name: dumbbellsOnly ? 'Heavy Dumbbell Romanian Deadlift (RDL)' : 'Romanian Deadlift (RDL)',
               sets: 3,
-              reps: '8-10',
-              rest_seconds: 90,
+              reps: isAdvanced ? '6-8' : '8-10',
+              rest_seconds: isAdvanced ? 120 : 90,
               notes: 'Posterior chain recruitment and hamstring resilience.',
               activation_cue: 'Hinge hips backwards, flat neutral back.',
             },
             {
-              name: 'Jumping Split Squats or Bulgarian Split Squats',
+              name: isAdvanced ? 'Weighted Bulgarian Split Squats (or Pistol Squats)' : 'Jumping Split Squats or Bulgarian Split Squats',
               sets: 3,
               reps: '8-10',
               rest_seconds: 75,
@@ -1832,9 +1914,9 @@ export function buildScientificBaselineWeekOne(options = {}) {
               activation_cue: 'Drive through lead heel.',
             },
             {
-              name: 'Hanging Knee-to-Chest Raises',
+              name: isAdvanced ? 'Strict Hanging Toes-to-Bar' : 'Hanging Knee-to-Chest Raises',
               sets: 3,
-              reps: '12-15',
+              reps: isAdvanced ? '10-12' : '12-15',
               rest_seconds: 60,
               notes: 'Abdominal compression and hip flexor endurance.',
               activation_cue: 'Tuck pelvis under at top.',
@@ -1846,25 +1928,25 @@ export function buildScientificBaselineWeekOne(options = {}) {
           workout_type: 'Conditioning & Core Capacity',
           exercises: [
             {
-              name: 'Ring / Floor Push-ups',
+              name: isAdvanced ? 'Weighted / Ring Deficit Push-ups' : 'Ring / Floor Push-ups',
               sets: 3,
-              reps: '12-15',
+              reps: isAdvanced ? '10-12' : '12-15',
               rest_seconds: 60,
               notes: 'High work capacity volume with strict form.',
               activation_cue: 'Maintain plank posture without sagging.',
             },
             {
-              name: 'Dumbbell Overhead Press',
+              name: isAdvanced && !dumbbellsOnly ? 'Strict Barbell Overhead Push Press' : 'Dumbbell Overhead Press',
               sets: 3,
-              reps: '8-10',
-              rest_seconds: 75,
+              reps: isAdvanced ? '6-8' : '8-10',
+              rest_seconds: 90,
               notes: 'Vertical push overload.',
               activation_cue: 'Lock ribcage down.',
             },
             {
-              name: 'Hollow Body Hold',
+              name: isAdvanced ? 'Dragon Flag Negatives / L-Sit Hold' : 'Hollow Body Hold',
               sets: 3,
-              reps: '30s',
+              reps: isAdvanced ? '6-8 / 20s' : '30s',
               rest_seconds: 60,
               notes: 'Foundational gymnastics core tension.',
               activation_cue: 'Press lower back flush against the ground.',
@@ -1874,208 +1956,304 @@ export function buildScientificBaselineWeekOne(options = {}) {
       ],
     };
   } else {
-    // Default: Pure Calisthenics
+    // Default: Pure Calisthenics — deeply calibrated to athlete level & mastered skills
+    const hsExercise = wantsSkills
+      ? selectCalibratedSkillExercise('handstand', calibration, false)
+      : null;
+    const flExercise = wantsSkills && (calibration.wantsFrontLever || isAdvanced)
+      ? selectCalibratedSkillExercise('frontLever', calibration, false)
+      : null;
+    const plancheExercise = wantsSkills && calibration.wantsPlanche
+      ? selectCalibratedSkillExercise('planche', calibration, false)
+      : null;
+    const muExercise = wantsSkills && (calibration.wantsMuscleUp || isAdvanced)
+      ? selectCalibratedSkillExercise('muscleUp', calibration, false)
+      : null;
+
     baseWeek = {
-    week_number: 1,
-    mesocycle_index: 0,
-    week_type: 'Foundation',
-    predicted_focus: 'Movement Baseline: Establish movement mechanics, cadence & base capacity.',
-    target_rir: '2-3 RIR',
-    volume_delta: 'Baseline (100%)',
-    days: [
-      {
-        day_name: 'Day 1 - Upper Push & Core Focus',
-        workout_type: 'Upper Body Push',
-        exercises: [
-          {
-            name: isBeginner ? 'Incline / Floor Push-ups' : isAdvanced ? 'Ring Dips / Archer Push-ups' : 'Standard Push-ups',
-            sets: 4,
-            reps: isBeginner ? '8-10' : '10-12',
-            rest_seconds: 90,
-            notes: 'Lower 3s eccentric, full lockout, leave 1-2 RIR to build clean muscle without burnout.',
-            activation_cue: 'Squeeze glutes and tuck pelvis into hollow body posture.',
-          },
-          {
-            name: isBeginner ? 'Bench Dips' : 'Parallel Bar Dips',
-            sets: 3,
-            reps: isBeginner ? '8-10' : '6-8',
-            rest_seconds: 90,
-            notes: 'Descend under control to 90 degrees, drive up, 1-2 RIR to manage sternum/shoulder fatigue.',
-            activation_cue: 'Depress shoulder blades; do not allow shoulders to shrug.',
-          },
-          {
-            name: 'Pike Push-ups (Elevated Feet optional)',
-            sets: 3,
-            reps: '6-8',
-            rest_seconds: 90,
-            notes: 'Head travels forward forming a triangle with hands, press straight overhead.',
-            activation_cue: 'Elevate scapulae at top lockout.',
-          },
-          {
-            name: 'Hollow Body Hold',
-            sets: 3,
-            reps: '30s',
-            rest_seconds: 60,
-            notes: 'Lower back pressed flat against ground, arms and legs extended.',
-            activation_cue: 'Posterior pelvic tilt with full abdominal brace.',
-          },
-        ],
-      },
-      {
-        day_name: 'Day 2 - Lower Body & Core Endurance',
-        workout_type: 'Lower Body & Mobility',
-        exercises: [
-          {
-            name: 'Bodyweight Deep Squats',
-            sets: 4,
-            reps: '15-20',
-            rest_seconds: 60,
-            notes: 'Descend below parallel with upright torso, knees track with toes.',
-            activation_cue: 'Push ground apart through mid-foot and heels.',
-          },
-          {
-            name: 'Bulgarian Split Squats',
-            sets: 3,
-            reps: '10-12',
-            rest_seconds: 75,
-            notes: 'Rear foot elevated on bench or couch, lower back knee gently to floor.',
-            activation_cue: 'Keep chest lifted and load front glute.',
-          },
-          {
-            name: 'Walking Lunges',
-            sets: 3,
-            reps: '16-20 total',
-            rest_seconds: 60,
-            notes: 'Continuous controlled steps maintaining hip stability.',
-            activation_cue: 'Square hips forward throughout.',
-          },
-          {
-            name: 'Single-Leg Calf Raises',
-            sets: 3,
-            reps: '12-15',
-            rest_seconds: 45,
-            notes: 'Full stretch at bottom, pause 1s at highest point on toes.',
-            activation_cue: 'Push straight through big toe joint.',
-          },
-        ],
-      },
-      {
-        day_name: 'Day 3 - Upper Pull & Scapular Control',
-        workout_type: 'Upper Body Pull',
-        exercises: [
-          {
-            name: isBeginner ? 'Inverted Australian Pull-ups' : 'Strict Pull-ups',
-            sets: 4,
-            reps: isBeginner ? '8-10' : '6-8',
-            rest_seconds: 120,
-            notes: 'Full dead hang, pull chest to bar, 1-2 RIR to prevent tendon fatigue and accelerate pulling power.',
-            activation_cue: 'Initiate pull by retracting and depressing scapulae.',
-          },
-          {
-            name: 'Neutral-Grip Chin-ups (or Horizontal Rows)',
-            sets: 3,
-            reps: '6-8',
-            rest_seconds: 90,
-            notes: 'Drive elbows down and back, 3s controlled lowering phase.',
-            activation_cue: 'Keep lats packed and ribcage steady.',
-          },
-          {
-            name: 'Inverted Bodyweight Rows (Under Table or Bar)',
-            sets: 3,
-            reps: '10-12',
-            rest_seconds: 75,
-            notes: 'Straight body plank, pull chest up to bar.',
-            activation_cue: 'Squeeze shoulder blades together at apex.',
-          },
-          {
-            name: 'Dead Hang Active / Passive Holds',
-            sets: 3,
-            reps: '30-45s',
-            rest_seconds: 60,
-            notes: 'Alternate 10s active (shoulders pulled down) and 10s passive hang.',
-            activation_cue: 'Grip bar tightly with full palm coverage.',
-          },
-        ],
-      },
-      wantsSkills
-        ? {
-            day_name: 'Day 4 - Skill Progression & Full Body Integration',
-            workout_type: 'Skill & Core Mastery',
-            exercises: [
-              {
-                name: 'Chest-to-Wall Handstand Hold',
-                sets: 4,
-                reps: '25-35s',
-                rest_seconds: 90,
-                notes: 'Focus on straight alignment without arching lower back.',
-                activation_cue: 'Push floor away vigorously; elevate scapulae.',
-              },
-              {
-                name: 'L-Sit / Tucked L-Sit Hold (Floor or Parallelettes)',
-                sets: 3,
-                reps: '15-20s',
-                rest_seconds: 60,
-                notes: 'Depress shoulders downward to elevate hips off floor, knees tucked or straight.',
-                activation_cue: 'Lock triceps and engage lower abdominals.',
-              },
-              {
-                name: 'Arch Body (Superman) Hold',
-                sets: 3,
-                reps: '30s',
-                rest_seconds: 60,
-                notes: 'Lie prone, lift chest and thighs simultaneously using posterior chain.',
-                activation_cue: 'Squeeze glutes, lower back, and hamstrings.',
-              },
-            ],
-          }
-        : {
-            day_name: 'Day 4 - Full Body Strength & Core Conditioning',
-            workout_type: 'Full Body Hypertrophy & Core',
-            exercises: [
-              {
-                name: isBeginner ? 'Incline Push-ups' : 'Close-Grip / Diamond Push-ups',
-                sets: 4,
-                reps: isBeginner ? '10-12' : '8-12',
-                rest_seconds: 75,
-                notes: 'Controlled 3s lowering, full tricep & chest lockout, leave 1-2 RIR.',
-                activation_cue: 'Keep elbows tucked close to ribs and brace core.',
-              },
-              {
-                name: isBeginner ? 'Australian Horizontal Pull-ups' : 'Neutral-Grip / Commando Pull-ups',
-                sets: 3,
-                reps: isBeginner ? '8-10' : '6-8',
-                rest_seconds: 90,
-                notes: 'Full range of motion with controlled lowering, 1-2 RIR.',
-                activation_cue: 'Depress shoulder blades and pull elbows toward hips.',
-              },
-              {
-                name: 'Single-Leg Glute Bridges / Hip Thrusts',
-                sets: 3,
-                reps: '12-15',
-                rest_seconds: 60,
-                notes: 'Pause 1s at top lockout with posterior pelvic tilt.',
-                activation_cue: 'Drive through heel and squeeze glutes without lumbar arch.',
-              },
-              {
-                name: 'Hanging Knee Raises (or Lying Leg Raises)',
-                sets: 3,
-                reps: '10-12',
-                rest_seconds: 60,
-                notes: 'Curl pelvis upward slowly without momentum swing.',
-                activation_cue: 'Engage lower abs before lifting legs.',
-              },
-              {
-                name: 'Arch Body (Superman) Hold',
-                sets: 3,
-                reps: '30s',
-                rest_seconds: 60,
-                notes: 'Lie prone, lift chest and thighs simultaneously using posterior chain.',
-                activation_cue: 'Squeeze glutes, lower back, and hamstrings.',
-              },
-            ],
-          },
-    ],
-  };
+      week_number: 1,
+      mesocycle_index: 0,
+      week_type: 'Foundation',
+      predicted_focus: `Movement Baseline (${level}): Calibrated bodyweight progressions matching your current mastery.`,
+      target_rir: isAdvanced ? '1-2 RIR' : '2-3 RIR',
+      volume_delta: 'Baseline (100%)',
+      days: [
+        {
+          day_name: 'Day 1 - Upper Push & Core Focus',
+          workout_type: 'Upper Body Push',
+          exercises: [
+            plancheExercise ||
+              (isBeginner
+                ? {
+                    name: 'Incline / Floor Push-ups',
+                    sets: 3,
+                    reps: '8-10',
+                    rest_seconds: 90,
+                    notes: 'Lower 3s eccentric, full lockout, leave 2 RIR to build clean movement mechanics.',
+                    activation_cue: 'Squeeze glutes and tuck pelvis into hollow body posture.',
+                  }
+                : isElite
+                  ? {
+                      name: 'Ring / Deficit Archer & Pseudo-Planche Push-ups',
+                      sets: 4,
+                      reps: '6-8',
+                      rest_seconds: 120,
+                      notes: 'Elite straight-arm protraction & unilateral pressing tension, 1-2 RIR.',
+                      activation_cue: 'Turn rings out / lean forward over wrists while keeping hollow line.',
+                    }
+                  : isAdvanced
+                    ? {
+                        name: 'Ring Dips / Archer Push-ups',
+                        sets: 4,
+                        reps: '8-10',
+                        rest_seconds: 120,
+                        notes: 'High-tension bodyweight pressing at 1-2 RIR with full depth.',
+                        activation_cue: 'Depress shoulders and lock hollow core.',
+                      }
+                    : {
+                        name: 'Standard Push-ups',
+                        sets: 4,
+                        reps: '10-12',
+                        rest_seconds: 90,
+                        notes: 'Lower 3s eccentric, full lockout, leave 1-2 RIR to build clean muscle without burnout.',
+                        activation_cue: 'Squeeze glutes and tuck pelvis into hollow body posture.',
+                      }),
+            {
+              name: isBeginner
+                ? 'Bench Dips'
+                : isElite
+                  ? 'Bulgarian Ring Dips (Deep Stretch + Turnout)'
+                  : isAdvanced
+                    ? 'Strict Ring Dips (Full Depth)'
+                    : 'Parallel Bar Dips',
+              sets: isAdvanced ? 4 : 3,
+              reps: isBeginner ? '8-10' : isAdvanced ? '6-8' : '8-10',
+              rest_seconds: isAdvanced ? 120 : 90,
+              notes: 'Descend under control to full depth, drive up, 1-2 RIR to manage shoulder/sternum fatigue.',
+              activation_cue: 'Depress shoulder blades; do not allow shoulders to shrug.',
+            },
+            {
+              name: isElite
+                ? 'Deficit Strict Handstand Push-ups / Deep Elevated Pike Press'
+                : isAdvanced
+                  ? 'Wall Handstand Push-ups (or Deficit Elevated Pike Push-ups)'
+                  : 'Pike Push-ups (Elevated Feet optional)',
+              sets: 3,
+              reps: isElite ? '4-6' : isAdvanced ? '5-8' : '6-8',
+              rest_seconds: isAdvanced ? 120 : 90,
+              notes: 'Head travels forward forming a tripod with hands, press smoothly to full overhead lockout.',
+              activation_cue: 'Elevate scapulae cleanly at top lockout.',
+            },
+            {
+              name: isElite ? 'Full Dragon Flag (Controlled Tempo)' : isAdvanced ? 'Dragon Flag Negatives' : 'Hollow Body Hold',
+              sets: 3,
+              reps: isAdvanced ? '5-6' : '30s',
+              rest_seconds: isAdvanced ? 90 : 60,
+              notes: isAdvanced ? 'Full-body anterior chain tension at 1-2 RIR.' : 'Lower back pressed flat against ground.',
+              activation_cue: 'Posterior pelvic tilt with full abdominal brace.',
+            },
+          ],
+        },
+        {
+          day_name: 'Day 2 - Lower Body & Core Power',
+          workout_type: 'Lower Body & Mobility',
+          exercises: [
+            {
+              name: isElite
+                ? 'Strict Pistol Squats (Weighted / Deficit)'
+                : isAdvanced
+                  ? 'Full Pistol Squats (or Box-Assisted Single-Leg Squat)'
+                  : 'Bodyweight Deep Squats',
+              sets: 4,
+              reps: isElite ? '5-6 each leg' : isAdvanced ? '6-8 each leg' : '15-20',
+              rest_seconds: isAdvanced ? 120 : 60,
+              notes: isAdvanced
+                ? 'High-tension single-leg strength & ankle stability through full ROM (1-2 RIR).'
+                : 'Descend below parallel with upright torso, knees track with toes.',
+              activation_cue: 'Push ground apart through mid-foot and heels.',
+            },
+            {
+              name: isAdvanced ? 'Shrimp Squats / Elevated Bulgarian Split Squats' : 'Bulgarian Split Squats',
+              sets: 3,
+              reps: isAdvanced ? '8-10 each leg' : '10-12 each leg',
+              rest_seconds: isAdvanced ? 90 : 75,
+              notes: 'Deep unilateral knee & hip strength at 1-2 RIR.',
+              activation_cue: 'Keep chest lifted and load front glute.',
+            },
+            {
+              name: isAdvanced ? 'Nordic Hamstring Curl Negatives (Slow 4s Descent)' : 'Walking Lunges',
+              sets: 3,
+              reps: isAdvanced ? '5-6' : '16-20 total',
+              rest_seconds: isAdvanced ? 90 : 60,
+              notes: isAdvanced
+                ? 'Maximal eccentric hamstring resilience and posterior chain strength.'
+                : 'Continuous controlled steps maintaining hip stability.',
+              activation_cue: isAdvanced ? 'Keep hips extended and glutes firing.' : 'Square hips forward throughout.',
+            },
+            {
+              name: 'Single-Leg Calf Raises',
+              sets: 3,
+              reps: '12-15',
+              rest_seconds: 45,
+              notes: 'Full stretch at bottom, pause 1s at highest point on toes.',
+              activation_cue: 'Push straight through big toe joint.',
+            },
+          ],
+        },
+        {
+          day_name: 'Day 3 - Upper Pull & Scapular Control',
+          workout_type: 'Upper Body Pull',
+          exercises: [
+            flExercise ||
+              muExercise ||
+              (isBeginner
+                ? {
+                    name: 'Inverted Australian Pull-ups',
+                    sets: 3,
+                    reps: '8-10',
+                    rest_seconds: 90,
+                    notes: 'Full body plank, pull lower chest to bar cleanly (2 RIR).',
+                    activation_cue: 'Initiate pull by retracting and depressing scapulae.',
+                  }
+                : isElite
+                  ? {
+                      name: 'Explosive Chest-to-Waist Pull-ups / Assisted One-Arm Pull-up Archer Pulls',
+                      sets: 4,
+                      reps: '4-6',
+                      rest_seconds: 150,
+                      notes: 'Elite high-threshold pulling power while CNS is fresh (1-2 RIR).',
+                      activation_cue: 'Depress scapulae hard and snap elbows down past ribs.',
+                    }
+                  : isAdvanced
+                    ? {
+                        name: 'Explosive High Pull-ups (Chest-to-Bar) / Archer Pull-ups',
+                        sets: 4,
+                        reps: '5-7',
+                        rest_seconds: 120,
+                        notes: 'High-velocity pulling strength with strict lockout (1-2 RIR).',
+                        activation_cue: 'Initiate pull by driving shoulder blades down fast.',
+                      }
+                    : {
+                        name: 'Strict Pull-ups',
+                        sets: 4,
+                        reps: '6-8',
+                        rest_seconds: 120,
+                        notes: 'Full dead hang, pull chest to bar, 1-2 RIR to build clean vertical pulling power.',
+                        activation_cue: 'Initiate pull by retracting and depressing scapulae.',
+                      }),
+            {
+              name: isElite
+                ? 'Typewriter / L-Sit Pull-ups (Strict Slow Eccentric)'
+                : isAdvanced
+                  ? 'L-Sit Strict Chin-ups'
+                  : 'Neutral-Grip Chin-ups (or Horizontal Rows)',
+              sets: 3,
+              reps: isAdvanced ? '6-8' : '6-8',
+              rest_seconds: 90,
+              notes: 'Drive elbows down and back, 3s controlled lowering phase (1-2 RIR).',
+              activation_cue: 'Keep lats packed and ribcage steady.',
+            },
+            {
+              name: isAdvanced ? 'Feet-Elevated Ring / Pelican-Prep Inverted Rows' : 'Inverted Bodyweight Rows (Under Table or Bar)',
+              sets: 3,
+              reps: '10-12',
+              rest_seconds: 75,
+              notes: 'Straight body plank, pull chest cleanly to rings/bar.',
+              activation_cue: 'Squeeze shoulder blades together at apex.',
+            },
+            {
+              name: isAdvanced ? 'Hanging Strict Toes-to-Bar / Scapular Front Lever Shrugs' : 'Dead Hang Active / Passive Holds',
+              sets: 3,
+              reps: isAdvanced ? '8-10' : '30-45s',
+              rest_seconds: 60,
+              notes: isAdvanced ? 'Strict straight-leg compression without kip.' : 'Grip health and scapular decompression.',
+              activation_cue: 'Depress shoulders cleanly.',
+            },
+          ],
+        },
+        wantsSkills
+          ? {
+              day_name: 'Day 4 - Skill Progression & Full Body Integration',
+              workout_type: 'Skill & Core Mastery',
+              exercises: [
+                hsExercise || {
+                  name: 'Chest-to-Wall Handstand Hold',
+                  sets: 4,
+                  reps: '25-35s',
+                  rest_seconds: 90,
+                  notes: 'Focus on straight alignment without arching lower back.',
+                  activation_cue: 'Push floor away vigorously; elevate scapulae.',
+                },
+                {
+                  name: isElite
+                    ? 'V-Sit / High Straddle Press Compression Hold'
+                    : isAdvanced
+                      ? 'Full Floor / Parallette L-Sit Hold (20-30s)'
+                      : 'L-Sit / Tucked L-Sit Hold (Floor or Parallettes)',
+                  sets: 3,
+                  reps: isAdvanced ? '15-25s' : '15-20s',
+                  rest_seconds: 60,
+                  notes: 'Depress shoulders downward vigorously with locked knees.',
+                  activation_cue: 'Lock triceps and engage lower abdominals.',
+                },
+                {
+                  name: 'Arch Body (Superman) Hold',
+                  sets: 3,
+                  reps: '30s',
+                  rest_seconds: 60,
+                  notes: 'Lie prone, lift chest and thighs simultaneously using posterior chain.',
+                  activation_cue: 'Squeeze glutes, lower back, and hamstrings.',
+                },
+              ],
+            }
+          : {
+              day_name: 'Day 4 - Full Body Strength & Core Conditioning',
+              workout_type: 'Full Body Hypertrophy & Core',
+              exercises: [
+                {
+                  name: isBeginner ? 'Incline Push-ups' : isAdvanced ? 'Ring / Deficit Archer Push-ups' : 'Close-Grip / Diamond Push-ups',
+                  sets: 4,
+                  reps: isBeginner ? '10-12' : '8-12',
+                  rest_seconds: 75,
+                  notes: 'Controlled 3s lowering, full tricep & chest lockout, leave 1-2 RIR.',
+                  activation_cue: 'Keep elbows tucked close to ribs and brace core.',
+                },
+                {
+                  name: isBeginner ? 'Australian Horizontal Pull-ups' : isAdvanced ? 'Explosive / Commando Pull-ups' : 'Neutral-Grip / Commando Pull-ups',
+                  sets: 3,
+                  reps: isBeginner ? '8-10' : '6-8',
+                  rest_seconds: 90,
+                  notes: 'Full range of motion with controlled lowering, 1-2 RIR.',
+                  activation_cue: 'Depress shoulder blades and pull elbows toward hips.',
+                },
+                {
+                  name: 'Single-Leg Glute Bridges / Hip Thrusts',
+                  sets: 3,
+                  reps: '12-15',
+                  rest_seconds: 60,
+                  notes: 'Pause 1s at top lockout with posterior pelvic tilt.',
+                  activation_cue: 'Drive through heel and squeeze glutes without lumbar arch.',
+                },
+                {
+                  name: isAdvanced ? 'Hanging Strict Toes-to-Bar' : 'Hanging Knee Raises (or Lying Leg Raises)',
+                  sets: 3,
+                  reps: '10-12',
+                  rest_seconds: 60,
+                  notes: 'Curl pelvis upward slowly without momentum swing.',
+                  activation_cue: 'Engage lower abs before lifting legs.',
+                },
+                {
+                  name: 'Arch Body (Superman) Hold',
+                  sets: 3,
+                  reps: '30s',
+                  rest_seconds: 60,
+                  notes: 'Lie prone, lift chest and thighs simultaneously using posterior chain.',
+                  activation_cue: 'Squeeze glutes, lower back, and hamstrings.',
+                },
+              ],
+            },
+      ],
+    };
   }
 
   const adaptedDays = tailorDaysToScheduleAndGoals(baseWeek.days, options, prefs);

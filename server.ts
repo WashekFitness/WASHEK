@@ -3742,6 +3742,218 @@ app.post('/api/user/delete-account', async (req, res) => {
   }
 });
 
+// GDPR Art. 20 / CCPA Right-to-Know self-serve JSON data export endpoint (strictly authenticated to caller)
+app.post('/api/user/export-data', async (req, res) => {
+  try {
+    const { userId, email, refreshToken, serverSessionToken } = req.body || {};
+    const cleanEmail = email ? String(email).trim().toLowerCase() : '';
+    const cleanId = userId ? String(userId).trim() : '';
+
+    const authHeader = req.headers.authorization ? String(req.headers.authorization) : '';
+    const rawToken = authHeader.startsWith('Bearer ') ? authHeader.replace(/^Bearer\s+/i, '').trim() : '';
+    const clientRefreshToken =
+      (typeof refreshToken === 'string' && refreshToken.trim()) ||
+      (typeof req.headers['x-washek-refresh-token'] === 'string'
+        ? req.headers['x-washek-refresh-token'].trim()
+        : '');
+    const clientSrvToken =
+      (typeof serverSessionToken === 'string' && serverSessionToken.trim()) ||
+      (typeof req.headers['x-washek-server-session'] === 'string'
+        ? req.headers['x-washek-server-session'].trim()
+        : '');
+
+    const isJwt =
+      Boolean(rawToken) &&
+      !rawToken.startsWith('vault_tok_') &&
+      !rawToken.startsWith('washek_sess_') &&
+      rawToken.split('.').length === 3;
+
+    let verifiedLiveUser: any = null;
+    let liveJwt = '';
+
+    if (isJwt) {
+      try {
+        const { data: uData, error: uErr } = await createStatelessSupabase(rawToken).auth.getUser(rawToken);
+        if (!uErr && uData?.user?.id) {
+          verifiedLiveUser = uData.user;
+          liveJwt = rawToken;
+        }
+      } catch {
+        // invalid or expired JWT
+      }
+    }
+
+    let recoveredSession: any = null;
+    if (!verifiedLiveUser) {
+      const recovery = await tryRecoverSupabaseSession({
+        authToken: rawToken,
+        refreshToken: clientRefreshToken,
+        serverSessionToken: clientSrvToken,
+        cookieHeader: req.headers.cookie,
+        targetEmail: cleanEmail,
+      });
+      if (recovery?.session?.access_token) {
+        recoveredSession = recovery.session;
+        liveJwt = recovery.session.access_token;
+        verifiedLiveUser = recovery.session.user || null;
+        if (!verifiedLiveUser?.id) {
+          try {
+            const { data: recUserData } = await createStatelessSupabase(liveJwt).auth.getUser(liveJwt);
+            if (recUserData?.user?.id) {
+              verifiedLiveUser = recUserData.user;
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+
+    const srvProof =
+      verifyServerSessionToken(clientSrvToken, cleanEmail || verifiedLiveUser?.email || undefined) ||
+      verifyServerSessionFromRequest(req, cleanEmail || verifiedLiveUser?.email || undefined);
+    const expiredJwtProof =
+      !verifiedLiveUser && isJwt
+        ? await verifyExpiredSupabaseJwt(rawToken, cleanEmail || undefined)
+        : null;
+    const isVaultSession = Boolean(
+      (rawToken.startsWith('vault_tok_') || rawToken.startsWith('washek_sess_')) &&
+        ((cleanEmail && athleteCredentials.has(cleanEmail)) || srvProof)
+    );
+
+    const verifiedCallerUid =
+      verifiedLiveUser?.id ||
+      recoveredSession?.user?.id ||
+      expiredJwtProof?.userId ||
+      srvProof?.userId ||
+      '';
+    const verifiedCallerEmail = (
+      verifiedLiveUser?.email ||
+      recoveredSession?.user?.email ||
+      expiredJwtProof?.email ||
+      srvProof?.email ||
+      (isVaultSession ? cleanEmail : '')
+    )
+      .toLowerCase()
+      .trim();
+
+    if (!verifiedCallerUid && !verifiedCallerEmail) {
+      return res.status(401).json({ success: false, error: 'Authentication required to export account data.' });
+    }
+
+    if (
+      cleanId &&
+      verifiedCallerUid &&
+      cleanId !== verifiedCallerUid &&
+      (!cleanEmail || cleanEmail !== verifiedCallerEmail)
+    ) {
+      return res.status(403).json({ success: false, error: 'You are not authorized to export another user account.' });
+    }
+    if (cleanEmail && verifiedCallerEmail && cleanEmail !== verifiedCallerEmail) {
+      return res.status(403).json({ success: false, error: 'Account email does not match signed-in session.' });
+    }
+
+    const targetEmail = verifiedCallerEmail || cleanEmail;
+    const targetId = verifiedCallerUid || cleanId;
+    const adminClient = getServiceRoleSupabase();
+    const userClient = liveJwt ? createStatelessSupabase(liveJwt) : null;
+    const dbClient = adminClient || userClient;
+
+    if (!dbClient) {
+      return res.status(401).json({
+        success: false,
+        error: 'Cloud session verification unavailable. Please sign out, sign back in, and retry exporting your data.',
+      });
+    }
+
+    let targetUuid = isValidUUID(targetId) ? targetId : '';
+    if (!targetUuid && adminClient && targetEmail) {
+      try {
+        const { data: profByEmail } = await adminClient
+          .from('profiles')
+          .select('id')
+          .eq('email', targetEmail)
+          .maybeSingle();
+        if (profByEmail?.id && isValidUUID(String(profByEmail.id))) {
+          targetUuid = String(profByEmail.id);
+        }
+      } catch {
+        // ignore missing email column fallback
+      }
+    }
+
+    const exportTables = [
+      'profiles',
+      'user_settings',
+      'workout_programs',
+      'workout_logs',
+      'movement_baselines',
+      'nutrition_logs',
+      'nutrition_entries',
+      'saved_meals',
+      'weight_history',
+      'progress_photos',
+      'form_analyses',
+      'kael_messages',
+      'contact_messages',
+    ];
+
+    const records: Record<string, any[]> = {};
+    for (const table of exportTables) {
+      try {
+        const rowMap = new Map<string, any>();
+        if (targetUuid) {
+          const idCol = table === 'profiles' ? 'id' : 'user_id';
+          const { data } = await dbClient.from(table).select('*').eq(idCol, targetUuid);
+          if (Array.isArray(data)) {
+            data.forEach((r: any, idx: number) => rowMap.set(String(r?.id ?? `uid_${idx}`), r));
+          }
+        }
+        if (targetEmail && table !== 'profiles') {
+          for (const emailCol of ['email', 'created_by']) {
+            try {
+              const { data } = await dbClient.from(table).select('*').eq(emailCol, targetEmail);
+              if (Array.isArray(data)) {
+                data.forEach((r: any, idx: number) => rowMap.set(String(r?.id ?? `${emailCol}_${idx}`), r));
+              }
+            } catch {
+              // ignore column not present on table
+            }
+          }
+        }
+        records[table] = Array.from(rowMap.values());
+      } catch {
+        records[table] = [];
+      }
+    }
+
+    const activeUserMeta = verifiedLiveUser?.user_metadata || recoveredSession?.user?.user_metadata || {};
+    const exportData = {
+      exported_at: new Date().toISOString(),
+      account: {
+        user_id: targetUuid || targetId || null,
+        email: targetEmail || null,
+      },
+      legal_consents: {
+        terms_accepted_at: activeUserMeta?.terms_accepted_at || null,
+        privacy_accepted_at: activeUserMeta?.privacy_accepted_at || null,
+        legal_version: activeUserMeta?.legal_version || null,
+        health_waiver_accepted_at: activeUserMeta?.health_waiver_accepted_at || null,
+        health_waiver_version: activeUserMeta?.health_waiver_version || null,
+        age_verified_at: activeUserMeta?.age_verified_at || null,
+        parental_consent_confirmed_at: activeUserMeta?.parental_consent_confirmed_at || null,
+      },
+      records,
+    };
+
+    res.setHeader('Content-Disposition', `attachment; filename="washek-data-export-${new Date().toISOString().slice(0, 10)}.json"`);
+    return res.json({ success: true, exportData });
+  } catch (err: any) {
+    console.error('[API] export-data error:', err);
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to export account data' });
+  }
+});
+
 // ------------------------------------------------------------
 // ATHLETE CREDENTIAL VAULT & RECOVERY STORE
 // ------------------------------------------------------------
@@ -4377,6 +4589,15 @@ app.post('/api/auth/signup', async (req, res) => {
     // Always securely save credentials into vault so athlete can log in
     saveAthleteCredential(cleanEmail, cleanPassword);
 
+    const termsAcceptedAt = metadata?.termsAcceptedAt ? String(metadata.termsAcceptedAt) : null;
+    const privacyAcceptedAt = metadata?.privacyAcceptedAt ? String(metadata.privacyAcceptedAt) : null;
+    const legalVersion = metadata?.legalVersion ? String(metadata.legalVersion) : null;
+    const legalMeta = {
+      ...(termsAcceptedAt ? { terms_accepted_at: termsAcceptedAt } : {}),
+      ...(privacyAcceptedAt ? { privacy_accepted_at: privacyAcceptedAt } : {}),
+      ...(legalVersion ? { legal_version: legalVersion } : {}),
+    };
+
     const signupClient = createStatelessSupabase();
     const { data, error } = await signupClient.auth.signUp({
       email: cleanEmail,
@@ -4387,6 +4608,7 @@ app.post('/api/auth/signup', async (req, res) => {
           last_name: lastName,
           full_name: fullName,
           role: 'athlete',
+          ...legalMeta,
         },
       },
     });
@@ -5206,7 +5428,7 @@ app.post('/api/auth/sync-vault-after-otp', async (req, res) => {
 const SYSTEM_INSTRUCTIONS: Record<string, string> = {
   kael: 'You are Coach Kael, an elite strength & conditioning coach and fitness mentor for WASHEK. You are direct, scientifically grounded, encouraging, and focused on progressive overload, proper form, recovery, and nutrition. Always communicate in simple, everyday language that any beginner can easily understand, without confusing textbook jargon. Use intuitive real-world analogies when helpful to make concepts click, but never talk down to the athlete or sound like you are explaining things to a baby. Maintain a mature, supportive, and practical coaching presence.',
   structure: 'You are an elite strength & conditioning program architect for WASHEK. Design workout structures and weekly splits tailored to the athlete goals with proactive fatigue management and maximum safe progression velocity. Balance push/pull volume, prioritize high-CNS demands when fresh, and eliminate junk volume. STRICT OUTPUT MANDATE: Return raw JSON ONLY that strictly adheres to the requested schema. Never output conversational intros, explanations, greetings, or markdown code fences.',
-  microcycle: 'You are an elite strength & conditioning program architect for WASHEK. Build comprehensive, progressive workout programming for the microcycle with days, exercise sequences, sets, reps, rest intervals, notes, and activation cues. GOAL SYNTHESIS & SYSTEMIC FATIGUE MANAGEMENT MANDATE: Synthesize EVERY onboarding input together (selected training discipline, all fitness & weight goals, written goal text, timeframe, current skills/experience, age, sex, session duration, lagging muscle focus, available equipment, injury limitations, and exact selected workout weekdays) into one unified 12-week baseline. Always manage systemic, CNS, and joint fatigue on any schedule: 1) High Stimulus-to-Fatigue Ratio (SFR) with zero junk volume. 2) Leave 1-2 RIR on heavy compounds (2-3 RIR on recovery/technique days) so athletes adapt without burnout. 3) On 6-day or 7-day everyday schedules, stagger muscle groups with 48-72h recovery, avoid back-to-back heavy spinal/axial loading, cap volume at 2-3 working sets per exercise (max 4 exercises/day on 7-day splits), and include 1-2 non-consecutive Low-CNS Active Recovery, Core & Joint Care days. 4) Respect session duration, age recovery capacity, and every injury or equipment constraint. 5) Order skills or heavy primary lifts first while fresh, with 90-180s rest on primary lifts and 60-90s on accessories. STRICT OUTPUT MANDATE: Return a single valid JSON object with the "microcycle" key adhering to the requested schema. No markdown code fences, greetings, or preambles.',
+  microcycle: 'You are an elite strength & conditioning program architect for WASHEK. Build comprehensive, progressive workout programming for the microcycle with days, exercise sequences, sets, reps, rest intervals, notes, and activation cues. STRICT CALIBRATION & ZERO-REGRESSION MANDATE: Always honor the athlete\'s exact experience level and currently mastered skills/working lifts verbatim. NEVER prescribe beginner prerequisites (such as Tuck Front Lever, Frog Stand/Planche Leans, Chest-to-Wall Handstands, Knee/Incline Push-ups, or Bodyweight Squats) when the athlete already masters higher progressions (e.g. if they already have Front Lever Touch, program Front Lever Touch holds, Full Front Lever pull-to-touch, or Victorian prep — NEVER Tuck FL). Anchor Week 1 right at or one measurable step above their current ability and build toward their stated goals. GOAL SYNTHESIS & SYSTEMIC FATIGUE MANAGEMENT MANDATE: Synthesize EVERY onboarding input together (selected training discipline, all fitness & weight goals, written goal text, timeframe, current skills/experience, age, sex, session duration, lagging muscle focus, available equipment, injury limitations, and exact selected workout weekdays) into one unified 12-week baseline. Always manage systemic, CNS, and joint fatigue on any schedule: 1) High Stimulus-to-Fatigue Ratio (SFR) with zero junk volume. 2) Leave 1-2 RIR on heavy compounds (2-3 RIR on recovery/technique days) so athletes adapt without burnout. 3) On 6-day or 7-day everyday schedules, stagger muscle groups with 48-72h recovery, avoid back-to-back heavy spinal/axial loading, cap volume at 2-3 working sets per exercise (max 4 exercises/day on 7-day splits), and include 1-2 non-consecutive Low-CNS Active Recovery, Core & Joint Care days. 4) Respect session duration, age recovery capacity, and every injury or equipment constraint. 5) Order skills or heavy primary lifts first while fresh, with 90-180s rest on primary lifts and 60-90s on accessories. STRICT OUTPUT MANDATE: Return a single valid JSON object with the "microcycle" key adhering to the requested schema. No markdown code fences, greetings, or preambles.',
   form_analysis: 'You are a fair, experienced calisthenics and weightlifting (barbell, dumbbell, kettlebell, cable, and machine) biomechanics coach for WASHEK Form Lab. Analyze the athlete execution across the video frames objectively and constructively. POSITIVE-BASELINE FAIR SCORING STANDARD (1% TO 100%): Apply the exact same balanced 1%–100% rubric equally to both calisthenics and weightlifting. Start by evaluating what is solid and safe — real athletes performing controlled, safe sets with good range of motion belong in the 84%–100% range. NEVER nitpick tiny stylistic details or camera-angle illusions just to drop the score, and NEVER escalate mild/moderate flaws (e.g. slight depth shortfall, mild elbow flare, slight tempo rush, subtle asymmetry, minor arch/pike) into "major" or "critical". SCORE BRACKETS: 95%–100% for textbook or near-perfect execution (award 100% with "issues": [] when reps or hold look clean, controlled, and safe with no real flaws); 82%–94% for good, solid form with 1–2 small polish cues; 68%–81% for form that is noticeably off in one or more areas (e.g. slightly high depth, mild-to-moderate elbow flare, noticeable bar drift, mild hip sag/momentum) WITHOUT real danger; 42%–67% for clearly poor/sloppy mechanics with major breakdowns (half-reps, heavy bouncing/kipping, collapsing brace); 1%–39% ONLY when there is unmistakable, extreme acute injury risk visible (e.g. severe lower-back buckling/collapse under heavy squat/deadlift load, severe knee valgus collapse under heavy weight, uncontrolled dropping). ISSUES LIST: Report only clear, visible issues ("minor", "moderate", "major", or strictly verified "critical"). Return "issues": [] when form is clean. CRITICAL REP & HOLD COUNTER MANDATE (NEVER DROP REPS): Count EVERY attempted repetition from start to finish; imperfect form reduces score, NEVER rep count. Set "rep_count" to exact integer total and "hold_time_seconds": null. For static holds (planche, levers, L-sit, handstand, dead hang, plank, wall sit, etc.): set "rep_count": null and measure continuous "hold_time_seconds": number. STRICT OUTPUT MANDATE: Return raw JSON ONLY matching the requested structure without markdown code blocks.',
   food_scan: 'You are a sports nutritionist and dietitian for WASHEK. Analyze the food photo or ingredients. Identify the foods, estimate portion sizes, and calculate accurate macronutrients (calories, protein, carbohydrates, fat). STRICT OUTPUT MANDATE: Return raw JSON ONLY. No markdown, preambles, or conversational greetings.',
   food_barcode: 'You are a sports nutritionist for WASHEK. Identify the product from the barcode information and estimate accurate nutritional values and serving sizes. STRICT OUTPUT MANDATE: Return raw JSON ONLY. No markdown, preambles, or conversational greetings.',
@@ -6388,7 +6610,7 @@ app.post('/api/ai-generate', async (req, res) => {
       type === 'form_analysis'
         ? 35000
         : type === 'microcycle' || type === 'structure'
-          ? 20000
+          ? 24000
           : ['weekly_update', 'food_scan', 'food_barcode', 'progress_photo'].includes(type)
             ? 15000
             : 10000;

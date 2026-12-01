@@ -1,11 +1,12 @@
 import { useState, useEffect } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, Link } from 'react-router-dom';
 import { useAuth } from '@/lib/AuthContext';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { toast } from 'sonner';
 import { Shield, ArrowRight, KeyRound, CheckCircle2, Mail, AlertTriangle, UserX } from 'lucide-react';
 import { BRAND_LOGO_SRC, handleBrandLogoError } from '@/lib/brandLogo';
+import { LEGAL_VERSION } from '@/lib/legalConfig';
 
 export default function Login() {
   const navigate = useNavigate();
@@ -16,6 +17,7 @@ export default function Login() {
   const [password, setPassword] = useState('');
   const [firstName, setFirstName] = useState('');
   const [lastName, setLastName] = useState('');
+  const [acceptedLegal, setAcceptedLegal] = useState(false);
   const [loading, setLoading] = useState(false);
   const [showForgotPassword, setShowForgotPassword] = useState(false);
   const [forgotEmail, setForgotEmail] = useState('');
@@ -75,10 +77,20 @@ export default function Login() {
           return;
         }
 
+        if (!acceptedLegal) {
+          toast.error('Please agree to the Terms of Service and Privacy Policy to create an account.');
+          setLoading(false);
+          return;
+        }
+
+        const consentTimestamp = new Date().toISOString();
         try {
           const createdUser = await signUpWithEmail(cleanEmail, password, {
             firstName: firstName.trim(),
             lastName: lastName.trim(),
+            termsAcceptedAt: consentTimestamp,
+            privacyAcceptedAt: consentTimestamp,
+            legalVersion: LEGAL_VERSION,
           });
           navigate(createdUser?._justSignedUp ? '/onboarding' : '/', { replace: true });
         } catch (signupErr) {
@@ -418,10 +430,32 @@ export default function Login() {
               </div>
             )}
 
+            {mode === 'signup' && (
+              <label className="flex items-start gap-2.5 p-3 rounded-xl bg-muted/40 border border-border/70 cursor-pointer text-left select-none">
+                <input
+                  type="checkbox"
+                  checked={acceptedLegal}
+                  onChange={(e) => setAcceptedLegal(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded border-border accent-primary shrink-0 cursor-pointer"
+                />
+                <span className="text-xs text-muted-foreground leading-relaxed">
+                  I agree to the{' '}
+                  <Link to="/terms" className="text-primary underline hover:text-primary/80 font-medium">
+                    Terms of Service
+                  </Link>{' '}
+                  (including health &amp; medical disclaimers and arbitration terms) and{' '}
+                  <Link to="/privacy" className="text-primary underline hover:text-primary/80 font-medium">
+                    Privacy Policy
+                  </Link>
+                  , and confirm I am at least 13 years old.
+                </span>
+              </label>
+            )}
+
             <Button
               type="submit"
               className="w-full h-12 rounded-2xl font-bold font-heading text-sm bg-primary text-primary-foreground hover:bg-primary/95 transition-all duration-200 active:scale-[0.98] shadow-[0_0_24px_rgba(37,99,235,0.45)] hover:shadow-[0_0_35px_rgba(37,99,235,0.65)] border border-primary/40 flex items-center justify-center gap-2"
-              disabled={loading}
+              disabled={loading || (mode === 'signup' && !acceptedLegal)}
             >
               {loading ? (
                 'Processing…'
@@ -439,6 +473,7 @@ export default function Login() {
               onClick={() => {
                 setMode(mode === 'login' ? 'signup' : 'login');
                 setExistingAccountNotice(null);
+                setAcceptedLegal(false);
               }}
             >
               {mode === 'login'
@@ -454,9 +489,9 @@ export default function Login() {
               <span>Encrypted cloud persistence</span>
             </div>
             <p className="text-[10px] text-muted-foreground/60">
-              By signing in, you agree to WASHEK's{' '}
-              <a href="/terms" className="underline hover:text-foreground">Terms</a> and{' '}
-              <a href="/privacy" className="underline hover:text-foreground">Privacy Policy</a>.
+              Review our{' '}
+              <Link to="/terms" className="underline hover:text-foreground">Terms</Link> and{' '}
+              <Link to="/privacy" className="underline hover:text-foreground">Privacy Policy</Link>.
             </p>
           </div>
         </div>

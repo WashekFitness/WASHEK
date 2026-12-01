@@ -1,5 +1,6 @@
 import { hasLearnSkillsGoal } from './programExclusions.js';
 import { resolveWorkoutDays, analyzeScheduleFatigue } from './workoutSchedule.js';
+import { buildAiCalibrationDirective } from './athleteCalibration.js';
 
 // Training type configurations
 export const TRAINING_TYPES = [
@@ -180,6 +181,7 @@ function buildContext(data = {}, wantsSkills = true) {
   if (currentSkills) {
     parts.push(`CURRENT SKILLS / CURRENT LIFTS & BASELINE: ${currentSkills}`);
   }
+  parts.push(buildAiCalibrationDirective(data));
 
   if (fitnessGoals?.length) {
     parts.push(
@@ -802,7 +804,8 @@ SCHEDULE & NAMING MANDATE (STRICT):
 
 FATIGUE MANAGEMENT & GOAL ACCELERATION MANDATE:
 - Program workouts to manage fatigue and drive towards EVERY SINGLE ONE of the athlete's selected goals and typed preferences as fast as safely possible.
-- This Week 1 serves as the foundation for the full 12-week periodized program, so every movement must align with their equipment, skill level, timeframe, lagging priorities, and injury restrictions.${
+- This Week 1 serves as the foundation for the full 12-week periodized program, so every movement must align with their equipment, skill level, timeframe, lagging priorities, and injury restrictions.
+- EXACT SKILL & STRENGTH STARTING CALIBRATION (STRICT): Respect the athlete's exact current skills, working lifts, and experience tier ("beginner", "intermediate", "advanced", "elite"). NEVER regress an advanced or skilled athlete back to beginner prerequisites they already surpass (e.g., if they already have Front Lever Touch, Full Planche, Muscle-Ups, Freestanding HSPU, or heavy barbell PRs, start directly at their current/next progression tier — NEVER assign Tuck Front Lever, Wall Handstand Holds, or beginner circuits).${
     scheduleFatigue.isEveryDay
       ? '\n- 7-DAY EVERY-DAY RULE: Alternate primary muscle groups so no muscle is stressed heavily on back-to-back days, cap sets at 2–3 per exercise, and dedicate 2 non-consecutive days (e.g. Thursday & Sunday) to low-CNS active recovery, core stability, joint care, and light skill/mobility work (2–3 RIR).'
       : scheduleFatigue.isHighFrequency

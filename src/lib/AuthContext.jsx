@@ -1067,6 +1067,9 @@ export const AuthProvider = ({ children }) => {
             firstName,
             lastName,
             fullName,
+            termsAcceptedAt: metadata?.termsAcceptedAt || null,
+            privacyAcceptedAt: metadata?.privacyAcceptedAt || null,
+            legalVersion: metadata?.legalVersion || null,
           },
         }),
       });

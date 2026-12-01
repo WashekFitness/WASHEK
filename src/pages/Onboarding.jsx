@@ -1,11 +1,11 @@
 import { useState, useRef, useEffect } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, Link } from 'react-router-dom';
 import { queryClientInstance } from '@/lib/query-client';
 import { Button } from '@/components/ui/button';
 import { Textarea } from '@/components/ui/textarea';
 import { Input } from '@/components/ui/input';
 import { motion, AnimatePresence } from 'framer-motion';
-import { ChevronRight, ChevronLeft, Zap, Target, Flame, Trophy, Dumbbell, Scale, Heart, Wind, PersonStanding, Globe, Loader2, Lock, CalendarDays } from 'lucide-react';
+import { ChevronRight, ChevronLeft, Zap, Target, Flame, Trophy, Dumbbell, Scale, Heart, Wind, PersonStanding, Globe, Loader2, Lock, CalendarDays, ShieldAlert } from 'lucide-react';
 import { COUNTRIES, LANGUAGES, getCountryDefaults } from '@/lib/countries';
 import { useAppSettings } from '@/lib/AppSettingsContext';
 import { useAuth } from '@/lib/AuthContext';
@@ -27,6 +27,7 @@ import { useProgramCooldown, recordProgramGenerated, checkProgramGenerationLock 
 import { calcNutritionGoals } from '@/lib/nutritionGoals';
 import { setCachedActiveProgram } from '@/lib/cacheStore';
 import { queueQuickStartAfterOnboarding } from '@/lib/quickStartTutorial';
+import { LEGAL_VERSION } from '@/lib/legalConfig';
 import { toast } from 'sonner';
 
 const levels = [
@@ -196,6 +197,8 @@ export default function Onboarding() {
   const [weightGoals, setWeightGoals] = useState([]);
   const [workoutDays, setWorkoutDays] = useState(['Monday', 'Tuesday', 'Thursday', 'Friday']);
   const [hasToggledWorkoutDays, setHasToggledWorkoutDays] = useState(false);
+  const [acceptedParentConsent, setAcceptedParentConsent] = useState(false);
+  const [acceptedHealthWaiver, setAcceptedHealthWaiver] = useState(false);
 
   const handleLanguageChange = (nextLang) => {
     const clean = nextLang || 'English';
@@ -317,6 +320,20 @@ export default function Onboarding() {
       toast.error(
         `Workout program generation is locked. You can generate a new program in ${programRemainingDays} day${programRemainingDays === 1 ? '' : 's'}.`
       );
+      return;
+    }
+
+    const guardAge = Number.parseInt(age, 10);
+    if (!Number.isFinite(guardAge) || guardAge < 13 || guardAge > 120) {
+      toast.error('You must be at least 13 years old (with a valid age) to generate a program.');
+      return;
+    }
+    if (guardAge < 18 && !acceptedParentConsent) {
+      toast.error('Parent or legal guardian permission is required for athletes under 18.');
+      return;
+    }
+    if (!acceptedHealthWaiver) {
+      toast.error('Please acknowledge the Health & Exercise Clearance waiver before continuing.');
       return;
     }
 
@@ -470,6 +487,19 @@ export default function Onboarding() {
       } catch (profileError) {
         console.warn('[Onboarding] Profile upsert notice:', profileError);
       }
+      // Log age verification & health waiver consent timestamps in Auth user_metadata cleanly (without modifying DB column schema)
+      supabase.auth
+        .updateUser({
+          data: {
+            health_waiver_accepted_at: new Date().toISOString(),
+            health_waiver_version: LEGAL_VERSION,
+            age_verified_at: new Date().toISOString(),
+            ...(Number.isFinite(parsedAge) && parsedAge < 18 && acceptedParentConsent
+              ? { parental_consent_confirmed_at: new Date().toISOString() }
+              : {}),
+          },
+        })
+        .catch(() => {});
       markUserOnboarded(validUserId, resolvedEmail || existingProfile?.email);
 
       // Sync local storage so user and app immediately recognise onboarded state
@@ -648,7 +678,7 @@ export default function Onboarding() {
         });
 
         const timeoutPromise = new Promise((_, reject) =>
-          setTimeout(() => reject(new Error('AI timeout')), 22000)
+          setTimeout(() => reject(new Error('AI timeout')), 40000)
         );
 
         const parsed = await Promise.race([aiPromise, timeoutPromise]);
@@ -973,6 +1003,17 @@ export default function Onboarding() {
     }
   };
 
+  const parsedStep2Age = Number.parseInt(age, 10);
+  const ageProvided = String(age || '').trim().length > 0;
+  const ageTooYoung = ageProvided && (!Number.isFinite(parsedStep2Age) || parsedStep2Age < 13);
+  const ageOutOfRange = ageProvided && parsedStep2Age > 120;
+  const isMinorTeen = Number.isFinite(parsedStep2Age) && parsedStep2Age >= 13 && parsedStep2Age < 18;
+  const step2AgeValid =
+    Number.isFinite(parsedStep2Age) &&
+    parsedStep2Age >= 13 &&
+    parsedStep2Age <= 120 &&
+    (!isMinorTeen || acceptedParentConsent);
+
   // Step 3 continue condition
   const step3Valid =
     trainingType === 'weights'
@@ -984,12 +1025,14 @@ export default function Onboarding() {
         : weightGoals.length > 0;
 
   // Step 4 (generate) condition
-  const step4Valid = hasSkills
-    ? goalDescription.trim().length >= 10 &&
-      equipment.trim().length > 0 &&
-      workoutDays.length > 0
-    : equipment.trim().length > 0 &&
-      workoutDays.length > 0;
+  const step4Valid =
+    acceptedHealthWaiver &&
+    (hasSkills
+      ? goalDescription.trim().length >= 10 &&
+        equipment.trim().length > 0 &&
+        workoutDays.length > 0
+      : equipment.trim().length > 0 &&
+        workoutDays.length > 0);
 
   return (
     <div className="min-h-screen bg-background flex flex-col safe-top safe-bottom">
@@ -1334,6 +1377,36 @@ export default function Onboarding() {
                 )}
               </div>
 
+              {/* Age eligibility / parental consent notices */}
+              {(ageTooYoung || ageOutOfRange) && (
+                <div className="p-3 rounded-2xl border border-destructive/40 bg-destructive/10 text-xs text-destructive font-medium">
+                  {ageTooYoung
+                    ? 'You must be at least 13 years old to create a program or use WASHEK.'
+                    : 'Please enter a valid age between 13 and 120.'}
+                </div>
+              )}
+              {isMinorTeen && (
+                <label className="flex items-start gap-2.5 p-3.5 rounded-2xl border border-amber-500/40 bg-amber-500/10 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={acceptedParentConsent}
+                    onChange={(e) => setAcceptedParentConsent(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 rounded border-border accent-primary shrink-0 cursor-pointer"
+                  />
+                  <span className="text-xs text-muted-foreground leading-relaxed">
+                    I confirm that my parent or legal guardian has reviewed the{' '}
+                    <Link to="/terms" className="text-primary underline hover:text-primary/80">
+                      Terms of Service
+                    </Link>{' '}
+                    and{' '}
+                    <Link to="/privacy" className="text-primary underline hover:text-primary/80">
+                      Privacy Policy
+                    </Link>{' '}
+                    and gives permission for me to use WASHEK for fitness training.
+                  </span>
+                </label>
+              )}
+
               {/* Calisthenics/Weighted/Hybrid: fitness goals multi-select */}
               {hasSkills && (
                 <div>
@@ -1395,6 +1468,7 @@ export default function Onboarding() {
                 className="flex-1 h-14 text-lg font-heading font-semibold"
                 disabled={
                   !gender ||
+                  !step2AgeValid ||
                   (hasSkills &&
                     fitnessGoals.length === 0)
                 }
@@ -1930,6 +2004,27 @@ export default function Onboarding() {
                   make your program perfect.
                 </p>
               </div>
+
+              {/* Health & Exercise Clearance / Assumption of Risk Waiver */}
+              <label className="flex items-start gap-2.5 p-4 rounded-2xl border border-amber-500/35 bg-amber-500/5 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={acceptedHealthWaiver}
+                  onChange={(e) => setAcceptedHealthWaiver(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded border-border accent-primary shrink-0 cursor-pointer"
+                />
+                <span className="text-xs text-muted-foreground leading-relaxed">
+                  <span className="inline-flex items-center gap-1 font-semibold text-foreground mr-1">
+                    <ShieldAlert className="w-3.5 h-3.5 text-amber-500 inline shrink-0" />
+                    Health Clearance &amp; Assumption of Risk:
+                  </span>
+                  I confirm I am medically able to exercise (or have consulted a physician), I will verify all weights, setup, and safety before training, and I agree to the Health Disclaimer and Waiver in the{' '}
+                  <Link to="/terms" className="text-primary underline hover:text-primary/80 font-medium">
+                    Terms of Service
+                  </Link>
+                  .
+                </span>
+              </label>
             </div>
 
             <div className="flex gap-3 mb-8 mt-4">
