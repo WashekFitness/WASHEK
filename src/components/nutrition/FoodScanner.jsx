@@ -139,7 +139,7 @@ function buildMemoryContext() {
    */
   const recent =
     entries.slice(
-      -20
+      -8
     );
 
   const lines =
@@ -514,6 +514,101 @@ function readFileAsDataUrl(file) {
   });
 }
 
+async function detectBarcodeValueFromFile(file) {
+  try {
+    if (
+      typeof window === 'undefined' ||
+      typeof window.BarcodeDetector !== 'function' ||
+      typeof window.createImageBitmap !== 'function'
+    ) {
+      return null;
+    }
+    const detector = new window.BarcodeDetector({
+      formats: ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128'],
+    });
+    const bitmap = await window.createImageBitmap(file);
+    try {
+      const detected = await Promise.race([
+        detector.detect(bitmap),
+        new Promise((resolve) => setTimeout(() => resolve([]), 450)),
+      ]);
+      if (Array.isArray(detected) && detected.length > 0) {
+        const raw = String(detected[0]?.rawValue || '').replace(/\D/g, '');
+        if (/^\d{8,14}$/.test(raw)) {
+          return raw;
+        }
+      }
+    } finally {
+      if (typeof bitmap.close === 'function') {
+        bitmap.close();
+      }
+    }
+  } catch {
+    // Browser lacks BarcodeDetector or barcode unreadable — gracefully fall back to Vision
+  }
+  return null;
+}
+
+async function lookupOpenFoodFactsBarcode(barcode) {
+  const cleanCode = String(barcode || '').replace(/\D/g, '');
+  if (!/^\d{8,14}$/.test(cleanCode)) return null;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2200);
+  try {
+    const res = await fetch(
+      `https://world.openfoodfacts.org/api/v2/product/${encodeURIComponent(cleanCode)}.json?fields=product_name,brands,serving_size,nutriments`,
+      { signal: controller.signal }
+    );
+    clearTimeout(timer);
+    if (!res.ok) return null;
+    const data = await res.json().catch(() => null);
+    if (!data || data.status !== 1 || !data.product) return null;
+
+    const p = data.product;
+    const n = p.nutriments || {};
+    const hasServingData =
+      Number.isFinite(Number(n['energy-kcal_serving'])) &&
+      (Number.isFinite(Number(n.proteins_serving)) ||
+        Number.isFinite(Number(n.carbohydrates_serving)) ||
+        Number.isFinite(Number(n.fat_serving)));
+
+    if (!hasServingData) {
+      return null;
+    }
+
+    const calories = Math.round(numberOrZero(n['energy-kcal_serving']));
+    const protein_g = Number(numberOrZero(n.proteins_serving).toFixed(1));
+    const carbs_g = Number(numberOrZero(n.carbohydrates_serving).toFixed(1));
+    const fat_g = Number(numberOrZero(n.fat_serving).toFixed(1));
+
+    if (calories <= 0 && protein_g <= 0 && carbs_g <= 0 && fat_g <= 0) {
+      return null;
+    }
+
+    const rawName = String(p.product_name || '').trim();
+    const rawBrand = String(p.brands || '').split(',')[0].trim();
+    if (!rawName) return null;
+
+    const food_name =
+      rawBrand && !rawName.toLowerCase().includes(rawBrand.toLowerCase())
+        ? `${rawBrand} ${rawName}`
+        : rawName;
+
+    return {
+      food_name,
+      serving_size: String(p.serving_size || '1 serving').trim(),
+      calories,
+      protein_g,
+      carbs_g,
+      fat_g,
+    };
+  } catch {
+    clearTimeout(timer);
+    return null;
+  }
+}
+
 /*
  * ============================================================
  * PROMPTS
@@ -791,9 +886,9 @@ export default function FoodScanner({
         }
 
 
-        // Compress in-browser for instant AI analysis; never persist food photos to Supabase Storage
+        // Compress in-browser for fast AI vision while preserving portion & ingredient detail
         const imageUrl =
-          (await compressImageForAI(file, 1280, 0.82)) ||
+          (await compressImageForAI(file, 896, 0.78)) ||
           (await readFileAsDataUrl(file));
 
         if (!imageUrl) {
@@ -1035,18 +1130,36 @@ export default function FoodScanner({
         }
 
 
-        // Compress in-browser for instant label analysis; never persist package photos to Supabase Storage
-        const imageUrl =
-          (await compressImageForAI(file, 1400, 0.85)) ||
-          (await readFileAsDataUrl(file));
+        // Run instant native barcode scan + image compression in parallel;
+        // if manufacturer data is found in OpenFoodFacts, skip the AI round-trip entirely.
+        const [detectedBarcode, imageUrl] = await Promise.all([
+          detectBarcodeValueFromFile(file),
+          compressImageForAI(file, 1152, 0.82).then((res) => res || readFileAsDataUrl(file)),
+        ]);
 
         if (!imageUrl) {
           throw new Error('The package photo could not be prepared.');
         }
 
+        if (detectedBarcode) {
+          const directFood = await lookupOpenFoodFactsBarcode(detectedBarcode);
+          if (directFood) {
+            saveFoodMemory([directFood]);
+            setPendingFoods({
+              foods: [
+                {
+                  ...directFood,
+                  meal_type: defaultMealType || 'breakfast',
+                },
+              ],
+              imageUrl,
+            });
+            return;
+          }
+        }
+
         /*
-         * Same fix here:
-         * no structured-output schema.
+         * Fallback to Vision Nutrition Facts reading when no readable barcode match exists.
          */
 
         let rawResult =

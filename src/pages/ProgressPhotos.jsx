@@ -386,6 +386,45 @@ async function compressImageFile(file, maxDimension = 1600, quality = 0.86) {
   });
 }
 
+async function compactDataUrlForAI(dataUrl, maxDimension = 960, quality = 0.82) {
+  if (typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) {
+    return dataUrl;
+  }
+  return new Promise((resolve) => {
+    try {
+      const img = new Image();
+      img.onload = () => {
+        let { width, height } = img;
+        if (width <= maxDimension && height <= maxDimension) {
+          resolve(dataUrl);
+          return;
+        }
+        if (width > height) {
+          height = Math.round((height * maxDimension) / width);
+          width = maxDimension;
+        } else {
+          width = Math.round((width * maxDimension) / height);
+          height = maxDimension;
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, width);
+        canvas.height = Math.max(1, height);
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(dataUrl);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        resolve(canvas.toDataURL('image/jpeg', quality));
+      };
+      img.onerror = () => resolve(dataUrl);
+      img.src = dataUrl;
+    } catch {
+      resolve(dataUrl);
+    }
+  });
+}
+
 /* ==========================================================
    PAGE
    ========================================================== */
@@ -1688,6 +1727,10 @@ insights must contain personalized coaching analysis.
             reader.onerror = () => reject(new Error('Could not read photo data for analysis.'));
             reader.readAsDataURL(imgBlob);
           });
+        }
+
+        if (photoUrl.startsWith('data:image/')) {
+          photoUrl = await compactDataUrlForAI(photoUrl, 960, 0.82);
         }
 
         let rawResult =

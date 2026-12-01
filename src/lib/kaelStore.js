@@ -1318,6 +1318,7 @@ export const kaelStore = {
             user: snapshotUser,
             settings,
             timeZone: effectiveTz,
+            queryHint: trimmed,
           });
           if (ctx?.summaryText) {
             freshContextText = ctx.summaryText;

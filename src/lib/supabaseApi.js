@@ -2295,43 +2295,22 @@ async function deleteFile(value) {
  * ------------------------------------------------------------
  */
 
-async function streamAI({
-  prompt,
-  file_urls = [],
-  model = null,
-  response_json_schema = null,
-  schema = null,
-  type = 'general',
-  plan = 'free',
-  onChunk = null,
-} = {}) {
-  try {
-    await requireUser();
-  } catch (_authErr) {
-    // Non-blocking
-  }
-
-  const normalizedFileUrls = Array.isArray(file_urls)
-    ? file_urls.map((value) => {
-        const path = getStoragePath(value);
-        return path || value;
-      })
-    : [];
-
-  let currentUserId = lastMeResult?.id || null;
-  let currentUserEmail = lastMeResult?.email || null;
-  const streamTz = getUserTimeZone(lastMeResult);
-  let currentUsed = getCachedMessageStats(lastMeResult, lastMeResult?.subscription_plan || plan, streamTz).used;
+async function resolveFastAiSession({ plan = 'free', user_id = null, email = null } = {}) {
+  let currentUserId = user_id || lastMeResult?.id || null;
+  let currentUserEmail = email || lastMeResult?.email || null;
+  const tz = getUserTimeZone(lastMeResult);
+  let currentUsed = getCachedMessageStats(lastMeResult, lastMeResult?.subscription_plan || plan, tz).used;
   let storedToken = null;
+
   try {
     const rawUser = typeof localStorage !== 'undefined' ? localStorage.getItem('washek_user') : null;
     if (rawUser) {
       const parsedUser = JSON.parse(rawUser);
-      currentUserId = parsedUser?.id || currentUserId;
-      currentUserEmail = parsedUser?.email || currentUserEmail;
+      currentUserId = currentUserId || parsedUser?.id || null;
+      currentUserEmail = currentUserEmail || parsedUser?.email || null;
       currentUsed = Math.max(
         currentUsed,
-        getCachedMessageStats(parsedUser, parsedUser?.subscription_plan || plan, streamTz).used
+        getCachedMessageStats(parsedUser, parsedUser?.subscription_plan || plan, tz).used
       );
     }
     storedToken = typeof localStorage !== 'undefined' ? localStorage.getItem('washek_auth_token') || null : null;
@@ -2346,34 +2325,58 @@ async function streamAI({
         if (decoded.includes('@')) currentUserEmail = decoded;
       }
     }
-  } catch (_userErr) {
-    // Ignore
+  } catch {
+    // Ignore storage read error
   }
 
   let authToken = null;
   let sessionUser = null;
   const isStoredVaultToken = Boolean(storedToken && isVaultTokenString(storedToken));
+
   if (!isStoredVaultToken) {
+    // Fast synchronous read of native Supabase storage token before falling back to async getSession
     try {
-      const { data: sessionData } = await supabase.auth.getSession();
-      const sUser = sessionData?.session?.user || null;
-      const sEmail = sUser?.email ? String(sUser.email).toLowerCase().trim() : '';
+      const nativeSess = typeof readNativeSupabaseStorageSession === 'function'
+        ? readNativeSupabaseStorageSession()
+        : null;
+      const nUser = nativeSess?.user || null;
+      const nEmail = nUser?.email ? String(nUser.email).toLowerCase().trim() : '';
       const targetEmail = currentUserEmail ? String(currentUserEmail).toLowerCase().trim() : '';
-      if (!targetEmail || !sEmail || sEmail === targetEmail) {
-        authToken = sessionData?.session?.access_token || null;
-        sessionUser = sUser;
-        if (!authToken) {
-          const { data: refreshed } = await supabase.auth.refreshSession();
-          const rUser = refreshed?.session?.user || null;
-          const rEmail = rUser?.email ? String(rUser.email).toLowerCase().trim() : '';
-          if (!targetEmail || !rEmail || rEmail === targetEmail) {
-            authToken = refreshed?.session?.access_token || null;
-            sessionUser = rUser || sessionUser;
+      const expiresAtMs = Number(nativeSess?.expires_at || 0) * 1000;
+      const isFresh = !expiresAtMs || expiresAtMs - Date.now() > 30000;
+      if (nativeSess?.access_token && isFresh && (!targetEmail || !nEmail || nEmail === targetEmail)) {
+        authToken = nativeSess.access_token;
+        sessionUser = nUser;
+      }
+    } catch {
+      // Ignore native session parse error
+    }
+
+    if (!authToken) {
+      try {
+        if (!storedToken && !currentUserEmail) {
+          await requireUser().catch(() => null);
+        }
+        const { data: sessionData } = await supabase.auth.getSession();
+        const sUser = sessionData?.session?.user || null;
+        const sEmail = sUser?.email ? String(sUser.email).toLowerCase().trim() : '';
+        const targetEmail = currentUserEmail ? String(currentUserEmail).toLowerCase().trim() : '';
+        if (!targetEmail || !sEmail || sEmail === targetEmail) {
+          authToken = sessionData?.session?.access_token || null;
+          sessionUser = sUser;
+          if (!authToken) {
+            const { data: refreshed } = await supabase.auth.refreshSession();
+            const rUser = refreshed?.session?.user || null;
+            const rEmail = rUser?.email ? String(rUser.email).toLowerCase().trim() : '';
+            if (!targetEmail || !rEmail || rEmail === targetEmail) {
+              authToken = refreshed?.session?.access_token || null;
+              sessionUser = rUser || sessionUser;
+            }
           }
         }
+      } catch {
+        // Ignore
       }
-    } catch (_tokenErr) {
-      // Ignore
     }
   }
 
@@ -2383,6 +2386,33 @@ async function streamAI({
 
   currentUserId = currentUserId || sessionUser?.id || null;
   currentUserEmail = currentUserEmail || sessionUser?.email || null;
+
+  return { authToken, currentUserId, currentUserEmail, currentUsed };
+}
+
+async function streamAI({
+  prompt,
+  file_urls = [],
+  model = null,
+  response_json_schema = null,
+  schema = null,
+  type = 'general',
+  plan = 'free',
+  onChunk = null,
+} = {}) {
+  const normalizedFileUrls = Array.isArray(file_urls)
+    ? file_urls.map((value) => {
+        const path = getStoragePath(value);
+        return path || value;
+      })
+    : [];
+
+  const {
+    authToken,
+    currentUserId,
+    currentUserEmail,
+    currentUsed,
+  } = await resolveFastAiSession({ plan });
 
   const userTz = getUserTimeZone();
   const headers = {
@@ -2627,12 +2657,6 @@ async function invokeAI({
     });
   }
 
-  try {
-    await requireUser();
-  } catch (_authErr) {
-    // Non-blocking in development / preview modes
-  }
-
   const normalizedFileUrls = Array.isArray(file_urls)
     ? file_urls.map((value) => {
         const path = getStoragePath(value);
@@ -2640,74 +2664,15 @@ async function invokeAI({
       })
     : [];
 
-  let currentUserId = user_id || lastMeResult?.id || null;
-  let currentUserEmail = email || lastMeResult?.email || null;
-  const invokeTz = getUserTimeZone(lastMeResult);
-  let currentUsed = getCachedMessageStats(lastMeResult, lastMeResult?.subscription_plan || plan, invokeTz).used;
-  let storedToken = null;
-  try {
-    const rawUser = typeof localStorage !== 'undefined' ? localStorage.getItem('washek_user') : null;
-    if (rawUser) {
-      const parsedUser = JSON.parse(rawUser);
-      currentUserId = currentUserId || parsedUser?.id || null;
-      currentUserEmail = currentUserEmail || parsedUser?.email || null;
-      currentUsed = Math.max(
-        currentUsed,
-        getCachedMessageStats(parsedUser, parsedUser?.subscription_plan || plan, invokeTz).used
-      );
-    }
-    storedToken = typeof localStorage !== 'undefined' ? localStorage.getItem('washek_auth_token') || null : null;
-    if (!currentUserEmail && storedToken && isVaultTokenString(storedToken)) {
-      const parts = storedToken.split('_');
-      const b64Part =
-        parts.length >= 4 && /^\d+$/.test(parts[2])
-          ? parts.slice(3).join('_')
-          : parts.slice(2).join('_');
-      if (b64Part) {
-        const decoded = atob(b64Part).toLowerCase().trim();
-        if (decoded.includes('@')) currentUserEmail = decoded;
-      }
-    }
-  } catch (_userErr) {
-    // LocalStorage read fallback
-  }
-
-  // Get active session token for backend authorization & quota claiming
-  let authToken = null;
-  let sessionUser = null;
-  const isStoredVaultToken = Boolean(storedToken && isVaultTokenString(storedToken));
-  if (!isStoredVaultToken) {
-    try {
-      const { data: sessionData } = await supabase.auth.getSession();
-      const sUser = sessionData?.session?.user || null;
-      const sEmail = sUser?.email ? String(sUser.email).toLowerCase().trim() : '';
-      const targetEmail = currentUserEmail ? String(currentUserEmail).toLowerCase().trim() : '';
-      if (!targetEmail || !sEmail || sEmail === targetEmail) {
-        authToken = sessionData?.session?.access_token || null;
-        sessionUser = sUser;
-        if (!authToken) {
-          const { data: refreshed } = await supabase.auth.refreshSession();
-          const rUser = refreshed?.session?.user || null;
-          const rEmail = rUser?.email ? String(rUser.email).toLowerCase().trim() : '';
-          if (!targetEmail || !rEmail || rEmail === targetEmail) {
-            authToken = refreshed?.session?.access_token || null;
-            sessionUser = rUser || sessionUser;
-          }
-        }
-      }
-    } catch (tokenErr) {
-      console.warn('[invokeAI] Failed to get session token:', tokenErr);
-    }
-  }
-
-  if (!authToken && storedToken) {
-    authToken = storedToken;
-  }
+  const {
+    authToken,
+    currentUserId,
+    currentUserEmail,
+    currentUsed,
+  } = await resolveFastAiSession({ plan, user_id, email });
 
   // Primary: Google Gemini Server Backend
   try {
-    currentUserId = currentUserId || sessionUser?.id || null;
-    currentUserEmail = currentUserEmail || sessionUser?.email || null;
 
     const userTz = getUserTimeZone();
     const headers = {

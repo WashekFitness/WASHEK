@@ -409,7 +409,7 @@ async function extractVideoFrames(
       candidateSamples,
       category,
       windowDuration,
-      14 // Optimal keyframe target for speed + full rep phase visibility
+      category === 'hold' ? 6 : 9
     );
 
     // Selected sample index set for quick lookup
@@ -464,19 +464,13 @@ async function extractVideoFrames(
       ctx.restore();
 
       // Encode JPEG ONLY for prioritized keyframes
-      const dataUrl = canvas.toDataURL('image/jpeg', 0.75);
-      const blob = await canvasToBlob(canvas);
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.74);
 
       frames.push({
         index: k + 1,
         timestamp,
         phase,
         dataUrl,
-        file: new File(
-          [blob],
-          `form-frame-${String(k + 1).padStart(2, '0')}.jpg`,
-          { type: 'image/jpeg' }
-        ),
       });
     }
 
@@ -556,39 +550,6 @@ function seekVideo(
         cleanup();
         resolve();
       }
-    }
-  );
-}
-
-
-/**
- * Convert canvas to a reasonably compressed JPEG.
- */
-function canvasToBlob(
-  canvas
-) {
-  return new Promise(
-    (
-      resolve,
-      reject
-    ) => {
-      canvas.toBlob(
-        (blob) => {
-          if (!blob) {
-            reject(
-              new Error(
-                'A video frame could not be converted to an image.'
-              )
-            );
-
-            return;
-          }
-
-          resolve(blob);
-        },
-        'image/jpeg',
-        0.78
-      );
     }
   );
 }

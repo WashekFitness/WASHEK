@@ -289,7 +289,7 @@ function formatExerciseLine(ex, idx) {
   return `  - ${parts.join(' | ')}`;
 }
 
-export async function fetchKaelAppContext({ user, settings, timeZone }) {
+export async function fetchKaelAppContext({ user, settings, timeZone, queryHint = '' }) {
   let effectiveUser = user || null;
   if (!effectiveUser && typeof localStorage !== 'undefined') {
     try {
@@ -720,31 +720,41 @@ export async function fetchKaelAppContext({ user, settings, timeZone }) {
     );
   }
 
-  lines.push('');
-  lines.push('--- WASHEK ABOUT, CONTACT, TERMS & PRIVACY KNOWLEDGE (/about, /contact, /terms, /privacy) ---');
-  lines.push(
-    'About WASHEK (/about): Founded by competitive calisthenics athlete Adrian Washek to make scientific personal coaching accessible without high trainer fees. ' +
-      'Built on 5 Core Pillars: (1) Adaptive 12-Week Periodization (Calisthenics, Weighted Calisthenics, Traditional Weights, Hybrid — progressive overload & smart deloads matched to strength/equipment); ' +
-      '(2) Coach Kael (24/7 context-aware athletic mentor); (3) Form Lab (/formlab, Elite — computer-vision rep counting, hold timing, joint angle evaluation & corrective drills); ' +
-      '(4) Nutrition & Macro Fueling (photo food scan, barcode scan, dynamic calorie/macro targets); (5) Strength Baselines & Physique Tracking (benchmarks, weight logs, private progress photos). ' +
-      'Built for beginners, calisthenics athletes, gym lifters/bodybuilders, and hybrid athletes.'
-  );
-  lines.push(
-    'Contact & Support (/contact): Users can message the WASHEK team anytime via the in-app Contact Us form (/contact) or by emailing washekfitness@gmail.com directly for questions, feedback, bug reports, billing help, or partnerships.'
-  );
-  lines.push(
-    'Terms of Service (/terms — Updated Nov 2026): ' +
-      'Health/Medical Disclaimer: Educational & athletic guidance only — WASHEK, Coach Kael, and Form Lab are not licensed doctors/PTs/dietitians; consult a physician before intense training and stop on sharp pain/dizziness/chest tightness. ' +
-      'Plans & Quotas: Free (100 Kael msgs/mo), Progress (300/mo), Performance (800/mo), Elite (2,000/mo); quotas reset on the 1st of each calendar month in the user timezone. ' +
-      'Free Trial & Billing: Eligible first-time paid subscribers get a 7-day free trial ($0 today) via Stripe before monthly billing starts (1 trial per athlete). Users can cancel anytime in Athlete Profile — cancelling stops future charges, ends paid tier access immediately, and returns to Free; cancel an active plan first before subscribing to another tier to prevent double billing. Started billing cycles are non-refundable except where mandated by law. ' +
-      'AI & Estimations: Kael guidance, Form Lab scores, progress photo body-fat estimates, and food/barcode nutrition estimates are probabilistic approximations (check packaging for allergens; verify safe loads/form yourself; Kael asks permission before modifying logs unless explicitly told).'
-  );
-  lines.push(
-    'Privacy Policy (/privacy — Updated Nov 2026): ' +
-      'Data Collected: Account/profile & timezone/unit/language prefs, workout programs/logs/maxes/rest days/check-ins, nutrition/meal presets/weight history, voluntary Form Lab videos & progress photos, Coach Kael chat threads, Contact submissions, and Stripe subscription status metadata (WASHEK never receives or stores raw card numbers or CVVs). ' +
-      'Processors & Privacy: Stored in Supabase with strict Row-Level Security (RLS) so only your authenticated account accesses your data; payments via Stripe; AI inference routed over encrypted server endpoints. Private photos, videos, chats, and logs are NEVER sold, NEVER made public, and NEVER used to train public models. ' +
-      'PWA Offline Cache & Rights: Active program/logs/nutrition/Kael threads cache locally for offline PWA speed and clear on logout/deletion. Users can edit data anytime or permanently delete their account and associated data/subscription via Settings → Delete Account, /contact, or emailing washekfitness@gmail.com.'
-  );
+  const needsPolicyOrCompanyContext =
+    /\b(about|founder|adrian|contact|support|email|help|term|terms|privacy|policy|refund|cancel|billing|trial|legal|quota|limit|subscription|price|pricing|data|delete)\b/i.test(
+      String(queryHint || '')
+    );
+
+  if (needsPolicyOrCompanyContext) {
+    lines.push('');
+    lines.push('--- WASHEK ABOUT, CONTACT, TERMS & PRIVACY KNOWLEDGE (/about, /contact, /terms, /privacy) ---');
+    lines.push(
+      'About WASHEK (/about): Founded by competitive calisthenics athlete Adrian Washek to make scientific personal coaching accessible without high trainer fees. ' +
+        'Built on 5 Core Pillars: (1) Adaptive 12-Week Periodization (Calisthenics, Weighted Calisthenics, Traditional Weights, Hybrid — progressive overload & smart deloads matched to strength/equipment); ' +
+        '(2) Coach Kael (24/7 context-aware athletic mentor); (3) Form Lab (/formlab, Elite — computer-vision rep counting, hold timing, joint angle evaluation & corrective drills); ' +
+        '(4) Nutrition & Macro Fueling (photo food scan, barcode scan, dynamic calorie/macro targets); (5) Strength Baselines & Physique Tracking (benchmarks, weight logs, private progress photos). ' +
+        'Built for beginners, calisthenics athletes, gym lifters/bodybuilders, and hybrid athletes.'
+    );
+    lines.push(
+      'Contact & Support (/contact): Users can message the WASHEK team anytime via the in-app Contact Us form (/contact) or by emailing washekfitness@gmail.com directly for questions, feedback, bug reports, billing help, or partnerships.'
+    );
+    lines.push(
+      'Terms of Service (/terms — Updated Nov 2026): ' +
+        'Health/Medical Disclaimer: Educational & athletic guidance only — WASHEK, Coach Kael, and Form Lab are not licensed doctors/PTs/dietitians; consult a physician before intense training and stop on sharp pain/dizziness/chest tightness. ' +
+        'Plans & Quotas: Free (100 Kael msgs/mo), Progress (300/mo), Performance (800/mo), Elite (2,000/mo); quotas reset on the 1st of each calendar month in the user timezone. ' +
+        'Free Trial & Billing: Eligible first-time paid subscribers get a 7-day free trial ($0 today) via Stripe before monthly billing starts (1 trial per athlete). Users can cancel anytime in Athlete Profile — cancelling stops future charges, ends paid tier access immediately, and returns to Free; cancel an active plan first before subscribing to another tier to prevent double billing. Started billing cycles are non-refundable except where mandated by law. ' +
+        'AI & Estimations: Kael guidance, Form Lab scores, progress photo body-fat estimates, and food/barcode nutrition estimates are probabilistic approximations (check packaging for allergens; verify safe loads/form yourself; Kael asks permission before modifying logs unless explicitly told).'
+    );
+    lines.push(
+      'Privacy Policy (/privacy — Updated Nov 2026): ' +
+        'Data Collected: Account/profile & timezone/unit/language prefs, workout programs/logs/maxes/rest days/check-ins, nutrition/meal presets/weight history, voluntary Form Lab videos & progress photos, Coach Kael chat threads, Contact submissions, and Stripe subscription status metadata (WASHEK never receives or stores raw card numbers or CVVs). ' +
+        'Processors & Privacy: Stored in Supabase with strict Row-Level Security (RLS) so only your authenticated account accesses your data; payments via Stripe; AI inference routed over encrypted server endpoints. Private photos, videos, chats, and logs are NEVER sold, NEVER made public, and NEVER used to train public models. ' +
+        'PWA Offline Cache & Rights: Active program/logs/nutrition/Kael threads cache locally for offline PWA speed and clear on logout/deletion. Users can edit data anytime or permanently delete their account and associated data/subscription via Settings → Delete Account, /contact, or emailing washekfitness@gmail.com.'
+    );
+  } else {
+    lines.push('');
+    lines.push('Support & Policies: /about, /contact (washekfitness@gmail.com), /terms, /privacy');
+  }
 
   lines.push('');
   lines.push('--- APP NAVIGATION & ACTION CAPABILITIES ---');

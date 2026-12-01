@@ -6127,11 +6127,31 @@ app.post('/api/ai-generate', async (req, res) => {
       config.systemInstruction = String(config.systemInstruction || '') + langMandate;
     }
 
-    // Fast, reliable Google Gemini models (flash-lite primary for sub-second-to-few-second latency, hydrogen fallback when daily quota available)
-    const activeModels =
-      Date.now() < hydrogenDailyExhaustedUntil
-        ? ['gemini-3.1-flash-lite']
-        : ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'];
+    // Hybrid task-aware model routing:
+    // - Vision & 12-week program architecture prioritize gemini-4-hydrogen (ThinkingLevel.LOW) with seamless flash-lite fallback
+    // - Fast coaching chat, live adjustments, and lightweight updates prioritize gemini-3.1-flash-lite (ThinkingLevel.MINIMAL)
+    const VISION_OR_DESIGN_TYPES = new Set([
+      'food_scan',
+      'food_barcode',
+      'form_analysis',
+      'progress_photo',
+      'microcycle',
+      'structure',
+    ]);
+    const preferHydrogen = VISION_OR_DESIGN_TYPES.has(String(type || ''));
+    const hydrogenAvailable = Date.now() >= hydrogenDailyExhaustedUntil;
+    const activeModels = preferHydrogen
+      ? (hydrogenAvailable
+          ? ['gemini-4-hydrogen', 'gemini-3.1-flash-lite']
+          : ['gemini-3.1-flash-lite'])
+      : (hydrogenAvailable
+          ? ['gemini-3.1-flash-lite', 'gemini-4-hydrogen']
+          : ['gemini-3.1-flash-lite']);
+
+    if (['food_scan', 'food_barcode', 'progress_photo'].includes(String(type || ''))) {
+      config.maxOutputTokens = 1024;
+    }
+
     let lastError: any = null;
     const modelErrors: string[] = [];
     let response: any = null;
@@ -6219,18 +6239,15 @@ app.post('/api/ai-generate', async (req, res) => {
     const primaryTimeoutMs =
       type === 'form_analysis'
         ? 35000
-        : type === 'microcycle'
-          ? 18000
+        : type === 'microcycle' || type === 'structure'
+          ? 20000
           : ['weekly_update', 'food_scan', 'food_barcode', 'progress_photo'].includes(type)
-            ? 14000
+            ? 15000
             : 10000;
 
     let sawTransient = false;
     for (const currentModel of activeModels) {
-      const timeoutMs =
-        currentModel === 'gemini-3.1-flash-lite'
-          ? primaryTimeoutMs
-          : 10000;
+      const timeoutMs = primaryTimeoutMs;
       try {
         response = await runModelOnce(currentModel, timeoutMs);
         successfulModel = currentModel;
@@ -6246,13 +6263,13 @@ app.post('/api/ai-generate', async (req, res) => {
         ) {
           hydrogenDailyExhaustedUntil = Date.now() + 10 * 60 * 1000;
         }
-        if (currentModel === 'gemini-3.1-flash-lite' && isTransientUpstreamError(errMsg)) {
+        if (isTransientUpstreamError(errMsg)) {
           sawTransient = true;
         }
       }
     }
 
-    // Up to 3 staggered retries on primary model if transient 503/timeout/abort errors occur;
+    // Up to 3 staggered retries on fast fallback model if transient 503/timeout/abort errors occur;
     // when responseSchema constrained decoding is slow/congested, drop responseSchema while keeping JSON MIME
     if (!response && sawTransient) {
       for (const [retryIdx, delayMs] of [600, 1500, 2500].entries()) {
@@ -6363,7 +6380,6 @@ app.post('/api/ai-generate', async (req, res) => {
       success: false,
       error: error?.message || 'Google Gemini AI generation failed.',
       provider: 'Google Gemini',
-      model: 'gemini-3.1-flash-lite',
     });
   }
 });
@@ -6579,10 +6595,23 @@ app.post('/api/ai-stream', async (req, res) => {
       config.systemInstruction = String(config.systemInstruction || '') + streamLangMandate;
     }
 
-    const modelsToTry =
-      Date.now() < hydrogenDailyExhaustedUntil
-        ? ['gemini-3.1-flash-lite']
-        : ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'];
+    const STREAM_HYDROGEN_PRIMARY_TYPES = new Set([
+      'food_scan',
+      'food_barcode',
+      'form_analysis',
+      'progress_photo',
+      'microcycle',
+      'structure',
+    ]);
+    const preferHydrogenStream = STREAM_HYDROGEN_PRIMARY_TYPES.has(String(type || ''));
+    const streamHydrogenAvailable = Date.now() >= hydrogenDailyExhaustedUntil;
+    const modelsToTry = preferHydrogenStream
+      ? (streamHydrogenAvailable
+          ? ['gemini-4-hydrogen', 'gemini-3.1-flash-lite']
+          : ['gemini-3.1-flash-lite'])
+      : (streamHydrogenAvailable
+          ? ['gemini-3.1-flash-lite', 'gemini-4-hydrogen']
+          : ['gemini-3.1-flash-lite']);
 
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -6634,7 +6663,7 @@ app.post('/api/ai-stream', async (req, res) => {
     let lastError: any = null;
 
     for (const currentModel of modelsToTry) {
-      const timeoutMs = currentModel === 'gemini-3.1-flash-lite' ? 14000 : 10000;
+      const timeoutMs = 14000;
       const { callConfig, clear } = buildStreamCallConfig(currentModel, timeoutMs);
       try {
         streamResponse = await ai.models.generateContentStream({
@@ -6682,12 +6711,15 @@ app.post('/api/ai-stream', async (req, res) => {
     // Unary fallback if streaming yielded empty output or stalled
     if (!fullOutput) {
       console.warn('[Gemini Stream] Stream output empty or failed, running reliable unary fallback...');
-      const unaryModels =
-        Date.now() < hydrogenDailyExhaustedUntil
-          ? ['gemini-3.1-flash-lite']
-          : ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'];
+      const unaryModels = preferHydrogenStream
+        ? (Date.now() < hydrogenDailyExhaustedUntil
+            ? ['gemini-3.1-flash-lite']
+            : ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'])
+        : (Date.now() < hydrogenDailyExhaustedUntil
+            ? ['gemini-3.1-flash-lite']
+            : ['gemini-3.1-flash-lite', 'gemini-4-hydrogen']);
       for (const fallbackModel of unaryModels) {
-        const timeoutMs = fallbackModel === 'gemini-3.1-flash-lite' ? 14000 : 10000;
+        const timeoutMs = 14000;
         const { callConfig, clear } = buildStreamCallConfig(fallbackModel, timeoutMs);
         try {
           const unaryRes = await ai.models.generateContent({
