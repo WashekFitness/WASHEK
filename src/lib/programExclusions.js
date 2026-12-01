@@ -4,6 +4,7 @@ import {
   parseOnboardingPreferences,
   resolveWorkoutDays,
   analyzeScheduleFatigue,
+  computeSessionVolumeTarget,
 } from './workoutSchedule.js';
 
 /**
@@ -323,13 +324,62 @@ export function isDangerousOrGimmickExercise(name = '') {
   return dangerousKeywords.some((kw) => lower.includes(kw));
 }
 
-function isExerciseUnsafeForAthlete(name = '', exclusions = {}, prefs = {}) {
+export function isOutOfDisciplineExercise(name = '', trainingType = '', eq = {}) {
+  if (!name || !trainingType) return false;
+  const lower = String(name).toLowerCase();
+
+  if (trainingType === 'calisthenics') {
+    if (
+      /\bweighted\b.*\b(?:pull[\s-]?up|chin[\s-]?up|dip|dips|push[\s-]?up|row|pistol|squat|muscle[\s-]?up|carry)\b/.test(
+        lower
+      )
+    ) {
+      return true;
+    }
+
+    const isExplicitBodyweightVariant =
+      /\b(?:bodyweight|ring|rings|nordic|inverted|pelican|sliding|plank|wall|copenhagen)\b/.test(
+        lower
+      ) && !/\b(?:barbell|dumbbell|kettlebell|cable|machine|smith|pulldown|leg\s+press)\b/.test(lower);
+    if (isExplicitBodyweightVariant) return false;
+
+    return /\b(?:barbell|dumbbell|kettlebell|smith\s+machine|cable|pec\s+deck|lat\s+pulldown|pulldown|leg\s+press|leg\s+extension|leg\s+curl|bench\s+press|shoulder\s+press|military\s+press|arnold\s+press|overhead\s+press|pendlay|preacher\s+curl|hammer\s+curl|bicep\s+curl|skullcrusher|pushdown|face\s+pull|goblet\s+squat|hip\s+thrust|back\s+squat|front\s+squat|hack\s+squat|sissy\s+squat|romanian\s+deadlift|deadlift|\brdl\b|lateral\s+raise|front\s+raise|farmer\s+carry|suitcase\s+carry)\b/.test(
+      lower
+    );
+  }
+
+  if (trainingType === 'weighted_calisthenics') {
+    const isWeightedCal =
+      /\bweighted\b.*\b(?:pull[\s-]?up|chin[\s-]?up|dip|dips|push[\s-]?up|inverted\s+row|row|muscle[\s-]?up|pistol|split\s+squat|lunge|ring)\b/.test(
+        lower
+      );
+    if (isWeightedCal && !/\b(?:machine|cable|smith|pendlay|barbell\s+bent[\s-]?over)\b/.test(lower)) {
+      return false;
+    }
+
+    return /\b(?:bench\s+press|pec\s+deck|cable|machine|smith\s+machine|lat\s+pulldown|pulldown|leg\s+press|leg\s+extension|seated.*leg\s+curl|lying.*leg\s+curl|seated\s+hamstring|pendlay|barbell\s+bent[\s-]?over\s+row|barbell\s+(?:back\s+|front\s+)?squat|hack\s+squat|goblet\s+squat|kettlebell|chest[\s-]?supported\s+dumbbell|dumbbell\s+(?:bench|incline|shoulder|lateral|bicep|hammer|row|rdl|lunge|step[\s-]?up|fly|skullcrusher|pullover|farmer)|arnold\s+press|lateral\s+raise|skullcrusher|pushdown|face\s+pull|preacher\s+curl|hammer\s+curl|romanian\s+deadlift|\brdl\b|hip\s+thrust)\b/.test(
+      lower
+    );
+  }
+
+  if (trainingType === 'weights' && !eq?.bodyweightOnly) {
+    return /\b(?:front\s+lever|back\s+lever|planche|muscle[\s-]?up|handstand|\bhspu\b|human\s+flag|[lv][\s-]*sit|manna|frog\s+stand|pelican\s+curl|dragon\s+flag|ring\s+(?:dip|push[\s-]?up|row|curl|fly|support)|parallel\s+bar\s+dip|straight\s+bar\s+dip|pistol\s+squat|shrimp\s+squat|inverted\s+(?:bodyweight\s+|horizontal\s+)?row|australian\s+pull[\s-]?up|pike\s+push[\s-]?up|weighted\s+(?:strict\s+)?pull[\s-]?up|weighted\s+chin[\s-]?up|weighted\s+(?:ring\s+|deficit\s+)?push[\s-]?up|bodyweight\s+(?:deep\s+squat|ring)|knuckle\s*\/\s*wrist)\b/.test(
+      lower
+    );
+  }
+
+  return false;
+}
+
+export function isExerciseUnsafeForAthlete(name = '', exclusions = {}, prefs = {}) {
   if (!name) return false;
   const lower = String(name).toLowerCase();
   const inj = prefs?.injuries || {};
   const eq = prefs?.equipmentConstraints || {};
+  const trainingType = prefs?.trainingType || '';
 
   if (isDangerousOrGimmickExercise(lower)) return true;
+  if (trainingType && isOutOfDisciplineExercise(lower, trainingType, eq)) return true;
 
   // Explicit exercise / category exclusions
   if (exclusions.noLegs && isLegExercise(lower)) return true;
@@ -576,6 +626,7 @@ export function sanitizeMicrocycleExclusions(microcycle, options = {}) {
   const wantsSkills = hasLearnSkillsGoal(options);
   const isCalisthenics =
     trainingType === 'calisthenics' || trainingType === 'weighted_calisthenics';
+  const disciplinePrefs = { ...prefs, trainingType };
 
   const premierUpperPool = isCalisthenics
     ? PREMIER_UPPER_CALISTHENICS
@@ -585,7 +636,7 @@ export function sanitizeMicrocycleExclusions(microcycle, options = {}) {
   const pickSafeCandidate = (candidates = [], usedNames = new Set()) => {
     for (const candidate of candidates) {
       if (!candidate?.name) continue;
-      if (isExerciseUnsafeForAthlete(candidate.name, exclusions, prefs)) continue;
+      if (isExerciseUnsafeForAthlete(candidate.name, exclusions, disciplinePrefs)) continue;
       const key = candidate.name.toLowerCase();
       if (!usedNames.has(key)) {
         usedNames.add(key);
@@ -598,7 +649,7 @@ export function sanitizeMicrocycleExclusions(microcycle, options = {}) {
   const getNextSafePremierUpper = (usedNames = new Set()) => {
     for (let i = 0; i < premierUpperPool.length; i++) {
       const item = premierUpperPool[(upperPoolIndex + i) % premierUpperPool.length];
-      if (isExerciseUnsafeForAthlete(item.name, exclusions, prefs)) continue;
+      if (isExerciseUnsafeForAthlete(item.name, exclusions, disciplinePrefs)) continue;
       const key = item.name.toLowerCase();
       if (!usedNames.has(key)) {
         upperPoolIndex = (upperPoolIndex + i + 1) % premierUpperPool.length;
@@ -608,7 +659,7 @@ export function sanitizeMicrocycleExclusions(microcycle, options = {}) {
     }
     for (let i = 0; i < premierUpperPool.length; i++) {
       const item = premierUpperPool[(upperPoolIndex + i) % premierUpperPool.length];
-      if (!isExerciseUnsafeForAthlete(item.name, exclusions, prefs)) {
+      if (!isExerciseUnsafeForAthlete(item.name, exclusions, disciplinePrefs)) {
         upperPoolIndex = (upperPoolIndex + i + 1) % premierUpperPool.length;
         return { ...item };
       }
@@ -621,12 +672,13 @@ export function sanitizeMicrocycleExclusions(microcycle, options = {}) {
     const sets = Number(ex?.sets) || 3;
     const eq = prefs.equipmentConstraints;
     const inj = prefs.injuries;
+    const allowWeightsHere = !isCalisthenics && !eq.bodyweightOnly;
     const candidates = [];
 
     // Pattern-aware safe candidates matching original training stimulus
     if (/squat|leg\s+press|lunge|split\s+squat|step-up|calf|jump/.test(lower)) {
       if (!exclusions.noLegs) {
-        if (!inj.lowerBackSensitive && !exclusions.noDeadlifts && !eq.bodyweightOnly) {
+        if (allowWeightsHere && !inj.lowerBackSensitive && !exclusions.noDeadlifts) {
           candidates.push({
             name: eq.noBarbell ? 'Dumbbell Romanian Deadlift (RDL)' : 'Romanian Deadlift (RDL)',
             sets,
@@ -636,15 +688,17 @@ export function sanitizeMicrocycleExclusions(microcycle, options = {}) {
             activation_cue: 'Push hips straight back while keeping lats packed.',
           });
         }
-        candidates.push({
-          name: 'Glute Bridges / Hip Thrusts',
-          sets,
-          reps: '12-15',
-          rest_seconds: 75,
-          notes: 'Safe posterior chain & glute overload with minimal knee/ankle shear.',
-          activation_cue: 'Drive through heels with posterior pelvic tilt.',
-        });
-        if (!eq.noCablesOrMachines && !eq.bodyweightOnly) {
+        if (allowWeightsHere) {
+          candidates.push({
+            name: 'Glute Bridges / Hip Thrusts',
+            sets,
+            reps: '12-15',
+            rest_seconds: 75,
+            notes: 'Safe posterior chain & glute overload with minimal knee/ankle shear.',
+            activation_cue: 'Drive through heels with posterior pelvic tilt.',
+          });
+        }
+        if (allowWeightsHere && !eq.noCablesOrMachines) {
           candidates.push({
             name: 'Seated Hamstring Curls',
             sets,
@@ -652,6 +706,16 @@ export function sanitizeMicrocycleExclusions(microcycle, options = {}) {
             rest_seconds: 75,
             notes: 'Controlled knee flexion isolating hamstrings with zero axial load.',
             activation_cue: 'Control a slow 3s return on every rep.',
+          });
+        }
+        if (isCalisthenics) {
+          candidates.push({
+            name: 'Nordic Hamstring Curl Negatives',
+            sets,
+            reps: '5-6',
+            rest_seconds: 90,
+            notes: 'Bodyweight hamstring resilience with full hip extension.',
+            activation_cue: 'Keep hips extended and lower slowly under control.',
           });
         }
         candidates.push({
@@ -665,7 +729,7 @@ export function sanitizeMicrocycleExclusions(microcycle, options = {}) {
       }
     } else if (/deadlift|rdl\b|good\s+morning|superman|arch\s+body/.test(lower)) {
       candidates.push({
-        name: eq.bodyweightOnly ? 'Prone Y-T-W Scapular Raises' : 'Chest-Supported Dumbbell Row',
+        name: allowWeightsHere ? 'Chest-Supported Dumbbell Row' : 'Inverted Bodyweight Rows',
         sets,
         reps: '10-12',
         rest_seconds: 75,
@@ -674,7 +738,7 @@ export function sanitizeMicrocycleExclusions(microcycle, options = {}) {
       });
       if (!exclusions.noLegs) {
         candidates.push({
-          name: 'Glute Bridges / Hip Thrusts',
+          name: allowWeightsHere ? 'Glute Bridges / Hip Thrusts' : 'Single-Leg Glute Bridges',
           sets,
           reps: '12-15',
           rest_seconds: 75,
@@ -685,7 +749,7 @@ export function sanitizeMicrocycleExclusions(microcycle, options = {}) {
     } else if (/bench\s+press|push[\s-]?up|\bdips?\b|overhead|military|shoulder\s+press|pike\s+push|handstand|hspu|fly/.test(lower)) {
       if (!inj.chestPecSensitive && !inj.wristSensitive && !inj.shoulderSensitive) {
         candidates.push({
-          name: isCalisthenics ? 'Incline Push-ups (Hands Elevated)' : 'Neutral-Grip Dumbbell Floor Press',
+          name: !allowWeightsHere ? 'Incline Push-ups (Hands Elevated)' : 'Neutral-Grip Dumbbell Floor Press',
           sets,
           reps: '8-12',
           rest_seconds: 75,
@@ -693,7 +757,7 @@ export function sanitizeMicrocycleExclusions(microcycle, options = {}) {
           activation_cue: 'Keep elbows tucked at 45 degrees and shoulder blades packed.',
         });
       }
-      if (!inj.shoulderSensitive && !inj.elbowSensitive && !eq.noCablesOrMachines && !eq.bodyweightOnly) {
+      if (allowWeightsHere && !inj.shoulderSensitive && !inj.elbowSensitive && !eq.noCablesOrMachines) {
         candidates.push({
           name: 'Rope Face Pulls with External Rotation',
           sets,
@@ -704,7 +768,7 @@ export function sanitizeMicrocycleExclusions(microcycle, options = {}) {
         });
       }
       candidates.push({
-        name: eq.bodyweightOnly ? 'Prone Y-T-W Scapular Raises' : 'Chest-Supported Dumbbell Row',
+        name: allowWeightsHere ? 'Chest-Supported Dumbbell Row' : 'Inverted Bodyweight Rows',
         sets,
         reps: '10-12',
         rest_seconds: 75,
@@ -712,7 +776,7 @@ export function sanitizeMicrocycleExclusions(microcycle, options = {}) {
         activation_cue: 'Depress shoulder blades away from ears.',
       });
     } else if (/pull[\s-]?up|chin[\s-]?up|\brow\b|pulldown|curl|skullcrusher|triceps/.test(lower)) {
-      if (!inj.lowerBackSensitive && !eq.bodyweightOnly) {
+      if (allowWeightsHere && !inj.lowerBackSensitive) {
         candidates.push({
           name: 'Chest-Supported Dumbbell Row',
           sets,
@@ -723,11 +787,13 @@ export function sanitizeMicrocycleExclusions(microcycle, options = {}) {
         });
       }
       candidates.push({
-        name: eq.bodyweightOnly ? 'Prone Y-T-W Scapular Raises' : 'Neutral-Grip Lat Pulldown',
+        name: allowWeightsHere && !eq.noCablesOrMachines
+          ? 'Neutral-Grip Lat Pulldown'
+          : 'Inverted Australian Pull-ups',
         sets,
         reps: '10-12',
         rest_seconds: 75,
-        notes: 'Smooth vertical/scapular pull respecting joint comfort.',
+        notes: 'Smooth vertical/scapular pull respecting discipline & joint comfort.',
         activation_cue: 'Lead with elbows and depress shoulder blades.',
       });
     }
@@ -829,7 +895,16 @@ export function sanitizeMicrocycleExclusions(microcycle, options = {}) {
     ...options,
     existingDays: microcycle.days,
   });
-  const scheduleFatigue = analyzeScheduleFatigue(resolvedDaysForSchedule);
+  const prefsForSchedule = prefs;
+  const scheduleFatigue = analyzeScheduleFatigue(
+    resolvedDaysForSchedule,
+    prefsForSchedule.sessionMinutes
+  );
+  const volumeTarget = computeSessionVolumeTarget({
+    sessionMinutes: prefsForSchedule.sessionMinutes,
+    level: options.level || options.fitnessLevel || 'intermediate',
+    scheduleFatigue,
+  });
 
   const updatedDays = microcycle.days.map((day) => {
     let dayName = day.day_name || '';
@@ -878,36 +953,40 @@ export function sanitizeMicrocycleExclusions(microcycle, options = {}) {
         /leg|lower\s+body|posterior\s+chain|squat/i.test(workoutType);
 
       if (isLegDay) {
-        dayName = dayName.replace(/lower\s+body|legs?|posterior\s+chain/gi, 'Upper Body & Core');
+        dayName = dayName.replace(
+          /lower\s+body(?:\s*&\s*posterior\s+chain)?|legs?|posterior\s+chain/gi,
+          'Upper Body & Core'
+        );
         workoutType = 'Upper Body Hypertrophy & Core';
       }
     }
 
     const usedDayNames = new Set(
       exercises
-        .filter((ex) => ex?.name && !isExerciseUnsafeForAthlete(ex.name, exclusions, prefs))
+        .filter((ex) => ex?.name && !isExerciseUnsafeForAthlete(ex.name, exclusions, disciplinePrefs))
         .map((ex) => String(ex.name).trim().toLowerCase())
     );
 
-    // 2. Filter out all explicit exclusions, equipment gaps, and injury/pain risks
+    // 2. Filter out all explicit exclusions, discipline mismatches, equipment gaps, and injury/pain risks
     exercises = exercises.map((ex) => {
       const currentName = ex?.name || '';
-      if (isExerciseUnsafeForAthlete(currentName, exclusions, prefs)) {
+      if (isExerciseUnsafeForAthlete(currentName, exclusions, disciplinePrefs)) {
         return buildSafeReplacement(ex, usedDayNames);
       }
       return ex;
     });
 
-    // Cap workout volume cleanly when the user specified a short session budget (e.g. <= 35 mins)
-    // or high-frequency schedule (6-7 days/week) to prevent systemic fatigue / burnout
-    if (prefs.sessionMinutes && prefs.sessionMinutes <= 35 && exercises.length > 3) {
+    // Honor micro/express session caps (<=25m -> 3, <=35m -> 4, <=48m -> 5) OR cap runaway bloat beyond budget
+    if (prefs.sessionMinutes && prefs.sessionMinutes <= 25 && exercises.length > 3) {
       exercises = exercises.slice(0, 3);
-    } else if (prefs.sessionMinutes && prefs.sessionMinutes <= 45 && exercises.length > 4) {
+    } else if (prefs.sessionMinutes && prefs.sessionMinutes <= 35 && exercises.length > 4) {
       exercises = exercises.slice(0, 4);
-    } else if (scheduleFatigue.isEveryDay && exercises.length > 4) {
-      exercises = exercises.slice(0, 4);
-    } else if (scheduleFatigue.isHighFrequency && exercises.length > 5) {
+    } else if (prefs.sessionMinutes && prefs.sessionMinutes <= 48 && exercises.length > 5) {
       exercises = exercises.slice(0, 5);
+    } else if (!isLowCnsDay && exercises.length > volumeTarget.maxExercises + 1) {
+      exercises = exercises.slice(0, volumeTarget.maxExercises + 1);
+    } else if (isLowCnsDay && exercises.length > volumeTarget.recoveryExercises + 1) {
+      exercises = exercises.slice(0, volumeTarget.recoveryExercises + 1);
     }
 
     if (scheduleFatigue.isHighFrequency || isLowCnsDay) {
@@ -954,7 +1033,7 @@ export function sanitizeMicrocycleExclusions(microcycle, options = {}) {
         'Thursday';
 
       const legPool =
-        trainingType === 'weights' && !prefs.equipmentConstraints.bodyweightOnly
+        (trainingType === 'weights' || trainingType === 'hybrid') && !prefs.equipmentConstraints.bodyweightOnly
           ? [
               {
                 name: prefs.equipmentConstraints.noBarbell ? 'Dumbbell Goblet Squat' : 'Barbell Back Squat',
@@ -1009,9 +1088,12 @@ export function sanitizeMicrocycleExclusions(microcycle, options = {}) {
             ]
           : [
               {
-                name: 'Bodyweight Deep Squats / Goblet Squats',
+                name:
+                  trainingType === 'weighted_calisthenics'
+                    ? 'Weighted Pistol Squats (or Elevated Split Squats)'
+                    : 'Bodyweight Deep Squats / Pistol Progression',
                 sets: 4,
-                reps: '12-15',
+                reps: '10-15',
                 rest_seconds: 75,
                 notes: 'Full depth below parallel, knees tracking over toes.',
                 activation_cue: 'Push ground apart through mid-foot and heels.',
@@ -1051,8 +1133,8 @@ export function sanitizeMicrocycleExclusions(microcycle, options = {}) {
             ];
 
       const safeLegExercises = legPool
-        .filter((ex) => !isExerciseUnsafeForAthlete(ex.name, exclusions, prefs))
-        .slice(0, 4);
+        .filter((ex) => !isExerciseUnsafeForAthlete(ex.name, exclusions, disciplinePrefs))
+        .slice(0, Math.min(legPool.length, Math.max(4, volumeTarget.minExercises)));
 
       if (safeLegExercises.length > 0) {
         updatedDays[legDayIndex] = {

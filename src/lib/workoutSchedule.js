@@ -213,7 +213,7 @@ export function resolveWorkoutDays(options = {}) {
  * Analyzes a weekly workout day schedule for consecutive training streaks and
  * high-frequency systemic/CNS fatigue risk (e.g. 5, 6, or 7 days/week).
  */
-export function analyzeScheduleFatigue(workoutDaysInput = []) {
+export function analyzeScheduleFatigue(workoutDaysInput = [], sessionMinutesInput = null) {
   const workoutDays = resolveWorkoutDays({ workoutDays: workoutDaysInput });
   const count = workoutDays.length;
   const activeIndices = new Set(workoutDays.map((d) => WEEKDAYS.indexOf(d)).filter((i) => i >= 0));
@@ -235,9 +235,39 @@ export function analyzeScheduleFatigue(workoutDaysInput = []) {
 
   const isEveryDay = count === 7;
   const isHighFrequency = count >= 6 || maxConsecutiveDays >= 5;
-  const maxSetsPerCompound = isEveryDay ? 3 : count >= 5 ? 4 : 4;
-  const maxSetsPerAccessory = isEveryDay ? 3 : count === 6 ? 3 : 4;
-  const maxExercisesPerSession = isEveryDay ? 4 : count === 6 ? 4 : 5;
+  const parsedDuration = Number(sessionMinutesInput);
+  const hasMicroBudget = Number.isFinite(parsedDuration) && parsedDuration > 0 && parsedDuration <= 25;
+  const hasExtendedBudget = Number.isFinite(parsedDuration) && parsedDuration >= 70;
+  const hasLongBudget = Number.isFinite(parsedDuration) && parsedDuration >= 105;
+  const hasMarathonBudget = Number.isFinite(parsedDuration) && parsedDuration >= 140;
+
+  const maxSetsPerCompound = hasMicroBudget
+    ? 3
+    : isEveryDay
+      ? (hasLongBudget ? 4 : 3)
+      : count >= 5 || hasExtendedBudget
+        ? (hasLongBudget ? 5 : 4)
+        : 4;
+  const maxSetsPerAccessory = hasMicroBudget
+    ? 2
+    : isEveryDay
+      ? (hasMarathonBudget ? 4 : 3)
+      : count === 6
+        ? (hasExtendedBudget ? 4 : 3)
+        : 4;
+  const maxExercisesPerSession = hasMicroBudget
+    ? 3
+    : hasMarathonBudget
+      ? (isEveryDay ? 10 : 14)
+      : hasLongBudget
+        ? (isEveryDay ? 8 : 10)
+        : hasExtendedBudget
+          ? (isEveryDay ? 7 : 9)
+          : isEveryDay
+            ? 5
+            : count === 6
+              ? 6
+              : 6;
 
   return {
     workoutDays,
@@ -249,6 +279,292 @@ export function analyzeScheduleFatigue(workoutDaysInput = []) {
     maxSetsPerAccessory,
     maxExercisesPerSession,
   };
+}
+
+/**
+ * Computes concrete exercise count, working set budget, and block structure
+ * so workouts genuinely fill any 20-minute to 3-hour window with zero junk volume.
+ */
+export function computeSessionVolumeTarget({
+  sessionMinutes = null,
+  level = 'intermediate',
+  scheduleFatigue = null,
+} = {}) {
+  const numericMins = Number(sessionMinutes);
+  const explicit = Number.isFinite(numericMins) && numericMins >= 15;
+  const targetMinutes = explicit ? Math.min(180, Math.max(20, Math.round(numericMins))) : 60;
+  const isEveryDay = Boolean(scheduleFatigue?.isEveryDay);
+  const isBeginner = String(level || '').toLowerCase() === 'beginner';
+
+  if (targetMinutes >= 165) {
+    // 165–180 min (3 hours): 5-block comprehensive athlete session + Zone 2 capacity
+    return {
+      targetMinutes,
+      explicit,
+      tier: 'marathon',
+      minExercises: isEveryDay ? 8 : 12,
+      maxExercises: isEveryDay ? 10 : 14,
+      minSets: isEveryDay ? 26 : isBeginner ? 32 : 36,
+      maxSets: isEveryDay ? 34 : isBeginner ? 40 : 48,
+      compoundSets: isEveryDay ? 4 : 5,
+      secondarySets: 4,
+      accessorySets: 3,
+      zone2Minutes: isEveryDay ? 30 : 30,
+      recoveryExercises: 7,
+      recoveryMinutes: 90,
+    };
+  }
+
+  if (targetMinutes >= 135) {
+    // 135–164 min (2.5 hours): Extended 5-block session with deep weak-point & aerobic finisher
+    return {
+      targetMinutes,
+      explicit,
+      tier: 'ultra',
+      minExercises: isEveryDay ? 7 : 10,
+      maxExercises: isEveryDay ? 9 : 12,
+      minSets: isEveryDay ? 23 : isBeginner ? 28 : 32,
+      maxSets: isEveryDay ? 30 : isBeginner ? 36 : 42,
+      compoundSets: isEveryDay ? 4 : 5,
+      secondarySets: 4,
+      accessorySets: 3,
+      zone2Minutes: 25,
+      recoveryExercises: 7,
+      recoveryMinutes: 80,
+    };
+  }
+
+  if (targetMinutes >= 105) {
+    // 105–134 min (2 hours): Comprehensive 4-block session
+    return {
+      targetMinutes,
+      explicit,
+      tier: 'extended',
+      minExercises: isEveryDay ? 6 : 8,
+      maxExercises: isEveryDay ? 8 : 10,
+      minSets: isEveryDay ? 20 : isBeginner ? 24 : 28,
+      maxSets: isEveryDay ? 26 : isBeginner ? 30 : 36,
+      compoundSets: 4,
+      secondarySets: 4,
+      accessorySets: 3,
+      zone2Minutes: 15,
+      recoveryExercises: 6,
+      recoveryMinutes: Math.min(80, Math.round(targetMinutes * 0.65)),
+    };
+  }
+
+  if (targetMinutes >= 85) {
+    // 85–104 min (90 min): Extended multi-block session
+    return {
+      targetMinutes,
+      explicit,
+      tier: 'long_90',
+      minExercises: isEveryDay ? 6 : 7,
+      maxExercises: isEveryDay ? 7 : 9,
+      minSets: isEveryDay ? 18 : 24,
+      maxSets: isEveryDay ? 24 : 31,
+      compoundSets: isEveryDay ? 3 : 4,
+      secondarySets: 4,
+      accessorySets: 3,
+      zone2Minutes: 12,
+      recoveryExercises: 6,
+      recoveryMinutes: 60,
+    };
+  }
+
+  if (targetMinutes >= 68) {
+    // 68–84 min (75 min): Structured extended session
+    return {
+      targetMinutes,
+      explicit,
+      tier: 'long_75',
+      minExercises: isEveryDay ? 5 : 6,
+      maxExercises: isEveryDay ? 7 : 8,
+      minSets: isEveryDay ? 16 : 20,
+      maxSets: isEveryDay ? 22 : 26,
+      compoundSets: isEveryDay ? 3 : 4,
+      secondarySets: 3,
+      accessorySets: 3,
+      zone2Minutes: 10,
+      recoveryExercises: 5,
+      recoveryMinutes: 50,
+    };
+  }
+
+  if (targetMinutes >= 50) {
+    // 50–67 min (60 min / Standard full session)
+    return {
+      targetMinutes,
+      explicit,
+      tier: 'standard',
+      minExercises: isEveryDay ? 4 : 5,
+      maxExercises: isEveryDay ? 5 : 6,
+      minSets: isEveryDay ? 14 : 17,
+      maxSets: isEveryDay ? 18 : 22,
+      compoundSets: isEveryDay ? 3 : 4,
+      secondarySets: 3,
+      accessorySets: 3,
+      zone2Minutes: 10,
+      recoveryExercises: 4,
+      recoveryMinutes: 40,
+    };
+  }
+
+  if (targetMinutes >= 38) {
+    // 38–49 min (45 min): Compact focused session
+    return {
+      targetMinutes,
+      explicit,
+      tier: 'compact',
+      minExercises: 4,
+      maxExercises: 5,
+      minSets: 13,
+      maxSets: 17,
+      compoundSets: 3,
+      secondarySets: 3,
+      accessorySets: 3,
+      zone2Minutes: 0,
+      recoveryExercises: 4,
+      recoveryMinutes: 35,
+    };
+  }
+
+  if (targetMinutes >= 26) {
+    // 26–37 min (30 min): Express session
+    return {
+      targetMinutes,
+      explicit,
+      tier: 'express',
+      minExercises: 3,
+      maxExercises: 4,
+      minSets: 10,
+      maxSets: 13,
+      compoundSets: 3,
+      secondarySets: 3,
+      accessorySets: 2,
+      zone2Minutes: 0,
+      recoveryExercises: 3,
+      recoveryMinutes: 25,
+    };
+  }
+
+  // <= 25 min (20 min): Ultra-dense micro / superset express session
+  return {
+    targetMinutes,
+    explicit,
+    tier: 'micro',
+    minExercises: 2,
+    maxExercises: 3,
+    minSets: 6,
+    maxSets: 9,
+    compoundSets: 3,
+    secondarySets: 3,
+    accessorySets: 2,
+    zone2Minutes: 0,
+    recoveryExercises: 3,
+    recoveryMinutes: 20,
+  };
+}
+
+/**
+ * Estimates realistic gym/floor session duration (minutes) including warm-up,
+ * ramp-up sets on primary compounds, working execution time, rest intervals, and station transitions.
+ */
+export function estimateDayDurationMinutes(day = {}) {
+  const exercises = Array.isArray(day?.exercises) ? day.exercises : [];
+  if (exercises.length === 0) return 0;
+
+  // Dynamic mobility & specific warm-up overhead proportional to session scale
+  let totalSeconds =
+    exercises.length >= 11
+      ? 720
+      : exercises.length >= 8
+        ? 600
+        : exercises.length >= 5
+          ? 420
+          : exercises.length >= 4
+            ? 240
+            : 180;
+
+  exercises.forEach((ex, idx) => {
+    const sets = Math.max(1, Number(ex?.sets) || 3);
+    const restSec = Math.max(30, Number(ex?.rest_seconds) || 60);
+    const repsStr = String(ex?.reps || '').toLowerCase();
+
+    // Direct timed aerobic / Zone 2 blocks (e.g. "20 min steady")
+    const minMatch = repsStr.match(/(\d+(?:\.\d+)?)\s*(?:-\s*(\d+(?:\.\d+)?))?\s*min\b/);
+    if (minMatch) {
+      const low = Number(minMatch[1]);
+      const high = minMatch[2] ? Number(minMatch[2]) : low;
+      const minsPerSet = (low + high) / 2;
+      totalSeconds += sets * minsPerSet * 60 + Math.max(0, sets - 1) * restSec + 60;
+      return;
+    }
+
+    const isStaticHold = /\b\d+(?:\s*-\s*\d+)?\s*s(?:ec|econds?)?\b/.test(repsStr);
+    const isUnilateral = /each\s+(?:leg|side|arm)/.test(repsStr);
+    const workSecPerSet = isStaticHold ? 35 : isUnilateral ? 65 : idx < 2 ? 50 : 45;
+
+    // Heavy primary compounds / skills require brief 1-2 ramp-up / feeler sets (~90-120s)
+    const rampUpSec = idx < 3 && restSec >= 120 ? 105 : idx < 2 && restSec >= 105 ? 75 : 0;
+    const transitionSec = exercises.length <= 3 ? 35 : 55;
+
+    totalSeconds +=
+      rampUpSec +
+      sets * workSecPerSet +
+      Math.max(0, sets - 1) * restSec +
+      transitionSec;
+  });
+
+  return Math.round(totalSeconds / 60);
+}
+
+/**
+ * Parses session duration (minutes) from onboarding text or explicit options.
+ */
+export function parseSessionMinutesFromText(text = '') {
+  if (!text || typeof text !== 'string') return null;
+  const lower = text.toLowerCase();
+
+  // Explicit written phrases
+  if (/\b(?:two\s+and\s+a\s+half|2\.5)\s*(?:hours?|hrs?)\b/.test(lower)) return 150;
+  if (/\b(?:an\s+|one\s+)?hour\s+and\s+(?:a\s+)?half\b|\b1\.5\s*(?:hours?|hrs?)\b/.test(lower)) return 90;
+  if (/\b(?:three|3)\s*(?:hours?|hrs?)\b/.test(lower)) return 180;
+  if (/\b(?:two|couple(?:\s+of)?)\s*(?:hours?|hrs?)\b/.test(lower)) return 120;
+  if (/\b(?:one|an)\s*(?:hour|hr)\b/.test(lower)) return 60;
+  if (/\bhalf\s+(?:an\s+)?hour\b/.test(lower)) return 30;
+  if (/\bseventy[\s-]?five\s*min(?:utes?)?\b/.test(lower)) return 75;
+  if (/\bninety\s*min(?:utes?)?\b/.test(lower)) return 90;
+  if (/\bforty[\s-]?five\s*min(?:utes?)?\b/.test(lower)) return 45;
+  if (/\btwenty\s*min(?:utes?)?\b/.test(lower)) return 20;
+
+  // Ranges like "1.5-2 hours" or "90-120 min"
+  const rangeHourMatch = lower.match(/\b(\d+(?:\.\d+)?)\s*(?:-|to|–)\s*(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|hr)\b/);
+  if (rangeHourMatch) {
+    const avgHrs = (Number(rangeHourMatch[1]) + Number(rangeHourMatch[2])) / 2;
+    const mins = Math.round(avgHrs * 60);
+    if (mins >= 20 && mins <= 240) return Math.min(180, mins);
+  }
+  const rangeMinMatch = lower.match(/\b(\d{2,3})\s*(?:-|to|–)\s*(\d{2,3})\s*(?:min|mins|minutes?)\b/);
+  if (rangeMinMatch) {
+    const avgMins = Math.round((Number(rangeMinMatch[1]) + Number(rangeMinMatch[2])) / 2);
+    if (avgMins >= 15 && avgMins <= 240) return Math.min(180, avgMins);
+  }
+
+  // Single hour or minute expressions (avoid matching timeframes like "3 months" / "12 weeks")
+  const hourMatch = lower.match(/\b(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|hr)\b/);
+  if (hourMatch) {
+    const mins = Math.round(Number(hourMatch[1]) * 60);
+    if (mins >= 20 && mins <= 240) return Math.min(180, mins);
+  }
+
+  const minMatch = lower.match(/\b(\d{2,3})\s*(?:min|mins|minutes?)\b/);
+  if (minMatch) {
+    const mins = Math.round(Number(minMatch[1]));
+    if (mins >= 15 && mins <= 240) return Math.min(180, mins);
+  }
+
+  return null;
 }
 
 /**
@@ -351,15 +667,19 @@ export function parseOnboardingPreferences(options = {}) {
   const skillsText = String(options.currentSkills || options.current_skills || '').toLowerCase();
   const combinedSafetyText = [reqText, equipmentText, skillsText].filter(Boolean).join('. ');
 
-  // Session duration (minutes)
-  let sessionMinutes = null;
-  const minMatch =
-    reqText.match(/\b(\d{2,3})\s*(?:min|mins|minutes?)\b/) ||
-    reqText.match(/\b(1(?:\.5)?|2)\s*(?:hr|hrs|hours?)\b/);
-  if (minMatch) {
-    const val = Number(minMatch[1]);
-    sessionMinutes = /hr|hour/i.test(minMatch[0]) ? Math.round(val * 60) : val;
-  }
+  // Session duration (minutes): honor explicit text duration or structured sessionMinutes
+  const textMinutes = parseSessionMinutesFromText(reqText);
+  const explicitMinutesRaw = Number(
+    options.sessionMinutes ??
+      options.session_minutes ??
+      options.sessionDurationMinutes ??
+      options.macrocycle?.athlete_profile?.session_minutes
+  );
+  const explicitMinutes =
+    Number.isFinite(explicitMinutesRaw) && explicitMinutesRaw >= 15
+      ? Math.min(180, Math.round(explicitMinutesRaw))
+      : null;
+  const sessionMinutes = explicitMinutes ?? textMinutes;
 
   // Equipment capabilities
   const hasFullGym = /\bfull\s+gym|commercial\s+gym|gym\s+access|full\s+equipment|everything\b/.test(

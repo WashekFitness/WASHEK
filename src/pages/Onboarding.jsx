@@ -5,7 +5,7 @@ import { Button } from '@/components/ui/button';
 import { Textarea } from '@/components/ui/textarea';
 import { Input } from '@/components/ui/input';
 import { motion, AnimatePresence } from 'framer-motion';
-import { ChevronRight, ChevronLeft, Zap, Target, Flame, Trophy, Dumbbell, Scale, Heart, Wind, PersonStanding, Globe, Loader2, Lock, CalendarDays, ShieldAlert } from 'lucide-react';
+import { ChevronRight, ChevronLeft, Zap, Target, Flame, Trophy, Dumbbell, Scale, Heart, Wind, PersonStanding, Globe, Loader2, Lock, CalendarDays, Clock, ShieldAlert } from 'lucide-react';
 import { COUNTRIES, LANGUAGES, getCountryDefaults } from '@/lib/countries';
 import { useAppSettings } from '@/lib/AppSettingsContext';
 import { useAuth } from '@/lib/AuthContext';
@@ -14,13 +14,20 @@ import { supabaseApi, ensureValidUuid, markUserOnboarded, invalidateCurrentUserC
 import { cn } from '@/lib/utils';
 import TrainingTypeSelect from '@/components/onboarding/TrainingTypeSelect';
 import { CALISTHENICS_GOALS, WEIGHT_GOALS, buildWeekPrompt } from '@/lib/trainingTypes';
-import { build12WeekMicrocycles, buildSingleWeekMicrocycle, buildScientificBaselineWeekOne, WEEK_CONFIGS } from '@/lib/periodizationEngine';
+import {
+  build12WeekMicrocycles,
+  buildSingleWeekMicrocycle,
+  buildScientificBaselineWeekOne,
+  calibrateMicrocycleToSessionDuration,
+  WEEK_CONFIGS,
+} from '@/lib/periodizationEngine';
 import { sanitizeMicrocycleExclusions } from '@/lib/programExclusions';
 import {
   WEEKDAYS,
   WEEKDAY_SHORT,
   sortWeekdays,
   parseWorkoutDaysFromText,
+  parseSessionMinutesFromText,
   analyzeScheduleFatigue,
 } from '@/lib/workoutSchedule';
 import { useProgramCooldown, recordProgramGenerated, checkProgramGenerationLock } from '@/lib/programCooldown';
@@ -197,6 +204,8 @@ export default function Onboarding() {
   const [weightGoals, setWeightGoals] = useState([]);
   const [workoutDays, setWorkoutDays] = useState(['Monday', 'Tuesday', 'Thursday', 'Friday']);
   const [hasToggledWorkoutDays, setHasToggledWorkoutDays] = useState(false);
+  const [sessionMinutes, setSessionMinutes] = useState(60);
+  const [hasSelectedDuration, setHasSelectedDuration] = useState(false);
   const [acceptedParentConsent, setAcceptedParentConsent] = useState(false);
   const [acceptedHealthWaiver, setAcceptedHealthWaiver] = useState(false);
 
@@ -307,6 +316,12 @@ export default function Onboarding() {
       } else if (p.training_requirements) {
         const parsedDays = parseWorkoutDaysFromText(p.training_requirements);
         if (parsedDays.length > 0) setWorkoutDays(parsedDays);
+      }
+      const preloadedMins =
+        Number(p.session_minutes) ||
+        parseSessionMinutesFromText(p.training_requirements || '');
+      if (Number.isFinite(preloadedMins) && preloadedMins >= 15) {
+        setSessionMinutes(preloadedMins);
       }
     }).catch((err) => {
       console.debug('[Onboarding] Profile preload note:', err);
@@ -423,6 +438,12 @@ export default function Onboarding() {
             ? workoutDays
             : ['Monday', 'Tuesday', 'Thursday', 'Friday']
       );
+      const textParsedSessionMinutes = parseSessionMinutesFromText(
+        `${requirements} ${goalDescription}`
+      );
+      const effectiveSessionMinutes = hasSelectedDuration
+        ? sessionMinutes
+        : textParsedSessionMinutes || sessionMinutes || 60;
 
       let existingProfile = null;
       try {
@@ -513,6 +534,7 @@ export default function Onboarding() {
             ...profileData,
             email: resolvedEmail || existingProfile?.email || parsedLocal?.email || '',
             training_days: resolvedWorkoutDays,
+            session_minutes: effectiveSessionMinutes,
             id: validUserId,
             onboarded: true,
           })
@@ -545,6 +567,7 @@ export default function Onboarding() {
         fitnessGoals,
         weightGoals,
         workoutDays: resolvedWorkoutDays,
+        sessionMinutes: effectiveSessionMinutes,
       };
 
       const mesocycles = [
@@ -716,6 +739,7 @@ export default function Onboarding() {
         gender: gender || null,
         age: Number.isFinite(parsedAge) ? parsedAge : null,
         workoutDays: resolvedWorkoutDays,
+        sessionMinutes: effectiveSessionMinutes,
       };
 
       // High-precision evidence-based calibrated baseline
@@ -723,6 +747,7 @@ export default function Onboarding() {
         weekOne = buildScientificBaselineWeekOne(userOptions);
       } else {
         weekOne = sanitizeMicrocycleExclusions(weekOne, userOptions);
+        weekOne = calibrateMicrocycleToSessionDuration(weekOne, userOptions);
       }
 
       setProgress(60);
@@ -804,6 +829,7 @@ export default function Onboarding() {
             training_requirements: requirements.trim(),
             current_skills: currentSkills.trim(),
             workout_days: resolvedWorkoutDays,
+            session_minutes: effectiveSessionMinutes,
           },
           phases: mesocycles.map(m => ({
             name: m.name,
@@ -903,6 +929,7 @@ export default function Onboarding() {
         .updateMe({
           ...profileData,
           training_days: resolvedWorkoutDays,
+          session_minutes: effectiveSessionMinutes,
           active_program_id: savedProgram.id,
           last_program_generated_at: nowIso,
           calorie_target: personalizedNutrition.calories,
@@ -934,6 +961,7 @@ export default function Onboarding() {
           ...profileData,
           email: athleteEmail || parsedLocal?.email || '',
           training_days: resolvedWorkoutDays,
+          session_minutes: effectiveSessionMinutes,
           id: validUserId,
           active_program_id: savedProgram.id,
           training_type: programPayload.training_type,
@@ -1958,6 +1986,77 @@ export default function Onboarding() {
               </div>
 
               <div className="bg-muted/50 rounded-2xl p-4 border border-border">
+                <div className="flex items-center justify-between gap-2 mb-2">
+                  <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wider flex items-center gap-1.5">
+                    <Clock className="w-3.5 h-3.5 text-primary" />
+                    Workout session length
+                  </p>
+                  <span className="text-[11px] font-semibold text-primary">
+                    {sessionMinutes === 180
+                      ? '3 hours'
+                      : sessionMinutes === 150
+                        ? '2.5 hours'
+                        : sessionMinutes === 120
+                          ? '2 hours'
+                          : sessionMinutes > 60 && sessionMinutes % 60 === 0
+                            ? `${sessionMinutes / 60} hours`
+                            : sessionMinutes > 90
+                              ? `${Math.floor(sessionMinutes / 60)}h ${sessionMinutes % 60}m`
+                              : `${sessionMinutes} min`}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-3 gap-1.5">
+                  {[
+                    { mins: 20, label: '20 min' },
+                    { mins: 30, label: '30 min' },
+                    { mins: 45, label: '45 min' },
+                    { mins: 60, label: '60 min' },
+                    { mins: 75, label: '75 min' },
+                    { mins: 90, label: '90 min' },
+                    { mins: 120, label: '2 hrs' },
+                    { mins: 150, label: '2.5 hrs' },
+                    { mins: 180, label: '3 hrs' },
+                  ].map((opt) => {
+                    const active = sessionMinutes === opt.mins;
+                    return (
+                      <button
+                        key={opt.mins}
+                        type="button"
+                        onClick={() => {
+                          setSessionMinutes(opt.mins);
+                          setHasSelectedDuration(true);
+                        }}
+                        aria-pressed={active}
+                        className={cn(
+                          'h-10 rounded-xl border text-xs font-semibold transition-all',
+                          active
+                            ? 'border-primary bg-primary text-primary-foreground shadow-xs'
+                            : 'border-border bg-card text-muted-foreground hover:border-muted-foreground/40'
+                        )}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <p className="text-[10px] text-muted-foreground mt-2">
+                  {sessionMinutes >= 135
+                    ? `Extended ${sessionMinutes === 180 ? '3-hour' : '2.5-hour'} athletic structure: primary skills/heavy lifts, secondary compounds, weak-point hypertrophy, joint prehab, core & Zone-2 conditioning.`
+                    : sessionMinutes >= 105
+                      ? 'Extended 2-hour structure: heavy primary work, secondary compounds, weak-point isolations, prehab & core/conditioning.'
+                      : sessionMinutes >= 68
+                        ? `Extended ${sessionMinutes}-minute structure with primary & secondary compounds, targeted hypertrophy, prehab & core.`
+                        : sessionMinutes <= 25
+                          ? 'Ultra-dense 20-minute express pace: highest-ROI compounds with crisp rests or paired supersets so every minute counts.'
+                          : sessionMinutes <= 35
+                            ? 'High-efficiency 30-minute express workouts: prioritized compounds, crisp rests & targeted accessories.'
+                            : 'We scale exercise count, sets, and rest intervals to fit your exact session time.'}
+                </p>
+              </div>
+
+              <div className="bg-muted/50 rounded-2xl p-4 border border-border">
                 <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-2">
                   🏋️ Available equipment{' '}
                   <span className="text-destructive">
@@ -1991,10 +2090,15 @@ export default function Onboarding() {
 
                 <Textarea
                   value={requirements}
-                  onChange={e =>
-                    setRequirements(e.target.value)
-                  }
-                  placeholder={`e.g. "About 60 min per session. I have a history of lower back pain so I want to be careful with heavy deadlifts. I also want to focus on my chest since it's lagging."`}
+                  onChange={e => {
+                    const nextVal = e.target.value;
+                    setRequirements(nextVal);
+                    if (!hasSelectedDuration) {
+                      const detectedMins = parseSessionMinutesFromText(nextVal);
+                      if (detectedMins) setSessionMinutes(detectedMins);
+                    }
+                  }}
+                  placeholder={`e.g. "About 90 min or 2 hours per session. I have a history of lower back pain so I want to be careful with heavy deadlifts. I also want to focus on my chest since it's lagging."`}
                   className="min-h-[80px] text-sm resize-none bg-card border-border focus:border-primary rounded-xl p-3 leading-relaxed"
                 />
 

@@ -15,10 +15,15 @@
 import {
   sanitizeMicrocycleExclusions,
   hasLearnSkillsGoal,
+  detectUserExclusions,
+  isExerciseUnsafeForAthlete,
+  isCalisthenicsSkillExercise,
 } from './programExclusions.js';
 import {
   analyzeScheduleFatigue,
   applyWorkoutDayNames,
+  computeSessionVolumeTarget,
+  estimateDayDurationMinutes,
   extractWeekdayFromDayName,
   parseOnboardingPreferences,
   resolveWorkoutDays,
@@ -65,6 +70,11 @@ export function bumpRepString(repStr, repDelta = 1, timeDelta = 5) {
   const str = String(repStr || '').trim();
   if (!str) return repStr;
 
+  // Timed aerobic / Zone-2 minute blocks (e.g. "20 min steady") stay in minutes
+  if (/\bmin(?:utes?)?\b/i.test(str)) {
+    return str;
+  }
+
   const totalSuffixMatch = str.match(/^(.*?)(\s+(?:total|each(?:\s+(?:leg|arm|side))?|per\s+(?:leg|arm|side)))$/i);
   if (totalSuffixMatch) {
     const coreBumped = bumpRepString(totalSuffixMatch[1].trim(), repDelta, timeDelta);
@@ -99,6 +109,9 @@ export function bumpRepString(repStr, repDelta = 1, timeDelta = 5) {
 }
 
 export function progressRepsForPhase(baseReps, phase, overload = 'baseline') {
+  if (/\bmin(?:utes?)?\b/i.test(String(baseReps || ''))) {
+    return baseReps;
+  }
   const parsed = parseRepRange(baseReps);
   if (parsed.min === null) return baseReps;
 
@@ -294,6 +307,7 @@ function calculateExerciseProgression({
   isHighFrequency = false,
   isEveryDay = false,
   isRecoveryDay = false,
+  sessionMinutes = null,
 }) {
   const baseSets = Math.max(1, Number(exercise.sets) || 3);
   const baseReps = String(exercise.reps || '10');
@@ -311,8 +325,21 @@ function calculateExerciseProgression({
 
   const isCalisthenics = trainingType === 'calisthenics' || trainingType === 'weighted_calisthenics';
   const isWeights = trainingType === 'weights';
+  const isTimedAerobicBlock = /\bmin(?:utes?)?\b/i.test(baseReps);
 
-  if (isRecoveryDay) {
+  if (isTimedAerobicBlock) {
+    const isDeloadOrTaper = overload === 'recovery' || overload === 'taper_pr';
+    targetSets = 1;
+    targetReps = isDeloadOrTaper ? '12-15 min easy' : baseReps;
+    targetRest = 30;
+    effectiveTargetRir = isDeloadOrTaper ? '4 RIR (Recovery)' : '3 RIR (Aerobic)';
+    predictedProgress = isDeloadOrTaper
+      ? 'Reduced aerobic flush preserving freshness for peak performance'
+      : 'Steady aerobic Zone-2 capacity building recovery & work tolerance';
+    periodizationNote = isDeloadOrTaper
+      ? 'Keep aerobic pace extra conversational to clear residual fatigue.'
+      : 'Steady nasal-breathing Zone 2 cadence without accumulating soreness.';
+  } else if (isRecoveryDay) {
     const isDeloadWeek = overload === 'recovery' || overload === 'taper_pr';
     targetSets = isDeloadWeek ? Math.max(2, baseSets - 1) : Math.min(3, baseSets);
     targetReps =
@@ -455,11 +482,31 @@ function calculateExerciseProgression({
         break;
     }
 
-    if (isEveryDay) {
+    const numericSess = Number(sessionMinutes);
+    const isMicroExpress = Number.isFinite(numericSess) && numericSess > 0 && numericSess <= 25;
+    const isExpress = Number.isFinite(numericSess) && numericSess > 0 && numericSess <= 35;
+    const hasLongSession = numericSess >= 105;
+    const hasExtendedSession = numericSess >= 70;
+
+    if (isMicroExpress) {
       targetSets = Math.min(3, targetSets);
+      targetRest = Math.min(75, targetRest);
+      periodizationNote = `${periodizationNote} Keep crisp 60–75s rests or pair as antagonist supersets to finish inside 20 minutes.`;
+    } else if (isExpress) {
+      targetSets = Math.min(isCompound ? 4 : 3, targetSets);
+      targetRest = Math.min(90, targetRest);
+    }
+
+    if (isEveryDay) {
+      targetSets = Math.min(hasLongSession && isCompound ? 4 : 3, targetSets);
     } else if (isHighFrequency) {
-      const cap = isCompound ? 4 : 3;
+      const cap = isCompound
+        ? (hasLongSession ? 5 : 4)
+        : (hasExtendedSession ? 4 : 3);
       targetSets = Math.min(cap, targetSets);
+    } else {
+      targetSets = Math.min(5, targetSets);
+      targetRest = Math.min(180, targetRest);
     }
   }
 
@@ -519,7 +566,8 @@ export function buildSingleWeekMicrocycle(baseWeek1, config, options = {}) {
   const trajectory = options.trajectory || 'steady';
   const wantsSkills = hasLearnSkillsGoal({ trainingType, ...options });
   const resolvedDays = resolveWorkoutDays({ ...options, existingDays: baseWeek1.days });
-  const scheduleFatigue = analyzeScheduleFatigue(resolvedDays);
+  const prefs = parseOnboardingPreferences(options);
+  const scheduleFatigue = analyzeScheduleFatigue(resolvedDays, prefs.sessionMinutes);
   const frequencyFocusTag = scheduleFatigue.isEveryDay
     ? ' · Daily Fatigue-Managed (Alternating CNS & Active Recovery)'
     : scheduleFatigue.isHighFrequency
@@ -544,6 +592,7 @@ export function buildSingleWeekMicrocycle(baseWeek1, config, options = {}) {
             isHighFrequency: scheduleFatigue.isHighFrequency,
             isEveryDay: scheduleFatigue.isEveryDay,
             isRecoveryDay,
+            sessionMinutes: prefs.sessionMinutes,
           })
         ),
       };
@@ -606,6 +655,7 @@ export function buildSingleWeekMicrocycle(baseWeek1, config, options = {}) {
         isHighFrequency: scheduleFatigue.isHighFrequency,
         isEveryDay: scheduleFatigue.isEveryDay,
         isRecoveryDay,
+        sessionMinutes: prefs.sessionMinutes,
       })
     );
 
@@ -668,7 +718,7 @@ function buildGoalTailoredDayExercises(
           activation_cue: 'Keep shoulder blades retracted into bench.',
         },
         {
-          name: isAdvanced && !dumbbellsOnly ? 'Weighted Chest-Lean Dips' : 'Cable Chest Fly (Mid-Height)',
+          name: isAdvanced && !dumbbellsOnly ? 'Incline Barbell Chest Press / Pec Deck' : 'Cable Chest Fly (Mid-Height)',
           sets: 3,
           reps: isAdvanced ? '8-10' : '12-15',
           rest_seconds: isAdvanced ? 90 : 60,
@@ -676,11 +726,11 @@ function buildGoalTailoredDayExercises(
           activation_cue: 'Sweep elbows together rather than locking wrists.',
         },
         {
-          name: isAdvanced && !dumbbellsOnly ? 'Weighted Pull-ups / Chest-Supported Row' : 'Neutral-Grip Lat Pulldown',
+          name: 'Chest-Supported Dumbbell Row',
           sets: 3,
           reps: isAdvanced ? '8-10' : '10-12',
           rest_seconds: 90,
-          notes: 'Balance pushing volume with clean scapular depression.',
+          notes: 'Balance pushing volume with clean scapular retraction.',
           activation_cue: 'Pull elbows down toward hip pockets.',
         },
         {
@@ -704,7 +754,7 @@ function buildGoalTailoredDayExercises(
           activation_cue: 'Retract shoulder blades before bending elbows.',
         },
         {
-          name: isAdvanced ? 'Weighted Pull-ups (or Heavy Neutral Lat Pulldown)' : 'Neutral-Grip Lat Pulldown',
+          name: dumbbellsOnly ? 'Single-Arm Dumbbell Row' : 'Heavy Neutral-Grip Lat Pulldown',
           sets: 3,
           reps: isAdvanced ? '6-10' : '10-12',
           rest_seconds: 90,
@@ -805,13 +855,14 @@ function buildGoalTailoredDayExercises(
 
   // Calisthenics / Weighted Calisthenics / Hybrid skill & focus selection — calibrated to athlete's current mastery
   const list = [];
+  const isPureCal = trainingType === 'calisthenics';
   if (wantsSkills && skillGoals.muscleUp) {
     const calibratedMu = selectCalibratedSkillExercise('muscleUp', cal, false);
     if (calibratedMu) list.push(calibratedMu);
     list.push(
       isAdvanced
         ? {
-            name: 'Deep Weighted Parallel Bar Dips',
+            name: isPureCal ? 'Deep Ring / Parallel Bar Dips (Full ROM)' : 'Deep Weighted Parallel Bar Dips',
             sets: 3,
             reps: '5-8',
             rest_seconds: 120,
@@ -836,7 +887,11 @@ function buildGoalTailoredDayExercises(
     if (calibratedPushSkill) list.push(calibratedPushSkill);
   } else if (focusAreas.chest) {
     list.push({
-      name: isAdvanced ? 'Ring / Weighted Deficit Push-ups' : 'Decline / Deficit Tempo Push-ups',
+      name: isAdvanced
+        ? isPureCal
+          ? 'Ring / Deep Deficit Push-ups'
+          : 'Ring / Weighted Deficit Push-ups'
+        : 'Decline / Deficit Tempo Push-ups',
       sets: 3,
       reps: isAdvanced ? '8-12' : '10-14',
       rest_seconds: 90,
@@ -850,7 +905,11 @@ function buildGoalTailoredDayExercises(
     if (calibratedFl) list.push(calibratedFl);
   } else if (focusAreas.back || list.length < 2) {
     list.push({
-      name: isAdvanced ? 'Weighted Strict Pull-ups (Full ROM)' : 'Neutral-Grip Pull-ups (or Inverted Rows)',
+      name: isAdvanced
+        ? isPureCal
+          ? 'Strict Explosive Pull-ups (Chest-to-Bar)'
+          : 'Weighted Strict Pull-ups (Full ROM)'
+        : 'Neutral-Grip Pull-ups (or Inverted Rows)',
       sets: 3,
       reps: isAdvanced ? '5-8' : '8-10',
       rest_seconds: isAdvanced ? 120 : 90,
@@ -862,7 +921,9 @@ function buildGoalTailoredDayExercises(
   if (list.length < 3) {
     list.push({
       name: isAdvanced
-        ? 'Weighted / Ring Inverted Horizontal Rows (Feet Elevated)'
+        ? isPureCal
+          ? 'Ring Inverted Horizontal Rows (Feet Elevated)'
+          : 'Weighted / Ring Inverted Horizontal Rows (Feet Elevated)'
         : focusAreas.shoulders
           ? 'Pike Push-ups'
           : 'Inverted Horizontal Rows',
@@ -974,7 +1035,7 @@ function buildLowCnsRecoveryDay({
         activation_cue: 'Move slowly with ribcage ribs tucked.',
       },
       {
-        name: 'Slow Tempo Bodyweight Deep Squats (Mobility)',
+        name: isWeights ? 'Hip 90-90 & Goblet Squat Mobility Pause (Light Weight)' : 'Slow Tempo Bodyweight Deep Squats (Mobility)',
         sets: 3,
         reps: '12',
         rest_seconds: 45,
@@ -1086,10 +1147,1097 @@ function buildPosteriorUnilateralDay({ weekday, trainingType, exclusions = {}, i
   };
 }
 
+function classifyDayCategory(day = {}, noLegs = false) {
+  if (isLowCnsDayMeta(day)) return 'recovery';
+  const text = `${day?.day_name || ''} ${day?.workout_type || ''}`.toLowerCase();
+  const hasLegSignals = /\blegs?\b|\blower\b|\bposterior(?:\s+chain)?\b|\bsquat|\bhinge|hamstring|glute/.test(text);
+  const hasPushSignals = /\bpush\b|chest|pecs?|triceps?|handstand|planche/.test(text);
+  const hasPullSignals = /\bpull\b|\bback\b|\blats?\b|biceps?|front\s+lever|muscle[\s-]?up|scapular/.test(text);
+  const hasFullBodySignals = /full[\s-]*body|conditioning|skill\s+integration|skill\s+progression|weak-point|hypertrophy/.test(text);
+
+  if (hasFullBodySignals && hasPushSignals && hasPullSignals) return 'full_body';
+  if (!noLegs && hasLegSignals && !hasPushSignals && !hasPullSignals) return 'legs';
+  if (hasPushSignals && !hasPullSignals) return 'push';
+  if (hasPullSignals && !hasPushSignals) return 'pull';
+  if (hasPushSignals && hasPullSignals) return 'upper';
+  if (/\bupper\b|arms|shoulders/.test(text)) return 'upper';
+  if (hasFullBodySignals) return 'full_body';
+  return noLegs ? 'upper' : 'full_body';
+}
+
+function buildDurationAccessoryPool({
+  category,
+  trainingType = 'calisthenics',
+  calibration = null,
+  prefs = {},
+  wantsSkills = false,
+  exclusions = {},
+  isFatLossOrEndurance = false,
+  targetMinutes = 60,
+}) {
+  const cal = calibration || parseAthleteSkillAndStrengthCalibration({});
+  const isAdvanced = cal.effectiveLevel === 'advanced' || cal.effectiveLevel === 'elite';
+  const eq = prefs.equipmentConstraints || {};
+  const focusAreas = prefs.focusAreas || {};
+  const isWeights = trainingType === 'weights';
+  const isHybrid = trainingType === 'hybrid';
+  const isWeightedCal = trainingType === 'weighted_calisthenics';
+  const allowWeights = isWeights || isHybrid;
+  const allowBodyweight = !isWeights || isHybrid;
+  const noLegs = Boolean(exclusions.noLegs);
+
+  const prioritized = [];
+  const pushItem = (item) => {
+    if (item && item.name) prioritized.push(item);
+  };
+
+  // Focus-area priority boosters (if user flagged lagging muscles)
+  if ((category === 'push' || category === 'upper' || category === 'full_body') && focusAreas.chest) {
+    if (allowWeights && !eq.bodyweightOnly) {
+      pushItem({
+        name: eq.noCablesOrMachines ? 'Incline Dumbbell Fly' : 'Low-to-High Cable Chest Fly',
+        sets: 3,
+        reps: '12-15',
+        rest_seconds: 60,
+        notes: 'High-SFR upper-chest isolation keeping shoulders packed (1-2 RIR).',
+        activation_cue: 'Sweep elbows inward rather than clapping weights.',
+      });
+    } else {
+      pushItem({
+        name: isAdvanced ? 'Ring Chest Flyes (or Deep Deficit Push-ups)' : 'Deficit Push-ups with 2s Chest Pause',
+        sets: 3,
+        reps: isAdvanced ? '8-12' : '10-12',
+        rest_seconds: 75,
+        notes: 'Deep pectoral stretch under strict scapular control (1-2 RIR).',
+        activation_cue: 'Squeeze pectorals hard before locking elbows.',
+      });
+    }
+  }
+
+  if ((category === 'pull' || category === 'upper' || category === 'full_body') && focusAreas.back) {
+    if (allowWeights && !eq.bodyweightOnly && !eq.noCablesOrMachines) {
+      pushItem({
+        name: 'Single-Arm Iliac Cable Lat Pulldown',
+        sets: 3,
+        reps: '10-12 each arm',
+        rest_seconds: 60,
+        notes: 'Deep unilateral lat stretch with zero lower-back fatigue (1-2 RIR).',
+        activation_cue: 'Drive elbow straight down toward hip pocket.',
+      });
+    } else {
+      pushItem({
+        name: isAdvanced ? 'Single-Arm Ring Row (Anti-Rotation)' : 'Wide-Grip Inverted Bodyweight Rows',
+        sets: 3,
+        reps: isAdvanced ? '8-10 each side' : '10-12',
+        rest_seconds: 75,
+        notes: 'Upper-back width and unilateral balance without spinal strain.',
+        activation_cue: 'Retract shoulder blade before bending elbow.',
+      });
+    }
+  }
+
+  if (category === 'push') {
+    if (allowWeights && !eq.bodyweightOnly) {
+      pushItem({
+        name: eq.noBarbell ? 'Incline Dumbbell Bench Press' : 'Incline Barbell / Dumbbell Bench Press',
+        sets: 4,
+        reps: isAdvanced ? '6-8' : '8-10',
+        rest_seconds: 120,
+        notes: 'Clavicular chest & front delt overload with 3s eccentric (1-2 RIR).',
+        activation_cue: 'Retract shoulder blades firmly into bench.',
+      });
+      pushItem({
+        name: eq.noCablesOrMachines ? 'Dumbbell Floor / Flat Chest Fly' : 'Seated Pec Deck / Cable Chest Fly',
+        sets: 3,
+        reps: '12-15',
+        rest_seconds: 75,
+        notes: 'Deep pectoral hypertrophy at low joint/CNS cost (1 RIR).',
+        activation_cue: 'Keep chest proud and shoulders depressed.',
+      });
+      pushItem({
+        name: 'Standing Dumbbell Lateral Raises',
+        sets: 4,
+        reps: '12-15',
+        rest_seconds: 60,
+        notes: 'High-SFR medial deltoid volume with 1s pause at top.',
+        activation_cue: 'Lead with elbows in 30-degree scapular plane.',
+      });
+      pushItem({
+        name: eq.noCablesOrMachines ? 'Overhead Dumbbell Triceps Extension' : 'Overhead Cable Rope Triceps Extension',
+        sets: 3,
+        reps: '10-12',
+        rest_seconds: 60,
+        notes: 'Long-head triceps stretch and lockout control (1-2 RIR).',
+        activation_cue: 'Keep elbows tucked steady by temples.',
+      });
+      pushItem({
+        name: eq.noCablesOrMachines ? 'Single-Arm Overhead Dumbbell Triceps Kickback' : 'Cross-Body Single-Arm Cable Triceps Extension',
+        sets: 3,
+        reps: '12-15 each arm',
+        rest_seconds: 60,
+        notes: 'Balances lateral & long-head triceps symmetry without elbow flare.',
+        activation_cue: 'Lock upper arm angle and extend cleanly.',
+      });
+      pushItem({
+        name: 'Band Pull-Aparts (Rear Delt & Scapular Health)',
+        sets: 3,
+        reps: '15-20',
+        rest_seconds: 45,
+        notes: 'High-SFR upper-back blood flow offsetting heavy pressing volume.',
+        activation_cue: 'Sweep hands wide keeping traps relaxed.',
+      });
+      pushItem({
+        name: eq.noCablesOrMachines ? 'Dumbbell Suitcase / Farmer Carry' : 'Cable Pallof Anti-Rotation Press',
+        sets: 3,
+        reps: eq.noCablesOrMachines ? '40s each side' : '12 each side',
+        rest_seconds: 60,
+        notes: 'Anti-rotation trunk stiffness and shoulder packing under load.',
+        activation_cue: 'Keep ribs stacked square over pelvis.',
+      });
+    }
+    if (allowBodyweight) {
+      pushItem({
+        name: isWeightedCal
+          ? 'Weighted Ring / Deficit Push-ups'
+          : isAdvanced
+            ? 'Ring Pseudo-Planche Push-ups'
+            : 'Elevated Pike Push-ups',
+        sets: 4,
+        reps: isAdvanced ? '6-10' : '8-10',
+        rest_seconds: 90,
+        notes: 'Secondary pressing angle targeting front delts and upper chest (1-2 RIR).',
+        activation_cue: 'Maintain hollow core and full protraction at lockout.',
+      });
+      pushItem({
+        name: isAdvanced ? 'Bodyweight Ring Chest Flyes' : 'Diamond / Close-Grip Push-ups',
+        sets: 3,
+        reps: '8-12',
+        rest_seconds: 75,
+        notes: 'Focused chest & triceps mechanical tension (1-2 RIR).',
+        activation_cue: 'Keep elbows tracking cleanly at 45 degrees.',
+      });
+      pushItem({
+        name: 'Bodyweight Ring / Bar Triceps Extensions',
+        sets: 3,
+        reps: '10-12',
+        rest_seconds: 60,
+        notes: 'Long-head triceps hypertrophy matching pressing strength.',
+        activation_cue: 'Keep hips locked in straight plank throughout.',
+      });
+      pushItem({
+        name: isAdvanced ? 'Ring Support Hold (45-Degree Turnout)' : 'Plank-to-Dip Scapular Protraction Push-ups',
+        sets: 3,
+        reps: isAdvanced ? '30-40s' : '12-15',
+        rest_seconds: 60,
+        notes: 'Straight-arm shoulder stability & serratus anterior strength.',
+        activation_cue: 'Depress shoulders hard and lock elbows completely straight.',
+      });
+      pushItem({
+        name: 'Knuckle / Wrist & Forearm Tendon Conditioning Flow',
+        sets: 3,
+        reps: '10-12',
+        rest_seconds: 45,
+        notes: 'Builds pressing wrist durability for longer high-volume sessions.',
+        activation_cue: 'Control slow loading through fingertips and heels of palms.',
+      });
+      if (wantsSkills) {
+        pushItem({
+          name: isAdvanced ? 'Freestanding Handstand Wall-Tap Alignment Holds' : 'Chest-to-Wall Handstand Alignment Holds',
+          sets: 3,
+          reps: '25-35s',
+          rest_seconds: 75,
+          notes: 'Technical overhead stacking and shoulder endurance (2 RIR).',
+          activation_cue: 'Push shoulders tall toward ceiling and squeeze glutes.',
+        });
+      }
+    }
+    pushItem({
+      name: allowWeights && !eq.bodyweightOnly && !eq.noCablesOrMachines ? 'Rope Face Pulls with External Rotation' : 'Prone Y-T-W Scapular Raises',
+      sets: 3,
+      reps: '15',
+      rest_seconds: 60,
+      notes: 'Shoulder capsule prehab & rear-delt balance after pressing.',
+      activation_cue: 'Depress shoulder blades away from ears.',
+    });
+    pushItem({
+      name: isAdvanced ? 'Ab Wheel Rollouts (or Strict Hanging Toes-to-Bar)' : 'Hanging Leg / Knee Raises',
+      sets: 3,
+      reps: isAdvanced ? '8-12' : '12-15',
+      rest_seconds: 60,
+      notes: 'Anti-extension core strength and hollow-body reinforcement.',
+      activation_cue: 'Tuck ribs toward pelvis and brace tight.',
+    });
+  } else if (category === 'pull') {
+    if (allowWeights && !eq.bodyweightOnly) {
+      pushItem({
+        name: eq.noCablesOrMachines ? 'Chest-Supported Dumbbell Row' : 'Seated Cable Row (Wide Neutral Grip)',
+        sets: 4,
+        reps: '8-12',
+        rest_seconds: 90,
+        notes: 'Mid-back and rhomboid thickness with zero lower-back fatigue (1-2 RIR).',
+        activation_cue: 'Retract scapulae cleanly before driving elbows back.',
+      });
+      pushItem({
+        name: 'Single-Arm Dumbbell Row',
+        sets: 3,
+        reps: '8-10 each arm',
+        rest_seconds: 75,
+        notes: 'Unilateral lat sweep correcting side-to-side imbalances.',
+        activation_cue: 'Pull dumbbell toward hip crease, not chest.',
+      });
+      pushItem({
+        name: eq.noCablesOrMachines ? 'Chest-Supported Dumbbell Rear Delt Fly' : 'Reverse Pec Deck / Cable Rear Delt Fly',
+        sets: 3,
+        reps: '12-15',
+        rest_seconds: 60,
+        notes: 'High-SFR posterior deltoid hypertrophy.',
+        activation_cue: 'Keep traps relaxed while sweeping wide.',
+      });
+      pushItem({
+        name: eq.noCablesOrMachines ? 'Dumbbell Pullover (Straight-Arm Stretch)' : 'Straight-Arm Cable Rope Pullover',
+        sets: 3,
+        reps: '10-12',
+        rest_seconds: 60,
+        notes: 'Direct lat-isolation stretch without bicep or grip fatigue.',
+        activation_cue: 'Drive elbows downward in sweeping arc keeping core tight.',
+      });
+      pushItem({
+        name: 'Standing Incline Dumbbell Bicep Curl',
+        sets: 3,
+        reps: '10-12',
+        rest_seconds: 60,
+        notes: 'Deep biceps stretch and supination under 3s eccentric.',
+        activation_cue: 'Keep upper arms pinned perpendicular to floor.',
+      });
+      pushItem({
+        name: 'Dumbbell Hammer Curls',
+        sets: 3,
+        reps: '10-12',
+        rest_seconds: 60,
+        notes: 'Brachialis, forearm, and elbow tendon resilience.',
+        activation_cue: 'Keep wrists neutral with zero torso sway.',
+      });
+      pushItem({
+        name: 'Heavy Dumbbell Farmer Carry / Wrist Curl Finisher',
+        sets: 3,
+        reps: '35-45s',
+        rest_seconds: 60,
+        notes: 'Grip endurance, forearm hypertrophy, and upper-trap posture.',
+        activation_cue: 'Pack shoulders down tall with tight abdominal brace.',
+      });
+    }
+    if (allowBodyweight) {
+      pushItem({
+        name: isAdvanced ? 'Weighted / Ring Inverted Horizontal Rows (Feet Elevated)' : 'Inverted Horizontal Rows',
+        sets: 4,
+        reps: '8-12',
+        rest_seconds: 90,
+        notes: 'Horizontal pulling balance reinforcing mid-back thickness (1-2 RIR).',
+        activation_cue: 'Squeeze shoulder blades hard at bar/ring contact.',
+      });
+      pushItem({
+        name: isAdvanced ? 'Ring Pelican Curl Negatives / Bodyweight Bicep Curls' : 'Bodyweight Ring / Bar Bicep Curls',
+        sets: 3,
+        reps: '10-12',
+        rest_seconds: 60,
+        notes: 'Direct biceps & straight-arm elbow tendon conditioning.',
+        activation_cue: 'Keep elbows high and control lowering speed.',
+      });
+      if (wantsSkills && isAdvanced) {
+        pushItem({
+          name: 'Straight-Arm Bar / Band Front Lever Lat Pulldowns',
+          sets: 3,
+          reps: '8-10',
+          rest_seconds: 75,
+          notes: 'Specific straight-arm lat strength supporting lever mastery.',
+          activation_cue: 'Keep arms locked straight and depress scapulae hard.',
+        });
+      }
+      pushItem({
+        name: 'Wide-Grip Ring / Band Rear-Delt High Pulls',
+        sets: 3,
+        reps: '12-15',
+        rest_seconds: 60,
+        notes: 'Targeted posterior delt & mid-trap hypertrophy.',
+        activation_cue: 'Flared elbows high toward ear line with control.',
+      });
+      pushItem({
+        name: 'Active Scapular Pull-up Shrugs',
+        sets: 3,
+        reps: '10-12',
+        rest_seconds: 60,
+        notes: 'Lower-trap activation and overhead shoulder durability.',
+        activation_cue: 'Pull chest upward without bending elbows.',
+      });
+      pushItem({
+        name: 'Dead Hang & Forearm Grip Conditioning',
+        sets: 3,
+        reps: '30-45s',
+        rest_seconds: 60,
+        notes: 'Grip longevity and thoracic decompression.',
+        activation_cue: 'Wrap thumbs actively and keep ribs tucked.',
+      });
+    }
+    pushItem({
+      name: isAdvanced ? 'Strict Hanging Toes-to-Bar' : 'Hollow Body Hold',
+      sets: 3,
+      reps: isAdvanced ? '8-12' : '30-40s',
+      rest_seconds: 60,
+      notes: 'Anterior core compression finishing pulling work cleanly.',
+      activation_cue: 'Curl pelvis smoothly without momentum swing.',
+    });
+    pushItem({
+      name: 'Side Plank Rotation / Oblique Pallof Brace',
+      sets: 3,
+      reps: '30s each side',
+      rest_seconds: 45,
+      notes: 'Lateral core endurance stabilizing anti-rotation during heavy pulls.',
+      activation_cue: 'Stack hips cleanly without dropping bottom waist.',
+    });
+  } else if (category === 'legs' && !noLegs) {
+    if (allowWeights && !eq.bodyweightOnly) {
+      pushItem({
+        name: eq.noCablesOrMachines ? 'Dumbbell Romanian Deadlift (RDL)' : 'Seated or Lying Leg Curl',
+        sets: 4,
+        reps: '10-12',
+        rest_seconds: 90,
+        notes: 'Direct knee-flexion hamstring hypertrophy with zero axial spine fatigue.',
+        activation_cue: 'Control a slow 3s return without hips lifting.',
+      });
+      pushItem({
+        name: eq.noCablesOrMachines ? 'Heel-Elevated Dumbbell Goblet Squat' : 'Leg Extension (Controlled Pause)',
+        sets: 3,
+        reps: '12-15',
+        rest_seconds: 75,
+        notes: 'Targeted quadriceps isolation with minimal systemic fatigue (1-2 RIR).',
+        activation_cue: 'Pause 1s at peak knee extension.',
+      });
+      pushItem({
+        name: 'Dumbbell Walking Lunges',
+        sets: 3,
+        reps: '16 total',
+        rest_seconds: 75,
+        notes: 'Unilateral glute, quad, and hip stability stimulus.',
+        activation_cue: 'Keep torso upright and drive through front heel.',
+      });
+      pushItem({
+        name: 'Glute Bridges / Barbell Hip Thrusts',
+        sets: 3,
+        reps: '10-12',
+        rest_seconds: 90,
+        notes: 'Maximal glute lockout strength protecting the lumbar spine.',
+        activation_cue: 'Posterior pelvic tilt at full hip extension.',
+      });
+      pushItem({
+        name: 'Dumbbell Step-Ups (Controlled 2s Eccentric)',
+        sets: 3,
+        reps: '10 each leg',
+        rest_seconds: 75,
+        notes: 'Unilateral glute & VMO knee tracking capacity.',
+        activation_cue: 'Do not push off back foot; drive solely via lead heel.',
+      });
+      pushItem({
+        name: 'Seated Bent-Knee Soleus Calf Raises',
+        sets: 3,
+        reps: '15-20',
+        rest_seconds: 45,
+        notes: 'Balances straight-knee calf work by targeting the soleus cleanly.',
+        activation_cue: 'Hold 2s stretch at bottom of every rep.',
+      });
+    }
+    if (allowBodyweight) {
+      pushItem({
+        name: isAdvanced ? 'Bulgarian Split Squats (3s Tempo)' : 'Walking Lunges',
+        sets: 4,
+        reps: isAdvanced ? '10 each leg' : '16-20 total',
+        rest_seconds: 75,
+        notes: 'Unilateral leg balance and quad/glute hypertrophy (1-2 RIR).',
+        activation_cue: 'Load front foot evenly and keep knee tracking over toes.',
+      });
+      pushItem({
+        name: isAdvanced ? 'Nordic Hamstring Curl Negatives' : 'Single-Leg Glute Bridges',
+        sets: 3,
+        reps: isAdvanced ? '5-6' : '12 each leg',
+        rest_seconds: 90,
+        notes: 'Hamstring strength and knee-tendon resilience.',
+        activation_cue: 'Brace glutes hard to avoid hamstring cramping at bottom.',
+      });
+      pushItem({
+        name: 'Cossack Squats (Adductor & Hip Mobility Strength)',
+        sets: 3,
+        reps: '8-10 each side',
+        rest_seconds: 60,
+        notes: 'Frontal-plane hip strength, adductor flexibility, and ankle mobility.',
+        activation_cue: 'Keep planted heel flat and chest tall.',
+      });
+      pushItem({
+        name: 'Copenhagen Adductor Plank Hold',
+        sets: 3,
+        reps: '25-30s each side',
+        rest_seconds: 60,
+        notes: 'Groin/adductor durability & pelvic stability for squats and sprints.',
+        activation_cue: 'Keep hips lifted straight and squeeze inner thigh smoothly.',
+      });
+    }
+    pushItem({
+      name: allowWeights && !eq.bodyweightOnly ? 'Standing Calf Raises' : 'Single-Leg Calf Raises',
+      sets: 4,
+      reps: '12-15',
+      rest_seconds: 60,
+      notes: 'Full stretch pause at bottom, strong drive through big toe ball.',
+      activation_cue: 'Avoid bouncing at bottom stretch.',
+    });
+    pushItem({
+      name: 'Tibialis Wall Raises (Shin & Knee Protection)',
+      sets: 3,
+      reps: '15-20',
+      rest_seconds: 45,
+      notes: 'Balances lower-leg pull/push strength and protects patellar tendon.',
+      activation_cue: 'Pull toes high toward shins with pause at top.',
+    });
+    pushItem({
+      name:
+        isWeights && !eq.bodyweightOnly
+          ? eq.noCablesOrMachines
+            ? 'Decline Weighted Sit-ups / Hanging Leg Raises'
+            : 'Cable Rope Crunch (or Hanging Leg Raises)'
+          : isAdvanced
+            ? 'Dragon Flag Negatives'
+            : 'Dead Bug Core Control',
+      sets: 3,
+      reps: isWeights ? '12-15' : isAdvanced ? '6-8' : '12-16 total',
+      rest_seconds: 60,
+      notes: 'Spine-friendly core bracing stabilizing lower-body lifting.',
+      activation_cue: isWeights ? 'Flex thoracic spine smoothly keeping hips steady.' : 'Pin lower back down cleanly.',
+    });
+  } else if (category === 'recovery') {
+    const recoveryZone2Mins =
+      targetMinutes >= 150 ? '30 min steady' : targetMinutes >= 105 ? '25 min steady' : '20 min steady';
+    if (targetMinutes >= 70) {
+      pushItem({
+        name: 'Low-Impact Zone 2 Brisk Walk / Stationary Bike Flush',
+        sets: 1,
+        reps: recoveryZone2Mins,
+        rest_seconds: 30,
+        notes: 'Aerobic recovery flush boosting cardiovascular fitness without soreness.',
+        activation_cue: 'Keep heart rate steady at conversational nasal pace.',
+      });
+    }
+    pushItem({
+      name: allowWeights && !eq.noCablesOrMachines && !eq.bodyweightOnly ? 'Rope Face Pulls with External Rotation' : 'Band / Light Shoulder Dislocates & Scapular Slides',
+      sets: 3,
+      reps: '12-15',
+      rest_seconds: 45,
+      notes: 'Gentle blood flow for rotator cuff & thoracic posture (3 RIR).',
+      activation_cue: 'Keep neck relaxed and shoulder blades gliding smoothly.',
+    });
+    pushItem({
+      name: 'World\'s Greatest Stretch & Thoracic Openers',
+      sets: 2,
+      reps: '8 each side',
+      rest_seconds: 45,
+      notes: 'Restores hip flexor, thoracic, and hamstring mobility without fatigue.',
+      activation_cue: 'Move smoothly with calm nasal breaths.',
+    });
+    pushItem({
+      name: 'Dead Bug Core Control',
+      sets: 3,
+      reps: '12-16 total',
+      rest_seconds: 45,
+      notes: 'Deep core & pelvic control at zero spinal load (3 RIR).',
+      activation_cue: 'Exhale steadily while keeping lower back pinned flat.',
+    });
+    pushItem({
+      name: 'Wrist Flexor/Extensor & Forearm Prehab Flow',
+      sets: 2,
+      reps: '12-15',
+      rest_seconds: 45,
+      notes: 'Builds joint resilience for pressing and bar/ring work.',
+      activation_cue: 'Control gentle end-range pressure.',
+    });
+    pushItem({
+      name: 'Deep Ankle & Hip-Capsular 90/90 Mobility Flow',
+      sets: 2,
+      reps: '6 each side',
+      rest_seconds: 45,
+      notes: 'Restores hip internal/external rotation without tissue fatigue.',
+      activation_cue: 'Sit tall without rounding lumbar spine.',
+    });
+    if (targetMinutes < 70) {
+      pushItem({
+        name: 'Low-Impact Zone 2 Brisk Walk / Stationary Bike Flush',
+        sets: 1,
+        reps: '15 min steady',
+        rest_seconds: 30,
+        notes: 'Aerobic recovery flush boosting cardiovascular fitness without soreness.',
+        activation_cue: 'Keep heart rate steady at conversational nasal pace.',
+      });
+    }
+  } else {
+    // 'upper' or 'full_body'
+    if (allowWeights && !eq.bodyweightOnly) {
+      pushItem({
+        name: 'Incline Dumbbell Bench Press',
+        sets: 4,
+        reps: isAdvanced ? '6-10' : '8-12',
+        rest_seconds: 90,
+        notes: 'Balanced upper-chest & shoulder overload (1-2 RIR).',
+        activation_cue: 'Set bench 30 degrees and retract shoulder blades.',
+      });
+      pushItem({
+        name: 'Chest-Supported Dumbbell Row',
+        sets: 4,
+        reps: '8-12',
+        rest_seconds: 90,
+        notes: 'High-SFR upper-back hypertrophy without lumbar fatigue.',
+        activation_cue: 'Pinch shoulder blades together at top.',
+      });
+      pushItem({
+        name: 'Standing Dumbbell Lateral Raises',
+        sets: 3,
+        reps: '12-15',
+        rest_seconds: 60,
+        notes: 'Medial deltoid width with zero systemic burnout.',
+        activation_cue: 'Lead with elbows and depress traps.',
+      });
+      pushItem({
+        name: eq.noCablesOrMachines ? 'Chest-Supported Dumbbell Rear Delt Fly' : 'Rope Face Pulls with External Rotation',
+        sets: 3,
+        reps: '15',
+        rest_seconds: 60,
+        notes: 'Upper-back posture & shoulder prehab balance.',
+        activation_cue: 'Lead smoothly with thumbs back.',
+      });
+      pushItem({
+        name: 'Standing Incline Dumbbell Bicep Curl',
+        sets: 3,
+        reps: '10-12',
+        rest_seconds: 60,
+        notes: 'Direct biceps stretch and peak contraction.',
+        activation_cue: 'Keep elbows pinned steady beside torso.',
+      });
+      pushItem({
+        name: eq.noCablesOrMachines ? 'Overhead Dumbbell Triceps Extension' : 'Triceps Cable Rope Pushdowns',
+        sets: 3,
+        reps: '10-12',
+        rest_seconds: 60,
+        notes: 'Clean triceps isolation balancing pressing strength.',
+        activation_cue: 'Lock upper arms in place.',
+      });
+      pushItem({
+        name: 'Dumbbell Hammer Curls',
+        sets: 3,
+        reps: '10-12',
+        rest_seconds: 60,
+        notes: 'Brachialis & forearm durability across extended training blocks.',
+        activation_cue: 'Zero body swing; keep wrists neutral.',
+      });
+    } else {
+      pushItem({
+        name: isAdvanced ? 'Ring / Deficit Push-ups' : 'Decline / Tempo Push-ups',
+        sets: 4,
+        reps: '8-12',
+        rest_seconds: 90,
+        notes: 'Controlled horizontal push strength & hypertrophy (1-2 RIR).',
+        activation_cue: 'Squeeze glutes and brace hollow body.',
+      });
+      pushItem({
+        name: 'Inverted Horizontal Rows',
+        sets: 4,
+        reps: '8-12',
+        rest_seconds: 90,
+        notes: 'Balances pushing strength with mid-back development.',
+        activation_cue: 'Pull chest toward bar/rings cleanly.',
+      });
+      pushItem({
+        name: 'Elevated Pike Push-ups',
+        sets: 3,
+        reps: '6-10',
+        rest_seconds: 90,
+        notes: 'Vertical shoulder strength & overhead lockout stability.',
+        activation_cue: 'Elevate shoulders tall at top lockout.',
+      });
+      pushItem({
+        name: 'Bodyweight Ring / Bar Triceps Extensions',
+        sets: 3,
+        reps: '10-12',
+        rest_seconds: 60,
+        notes: 'Long-head triceps hypertrophy finishing pressing block cleanly.',
+        activation_cue: 'Maintain rigid plank.',
+      });
+      pushItem({
+        name: 'Bodyweight Ring / Bar Bicep Curls',
+        sets: 3,
+        reps: '10-12',
+        rest_seconds: 60,
+        notes: 'Elbow flexor strength & tendon conditioning.',
+        activation_cue: 'Keep elbows elevated.',
+      });
+      pushItem({
+        name: 'Prone Y-T-W Scapular Raises',
+        sets: 3,
+        reps: '12-15',
+        rest_seconds: 60,
+        notes: 'Rear delts & lower-trap joint resilience.',
+        activation_cue: 'Pull shoulders away from ears.',
+      });
+    }
+    if (!noLegs) {
+      pushItem({
+        name: allowWeights && !eq.bodyweightOnly ? 'Bulgarian Split Squats' : 'Bulgarian Split Squats / Cossack Squats',
+        sets: 3,
+        reps: '8-10 each leg',
+        rest_seconds: 75,
+        notes: 'Unilateral lower-body strength & hip balance.',
+        activation_cue: 'Drive smoothly through front heel.',
+      });
+      pushItem({
+        name: allowWeights && !eq.bodyweightOnly ? 'Standing Calf Raises' : 'Single-Leg Calf Raises',
+        sets: 3,
+        reps: '12-15',
+        rest_seconds: 60,
+        notes: 'Lower-leg ankle stiffness & stretch-pause hypertrophy.',
+        activation_cue: 'Full 1s pause at bottom stretch.',
+      });
+    }
+    pushItem({
+      name: isAdvanced ? 'Ab Wheel Rollouts (or Strict Hanging Toes-to-Bar)' : 'Hollow Body Hold',
+      sets: 3,
+      reps: isAdvanced ? '8-12' : '30-40s',
+      rest_seconds: 60,
+      notes: 'Anti-extension core stability finishing session cleanly.',
+      activation_cue: 'Keep lower back flat and core braced.',
+    });
+    pushItem({
+      name: 'Side Plank Rotation / Pallof Core Brace',
+      sets: 3,
+      reps: '30s each side',
+      rest_seconds: 45,
+      notes: 'Lateral core stability balancing whole-body loading.',
+      activation_cue: 'Keep hips stacked cleanly.',
+    });
+  }
+
+  // Conditioning / aerobic work-capacity finisher scaled dynamically to session window
+  if (category !== 'recovery') {
+    const cardioDurationLabel =
+      targetMinutes >= 165
+        ? '30 min steady'
+        : targetMinutes >= 135
+          ? '25 min steady'
+          : targetMinutes >= 105
+            ? '15-20 min steady'
+            : isFatLossOrEndurance
+              ? '15-20 min steady'
+              : '12 min steady';
+    pushItem({
+      name:
+        isFatLossOrEndurance || allowWeights
+          ? 'Zone 2 Incline Walk / Bike / Conditioning Finisher'
+          : 'Shadow Conditioning / Jump Rope / Mobility Cooldown',
+      sets: 1,
+      reps: cardioDurationLabel,
+      rest_seconds: 30,
+      notes: 'Work capacity & active aerobic conditioning to maximize session output without soreness.',
+      activation_cue: 'Maintain smooth rhythm and controlled nasal breathing.',
+    });
+  }
+
+  return prioritized.filter((candidate) => {
+    if (!candidate?.name) return false;
+    if (!wantsSkills && isCalisthenicsSkillExercise(candidate.name)) return false;
+    return !isExerciseUnsafeForAthlete(candidate.name, exclusions, { ...prefs, trainingType });
+  });
+}
+
+/**
+ * Ensures EVERY training day (whether AI-generated or deterministic baseline) matches
+ * the athlete's real session duration budget (e.g., 30m express vs 60m standard vs 120m 2-hour workout)
+ * by scaling primary working sets/rests and adding purposeful, non-redundant accessories,
+ * unilateral work, joint prehab, and core/conditioning finishers.
+ */
+export function calibrateMicrocycleToSessionDuration(microcycle, options = {}) {
+  if (!microcycle || !Array.isArray(microcycle.days) || microcycle.days.length === 0) {
+    return microcycle;
+  }
+
+  const combinedText = [
+    options.requirements,
+    options.training_requirements,
+    options.goalDescription,
+    options.primary_goal,
+    options.goal,
+    options.equipment,
+    options.available_equipment,
+    options.currentSkills,
+    options.current_skills,
+    options.notes,
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  const exclusions = detectUserExclusions(combinedText);
+  const prefs = parseOnboardingPreferences(options);
+  const calibration = parseAthleteSkillAndStrengthCalibration(options);
+  const resolvedDays = resolveWorkoutDays({ ...options, existingDays: microcycle.days });
+  const scheduleFatigue = analyzeScheduleFatigue(resolvedDays, prefs.sessionMinutes);
+  const volumeTarget = computeSessionVolumeTarget({
+    sessionMinutes: prefs.sessionMinutes,
+    level: calibration.effectiveLevel,
+    scheduleFatigue,
+  });
+
+  const trainingType = options.trainingType || 'calisthenics';
+  const wantsSkills = hasLearnSkillsGoal({ trainingType, ...options });
+  const goalsText = [
+    ...(Array.isArray(options.fitnessGoals) ? options.fitnessGoals : []),
+    ...(Array.isArray(options.weightGoals) ? options.weightGoals : []),
+    options.goalDescription || '',
+    options.requirements || '',
+  ]
+    .join(' ')
+    .toLowerCase();
+  const isFatLossOrEndurance = /lose_weight|improve_endurance|endurance|fat\s*loss|cut|lean/.test(
+    goalsText
+  );
+
+  const preSanitized = sanitizeMicrocycleExclusions(microcycle, {
+    ...options,
+    skipDayRenaming: true,
+  });
+
+  const calibratedDays = preSanitized.days.map((day) => {
+    const isRest =
+      day?.is_rest_day ||
+      (String(day?.workout_type || '').toLowerCase().includes('rest') &&
+        (!Array.isArray(day?.exercises) || day.exercises.length === 0));
+    if (isRest) return day;
+
+    const isRecovery = isLowCnsDayMeta(day);
+    let exercises = Array.isArray(day?.exercises) ? day.exercises.map((e) => ({ ...e })) : [];
+
+    // 1. Express & compact session density trim + rest pacing
+    if (prefs.sessionMinutes && prefs.sessionMinutes <= 25) {
+      if (exercises.length > 3) exercises = exercises.slice(0, 3);
+      if (!isRecovery) {
+        exercises = exercises.map((ex, idx) => ({
+          ...ex,
+          sets: Math.min(3, Math.max(2, Number(ex.sets) || 3)),
+          rest_seconds: Math.min(idx === 0 ? 75 : 60, Math.max(45, Number(ex.rest_seconds) || 60)),
+          notes:
+            idx < 2 && !String(ex.notes || '').toLowerCase().includes('superset')
+              ? `${ex.notes ? `${ex.notes} ` : ''}High-density 20-min pace (alternate cleanly or rest 60–75s).`.trim()
+              : ex.notes,
+        }));
+      }
+    } else if (prefs.sessionMinutes && prefs.sessionMinutes <= 35) {
+      if (exercises.length > 4) exercises = exercises.slice(0, 4);
+      if (!isRecovery) {
+        exercises = exercises.map((ex, idx) => ({
+          ...ex,
+          sets: Math.min(idx === 0 ? 4 : 3, Math.max(2, Number(ex.sets) || 3)),
+          rest_seconds: Math.min(idx < 2 ? 90 : 60, Math.max(45, Number(ex.rest_seconds) || 60)),
+        }));
+      }
+    } else if (prefs.sessionMinutes && prefs.sessionMinutes <= 48) {
+      if (exercises.length > 5) exercises = exercises.slice(0, 5);
+    }
+
+    // 2. Tune working sets & rest periods proportionally on primary & secondary lifts
+    if (!isRecovery && volumeTarget.targetMinutes >= 70) {
+      exercises = exercises.map((ex, idx) => {
+        const curSets = Math.max(1, Number(ex.sets) || 3);
+        const curRest = Math.max(45, Number(ex.rest_seconds) || 60);
+        const isTimedZone = /\bmin\b/i.test(String(ex.reps || ''));
+        if (isTimedZone) return ex;
+
+        let targetSets = curSets;
+        let targetRest = curRest;
+        if (idx < 2) {
+          targetSets = Math.max(curSets, volumeTarget.compoundSets);
+          targetRest = Math.max(
+            curRest,
+            volumeTarget.targetMinutes >= 135 ? 165 : volumeTarget.targetMinutes >= 105 ? 150 : 120
+          );
+        } else if (idx < 4) {
+          targetSets = Math.max(curSets, volumeTarget.secondarySets);
+          targetRest = Math.max(curRest, volumeTarget.targetMinutes >= 135 ? 120 : 90);
+        }
+        return {
+          ...ex,
+          sets: Math.min(5, targetSets),
+          rest_seconds: Math.min(180, targetRest),
+        };
+      });
+    } else if (!isRecovery && volumeTarget.targetMinutes >= 50) {
+      exercises = exercises.map((ex, idx) => {
+        if (idx === 0 && (Number(ex.sets) || 3) < volumeTarget.compoundSets) {
+          return {
+            ...ex,
+            sets: volumeTarget.compoundSets,
+            rest_seconds: Math.max(Number(ex.rest_seconds) || 90, 120),
+          };
+        }
+        return ex;
+      });
+    }
+
+    // 3. Append complementary non-duplicate exercises until duration & exercise count match the athlete's budget
+    const minNeeded = isRecovery ? volumeTarget.recoveryExercises : volumeTarget.minExercises;
+    const maxAllowed = isRecovery ? volumeTarget.recoveryExercises : volumeTarget.maxExercises;
+    const targetDurationMin = isRecovery
+      ? volumeTarget.recoveryMinutes
+      : Math.round(volumeTarget.targetMinutes * 0.88);
+
+    const category = isRecovery ? 'recovery' : classifyDayCategory(day, exclusions.noLegs);
+    const pool = buildDurationAccessoryPool({
+      category,
+      trainingType,
+      calibration,
+      prefs,
+      wantsSkills,
+      exclusions,
+      isFatLossOrEndurance,
+      targetMinutes: volumeTarget.targetMinutes,
+    });
+
+    const MOVEMENT_MODIFIER_WORDS = new Set([
+      'standing',
+      'seated',
+      'lying',
+      'heavy',
+      'strict',
+      'elevated',
+      'feet',
+      'foot',
+      'deficit',
+      'weighted',
+      'bodyweight',
+      'ring',
+      'rings',
+      'cable',
+      'rope',
+      'dumbbell',
+      'barbell',
+      'kettlebell',
+      'band',
+      'assisted',
+      'controlled',
+      'tempo',
+      'paused',
+      'pause',
+      'optional',
+      'full',
+      'rom',
+      'slow',
+      'eccentric',
+      'with',
+      'and',
+      'or',
+      'on',
+      'under',
+      'bar',
+      'table',
+      'floor',
+      'flat',
+      'deep',
+      'neutral',
+      'grip',
+      'wide',
+      'close',
+      'single',
+      'arm',
+      'leg',
+      'external',
+      'rotation',
+    ]);
+
+    const normalizeMovementText = (raw = '') =>
+      String(raw || '')
+        .toLowerCase()
+        .replace(/[-/]/g, ' ')
+        .replace(/\bpush\s+ups?\b/g, 'pushup')
+        .replace(/\bpull\s+ups?\b/g, 'pullup')
+        .replace(/\bchin\s+ups?\b/g, 'chinup')
+        .replace(/\braises\b/g, 'raise')
+        .replace(/\bcurls\b/g, 'curl')
+        .replace(/\brows\b/g, 'row')
+        .replace(/\bflyes\b|\bflies\b/g, 'fly')
+        .replace(/\bsquats\b/g, 'squat')
+        .replace(/\blunges\b/g, 'lunge')
+        .replace(/\bholds\b/g, 'hold')
+        .replace(/\bpresses\b/g, 'press')
+        .replace(/\bextensions\b/g, 'extension')
+        .replace(/\bpushdowns\b/g, 'pushdown')
+        .replace(/\bdips\b/g, 'dip')
+        .replace(/\bshrugs\b/g, 'shrug')
+        .replace(/\bbridges\b/g, 'bridge')
+        .replace(/\bthrusts\b/g, 'thrust')
+        .replace(/\bdeadlifts\b/g, 'deadlift')
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    const extractMovementEssence = (raw = '') => {
+      const noParens = String(raw || '').replace(/\([^)]*\)/g, ' ');
+      return normalizeMovementText(noParens)
+        .split(' ')
+        .filter((w) => w && !MOVEMENT_MODIFIER_WORDS.has(w))
+        .join(' ');
+    };
+
+    const MOVEMENT_PATTERN_TAGS = [
+      ['lateral_raise', /\blateral\s+raise\b/],
+      ['incline_press', /\bincline\b.*\bpress\b/],
+      ['pike_pushup', /\bpike\b.*\bpushup\b/],
+      ['inverted_row', /\binverted\b.*\b(?:row|pullup)\b/],
+      ['rear_delt_fly', /\brear\s+delt\s+fly\b|\breverse\s+pec\s+deck\b/],
+      ['face_pull', /\bface\s+pull\b/],
+      ['band_pull_apart', /\bband\s+pull\s*apart\b/],
+      ['pullover', /\bpullover\b/],
+      ['farmer_carry', /\bfarmer\b.*\bcarry\b|\bsuitcase\b.*\bcarry\b/],
+      ['pallof', /\bpallof\b/],
+      ['chest_fly', /\b(?:chest|pectoral|pec)\s+fly\b|\bpec\s+deck\b/],
+      ['overhead_triceps_ext', /\boverhead\b.*\btriceps?\s+extension\b/],
+      ['cross_body_triceps_ext', /\bcross\s+body\b.*\btriceps?\b/],
+      ['triceps_pushdown', /\btriceps?\b.*\bpushdown\b/],
+      ['bicep_curl', /\bbicep\s+curl\b|\bpelican\s+curl\b/],
+      ['hammer_curl', /\bhammer\s+curl\b/],
+      ['toes_to_bar', /\btoes\s+to\s+bar\b/],
+      ['hanging_leg_raise', /\bhanging\b.*\bleg\s+raise\b|\bhanging\s+knee\b/],
+      ['ab_wheel', /\bab\s+wheel\b/],
+      ['hollow_body', /\bhollow\s+body\b/],
+      ['dead_bug', /\bdead\s+bug\b/],
+      ['dragon_flag', /\bdragon\s+flag\b/],
+      ['standing_calf_raise', /\b(?:standing|single[\s-]?leg)\s+calf\s+raise\b/],
+      ['soleus_calf_raise', /\bsoleus\b.*\bcalf\s+raise\b|\bseated.*calf\s+raise\b/],
+      ['tibialis', /\btibialis\b/],
+      ['copenhagen', /\bcopenhagen\b/],
+      ['step_up', /\bstep\s*up\b/],
+      ['bulgarian_split_squat', /\bbulgarian\s+split\s+squat\b/],
+      ['nordic_curl', /\bnordic\b.*\bcurl\b/],
+      ['rdl', /\bromanian\s+deadlift\b|\brdl\b/],
+      ['glute_bridge', /\bglute\s+bridge\b|\bhip\s+thrust\b/],
+      ['walking_lunge', /\bwalking\s+lunge\b/],
+      ['scapular_pull', /\bscapular\s+(?:pullup|shrug)\b/],
+      ['dead_hang', /\bdead\s+hang\b/],
+      ['zone_2', /\bzone\s*2\b/],
+    ];
+
+    const getMovementTags = (raw = '') => {
+      const normalized = normalizeMovementText(raw);
+      const tags = [];
+      for (const [tag, regex] of MOVEMENT_PATTERN_TAGS) {
+        if (regex.test(normalized)) tags.push(tag);
+      }
+      return tags;
+    };
+
+    const existingList = exercises
+      .map((e) => String(e?.name || '').trim())
+      .filter(Boolean);
+    const usedNames = new Set(existingList.map((n) => n.toLowerCase()));
+    const usedEssences = new Set(existingList.map((n) => extractMovementEssence(n)).filter(Boolean));
+    const usedTags = new Set(existingList.flatMap((n) => getMovementTags(n)));
+
+    const hasExerciseCollision = (candidateName = '') => {
+      const norm = candidateName.trim().toLowerCase();
+      if (!norm || usedNames.has(norm)) return true;
+
+      const essence = extractMovementEssence(candidateName);
+      if (essence && usedEssences.has(essence)) return true;
+      for (const existingEssence of usedEssences) {
+        if (
+          essence.length >= 8 &&
+          existingEssence.length >= 8 &&
+          (existingEssence.includes(essence) || essence.includes(existingEssence))
+        ) {
+          return true;
+        }
+      }
+
+      const candidateTags = getMovementTags(candidateName);
+      if (candidateTags.some((tag) => usedTags.has(tag))) return true;
+
+      return false;
+    };
+
+    const getEstMins = () => estimateDayDurationMinutes({ ...day, exercises });
+    const hasZone2Already = exercises.some((ex) => /\bmin(?:utes?)?\b/i.test(String(ex?.reps || '')));
+    const zone2Candidate = pool.find((item) => /\bmin(?:utes?)?\b/i.test(String(item?.reps || '')));
+    const shouldAppendZone2 = Boolean(!isRecovery && volumeTarget.zone2Minutes > 0 && zone2Candidate && !hasZone2Already);
+    const strengthPool = shouldAppendZone2 ? pool.filter((item) => item !== zone2Candidate) : pool;
+    const strengthMaxAllowed = shouldAppendZone2 ? Math.max(1, maxAllowed - 1) : maxAllowed;
+
+    for (const candidate of strengthPool) {
+      const belowMinCount = exercises.length < (shouldAppendZone2 ? Math.max(1, minNeeded - 1) : minNeeded);
+      const belowTargetMins = getEstMins() < targetDurationMin && exercises.length < strengthMaxAllowed;
+      if (!belowMinCount && !belowTargetMins) break;
+      if (exercises.length >= strengthMaxAllowed) break;
+      if (hasExerciseCollision(candidate.name)) continue;
+
+      usedNames.add(candidate.name.trim().toLowerCase());
+      const addedEssence = extractMovementEssence(candidate.name);
+      if (addedEssence) usedEssences.add(addedEssence);
+      for (const tag of getMovementTags(candidate.name)) usedTags.add(tag);
+      exercises.push({ ...candidate });
+    }
+
+    if (shouldAppendZone2 && exercises.length < maxAllowed && !hasExerciseCollision(zone2Candidate.name)) {
+      usedNames.add(zone2Candidate.name.trim().toLowerCase());
+      for (const tag of getMovementTags(zone2Candidate.name)) usedTags.add(tag);
+      exercises.push({ ...zone2Candidate });
+    }
+
+    // 4. Fine-tune working sets & Zone 2 duration cleanly if a 1.5–3 hour session is still below target time
+    if (!isRecovery && volumeTarget.targetMinutes >= 90 && getEstMins() < targetDurationMin) {
+      for (let i = 0; i < exercises.length && getEstMins() < targetDurationMin; i++) {
+        const isTimedZone = /\bmin\b/i.test(String(exercises[i]?.reps || ''));
+        if (isTimedZone) continue;
+        const maxSetCap = i < 2 ? 5 : 4;
+        const currentSets = Number(exercises[i]?.sets) || 3;
+        if (currentSets < maxSetCap) {
+          exercises[i] = {
+            ...exercises[i],
+            sets: currentSets + 1,
+          };
+        }
+      }
+      // Second pass if still short on 2.5-3 hour sessions: allow primary 2 up to 5 sets & rest boost cleanly
+      if (volumeTarget.targetMinutes >= 135 && getEstMins() < targetDurationMin) {
+        for (let i = 0; i < Math.min(5, exercises.length) && getEstMins() < targetDurationMin; i++) {
+          const isTimedZone = /\bmin\b/i.test(String(exercises[i]?.reps || ''));
+          if (isTimedZone) continue;
+          const curRest = Number(exercises[i]?.rest_seconds) || 60;
+          if (curRest < (i < 3 ? 150 : 90)) {
+            exercises[i] = {
+              ...exercises[i],
+              rest_seconds: i < 3 ? 150 : 90,
+            };
+          }
+        }
+      }
+    }
+
+    return {
+      ...day,
+      exercises,
+    };
+  });
+
+  return sanitizeMicrocycleExclusions(
+    {
+      ...microcycle,
+      days: calibratedDays,
+    },
+    options
+  );
+}
+
 function tailorDaysToScheduleAndGoals(days, options = {}, prefs = {}) {
   const workoutDays = resolveWorkoutDays({ ...options, existingDays: days });
   const targetCount = workoutDays.length;
-  const scheduleFatigue = analyzeScheduleFatigue(workoutDays);
+  const scheduleFatigue = analyzeScheduleFatigue(workoutDays, prefs.sessionMinutes);
   const trainingType = options.trainingType || 'calisthenics';
   const wantsSkills = hasLearnSkillsGoal({ trainingType, ...options });
   const goalsText = [
@@ -1125,7 +2273,8 @@ function tailorDaysToScheduleAndGoals(days, options = {}, prefs = {}) {
     exercises: (day.exercises || []).map((ex, idx) => {
       let updated = { ...ex };
       if (scheduleFatigue.isEveryDay) {
-        updated.sets = Math.min(3, Math.max(2, Number(updated.sets) || 3));
+        const cap = idx < 2 ? scheduleFatigue.maxSetsPerCompound : scheduleFatigue.maxSetsPerAccessory;
+        updated.sets = Math.min(cap, Math.max(2, Number(updated.sets) || 3));
       } else if (scheduleFatigue.isHighFrequency) {
         const cap = idx < 2 ? scheduleFatigue.maxSetsPerCompound : scheduleFatigue.maxSetsPerAccessory;
         updated.sets = Math.min(cap, Math.max(2, Number(updated.sets) || 3));
@@ -1365,12 +2514,16 @@ export function buildScientificBaselineWeekOne(options = {}) {
               activation_cue: 'Pack lats and maintain unbroken leg drive.',
             },
             {
-              name: isAdvanced && !dumbbellsOnly ? 'Weighted Parallel Bar Dips (Chest Lean)' : 'Incline Dumbbell Press',
+              name: dumbbellsOnly
+                ? 'Incline Dumbbell Press'
+                : isAdvanced
+                  ? 'Incline Barbell Bench Press (Controlled Pause)'
+                  : 'Incline Dumbbell Press',
               sets: 3,
               reps: isAdvanced ? '6-8' : '8-10',
               rest_seconds: isAdvanced ? 120 : 90,
               notes: isAdvanced
-                ? 'High-tension upper/lower chest overload at 1-2 RIR with strict full range.'
+                ? 'High-tension upper chest overload at 1-2 RIR with strict full range.'
                 : 'Set bench at 30 degrees. Focus on clavicular chest contraction at the apex (1-2 RIR).',
               activation_cue: 'Keep elbows tucked at 45-degree angle.',
             },
@@ -1423,9 +2576,11 @@ export function buildScientificBaselineWeekOne(options = {}) {
               activation_cue: 'Initiate pull through scapular retraction.',
             },
             {
-              name: isAdvanced
-                ? 'Weighted Pull-ups (or Heavy Neutral Lat Pulldown)'
-                : 'Neutral-Grip Lat Pulldown',
+              name: dumbbellsOnly
+                ? 'Heavy Dumbbell Pullover (Straight-Arm Stretch)'
+                : isAdvanced
+                  ? 'Heavy Neutral-Grip Lat Pulldown'
+                  : 'Neutral-Grip Lat Pulldown',
               sets: isAdvanced ? 4 : 3,
               reps: isAdvanced ? '6-8' : '8-10',
               rest_seconds: isAdvanced ? 120 : 90,
@@ -1669,7 +2824,7 @@ export function buildScientificBaselineWeekOne(options = {}) {
           workout_type: 'Leg Strength & Posterior Chain',
           exercises: [
             {
-              name: isAdvanced ? 'Heavy Barbell Back Squat (or Weighted Pistol Squat)' : 'Barbell / Kettlebell Goblet Squats',
+              name: isAdvanced ? 'Weighted Pistol Squats (or Weighted Split Squats)' : 'Weighted Bulgarian Split Squats / Cossack Squats',
               sets: 4,
               reps: isAdvanced ? '5-8' : '8-10',
               rest_seconds: isAdvanced ? 150 : 120,
@@ -1809,12 +2964,18 @@ export function buildScientificBaselineWeekOne(options = {}) {
                   activation_cue: 'Claw floor with fingertips to control balance.',
                 }
               : {
-                  name: isAdvanced ? 'Weighted Parallel Bar Dips (or Heavy Bench Press)' : 'Decline / Deficit Strict Push-ups',
+                  name: dumbbellsOnly
+                    ? isAdvanced
+                      ? 'Heavy Flat Dumbbell Press (1s Pause)'
+                      : 'Flat Dumbbell Bench Press'
+                    : isAdvanced
+                      ? 'Heavy Barbell Bench Press (Controlled Pause)'
+                      : 'Flat Barbell Bench Press',
                   sets: 4,
-                  reps: isAdvanced ? '5-8' : '10-12',
-                  rest_seconds: isAdvanced ? 120 : 90,
-                  notes: 'Heavy upper chest/pushing overload at 1-2 RIR.',
-                  activation_cue: 'Screw hands in and maintain hollow core.',
+                  reps: isAdvanced ? '5-7' : '8-10',
+                  rest_seconds: isAdvanced ? 150 : 120,
+                  notes: 'Heavy horizontal pressing overload at 1-2 RIR.',
+                  activation_cue: 'Pack lats into bench and maintain unbroken leg drive.',
                 },
             {
               name: isAdvanced ? 'Weighted Parallel Bar Dips' : 'Parallel Bar Dips',
@@ -2060,7 +3221,7 @@ export function buildScientificBaselineWeekOne(options = {}) {
           exercises: [
             {
               name: isElite
-                ? 'Strict Pistol Squats (Weighted / Deficit)'
+                ? 'Strict Deficit Pistol Squats (3s Eccentric)'
                 : isAdvanced
                   ? 'Full Pistol Squats (or Box-Assisted Single-Leg Squat)'
                   : 'Bodyweight Deep Squats',
@@ -2258,13 +3419,14 @@ export function buildScientificBaselineWeekOne(options = {}) {
 
   const adaptedDays = tailorDaysToScheduleAndGoals(baseWeek.days, options, prefs);
   const resolvedDays = resolveWorkoutDays({ ...options, existingDays: adaptedDays });
-  const scheduleFatigue = analyzeScheduleFatigue(resolvedDays);
+  const scheduleFatigue = analyzeScheduleFatigue(resolvedDays, prefs.sessionMinutes);
   const focusSummaryParts = [];
   if (scheduleFatigue.isEveryDay) {
     focusSummaryParts.push('7-Day Daily Fatigue-Managed Split');
   } else if (scheduleFatigue.isHighFrequency) {
     focusSummaryParts.push(`${scheduleFatigue.daysPerWeek}-Day High-Frequency Recovery-Balanced`);
   }
+  if (prefs.sessionMinutes) focusSummaryParts.push(`${prefs.sessionMinutes}m Sessions`);
   if (options.timeframe) focusSummaryParts.push(`Timeline: ${options.timeframe}`);
   if (options.goalDescription) focusSummaryParts.push(options.goalDescription.slice(0, 80));
 
@@ -2277,7 +3439,7 @@ export function buildScientificBaselineWeekOne(options = {}) {
     days: adaptedDays,
   };
 
-  return sanitizeMicrocycleExclusions(enrichedWeek, options);
+  return calibrateMicrocycleToSessionDuration(enrichedWeek, options);
 }
 
 /**

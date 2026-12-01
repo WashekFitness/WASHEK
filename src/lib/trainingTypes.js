@@ -1,5 +1,10 @@
 import { hasLearnSkillsGoal } from './programExclusions.js';
-import { resolveWorkoutDays, analyzeScheduleFatigue } from './workoutSchedule.js';
+import {
+  resolveWorkoutDays,
+  analyzeScheduleFatigue,
+  parseOnboardingPreferences,
+  computeSessionVolumeTarget,
+} from './workoutSchedule.js';
 import { buildAiCalibrationDirective } from './athleteCalibration.js';
 
 // Training type configurations
@@ -148,7 +153,13 @@ function buildContext(data = {}, wantsSkills = true) {
   } = data;
 
   const workoutDays = resolveWorkoutDays(data);
-  const scheduleFatigue = analyzeScheduleFatigue(workoutDays);
+  const prefs = parseOnboardingPreferences(data);
+  const scheduleFatigue = analyzeScheduleFatigue(workoutDays, prefs.sessionMinutes);
+  const volumeTarget = computeSessionVolumeTarget({
+    sessionMinutes: prefs.sessionMinutes,
+    level: data.level,
+    scheduleFatigue,
+  });
   const parts = [buildAthleteProfile(data)];
 
   parts.push(`TRAINING MODALITY: ${trainingType || 'calisthenics'}`);
@@ -156,25 +167,58 @@ function buildContext(data = {}, wantsSkills = true) {
     `EXACT WORKOUT DAYS (${workoutDays.length} days/week): ${workoutDays.join(', ')}. You MUST create EXACTLY ${workoutDays.length} workout day(s) per week in chronological order, and each day_name MUST start with the exact weekday name (e.g., "${workoutDays[0]} - Upper Push Hypertrophy"). NEVER write "Day 1", "Day 2", etc.`
   );
 
+  const sessionArchitectureGuide =
+    volumeTarget.targetMinutes >= 135
+      ? `5-BLOCK ATHLETIC MARATHON ARCHITECTURE FOR 2.5–3 HOUR (${volumeTarget.targetMinutes}-MIN) SESSIONS (ZERO JUNK VOLUME):
+- Do NOT return a 4-exercise or 6-exercise workout! Fill the athlete's full ${Math.round((volumeTarget.targetMinutes / 60) * 10) / 10}-hour training window with ${volumeTarget.minExercises}–${volumeTarget.maxExercises} non-redundant exercises totaling ~${volumeTarget.minSets}–${volumeTarget.maxSets} total working sets per primary day:
+  1. BLOCK 1 (Exercises 1–2 · Fresh CNS Priority): Primary skill progression (if Learn Skills is active) and/or top heavy compound lift (4–5 sets, 150–180s rest, 1–2 RIR + warm-up ramp sets).
+  2. BLOCK 2 (Exercises 3–4 · Secondary Compound Strength & Volume): Two complementary multi-joint pressing/pulling/lower angles (4 sets each, 120s rest, 1–2 RIR).
+  3. BLOCK 3 (Exercises 5–9 · Targeted Hypertrophy, Unilateral & Weak-Point Work): High-SFR isolations & unilateral stabilizers aligned with goals/lagging muscles (3–4 sets each, 60–90s rest, 1–2 RIR).
+  4. BLOCK 4 (Exercises 10–12 · Joint Prehab, Tendon Care & Direct Core Compression): Rotator cuff/scapular/wrist/calf resilience + direct anti-extension/compression core (3 sets, 60s rest).
+  5. BLOCK 5 (Final Block · Zone-2 Aerobic Work-Capacity & Recovery Cooldown): ${volumeTarget.zone2Minutes || 25} min steady Zone-2 aerobic work or mobility cooldown so every minute counts without excessive soreness.`
+      : volumeTarget.targetMinutes >= 105
+        ? `MULTI-BLOCK ARCHITECTURE FOR 2-HOUR (${volumeTarget.targetMinutes}-MIN) SESSIONS (MAKE EVERY MINUTE WORTH IT — ZERO JUNK VOLUME):
+- Do NOT generate a quick 3–4 exercise, 25-minute workout! Fill the athlete's ~${volumeTarget.targetMinutes}-minute session (${Math.round((volumeTarget.targetMinutes / 60) * 10) / 10} hours) with ${volumeTarget.minExercises}–${volumeTarget.maxExercises} purposeful, non-redundant exercises totaling ~${volumeTarget.minSets}–${volumeTarget.maxSets} total working sets per primary training day:
+  1. BLOCK 1 (Exercises 1–2 · Fresh CNS Priority): Primary skill progression (if Learn Skills is active) and/or heavy primary compound lift (4–5 sets, 120–180s rest, 1–2 RIR).
+  2. BLOCK 2 (Exercises 3–4 · Secondary Compound Strength & Volume): Complementary multi-joint angle (e.g. incline press + dips, or vertical + horizontal pulls, 3–4 sets each, 90–120s rest).
+  3. BLOCK 3 (Exercises 5–7 · Targeted Hypertrophy, Unilateral & Weak-Point Work): High-SFR isolations & unilateral stabilizers aligned with goals/lagging muscles (e.g. lateral delts, arms, rear delts, calves/hamstrings, unilateral split squats/rows, 3–4 sets each, 60–90s rest).
+  4. BLOCK 4 (Exercises 8–10 · Core Compression, Joint Prehab & Conditioning Finisher): Direct core work, scapular/rotator-cuff prehab, and conditioning/aerobic capacity work if goal supports it (3 sets, 45–75s rest).`
+        : volumeTarget.targetMinutes >= 68
+          ? `STRUCTURED EXTENDED SESSION (~${volumeTarget.targetMinutes} MIN):
+- Program ${volumeTarget.minExercises}–${volumeTarget.maxExercises} exercises totaling ~${volumeTarget.minSets}–${volumeTarget.maxSets} working sets per primary day: 2 primary compounds/skills (4 sets, 120–150s rest), 2 secondary compounds (3–4 sets, 90s rest), and 2–5 targeted hypertrophy accessories, joint prehab, and core finishers (3 sets, 60–75s rest).`
+          : volumeTarget.targetMinutes >= 38
+            ? `COMPLETE FOCUSED SESSION (~${volumeTarget.targetMinutes} MIN):
+- Program ${volumeTarget.minExercises}–${volumeTarget.maxExercises} exercises totaling ~${volumeTarget.minSets}–${volumeTarget.maxSets} working sets per day: 1–2 primary compounds/skills (3–4 sets, 90–150s rest), 1–2 secondary compounds (3 sets, 75–90s rest), plus 1–2 hypertrophy/weak-point accessories and direct core/prehab (3 sets, 60s rest).`
+            : volumeTarget.targetMinutes >= 26
+              ? `TIME-EFFICIENT EXPRESS SESSION (~${volumeTarget.targetMinutes} MIN):
+- Program ${volumeTarget.minExercises}–${volumeTarget.maxExercises} high-yield compound/antagonist exercises totaling ~${volumeTarget.minSets}–${volumeTarget.maxSets} sets with crisp 60–90s rests so the athlete finishes smoothly inside ${volumeTarget.targetMinutes} minutes.`
+              : `ULTRA-DENSE MICRO / SUPERSET EXPRESS SESSION (~${volumeTarget.targetMinutes} MIN):
+- Program EXACTLY ${volumeTarget.minExercises}–${volumeTarget.maxExercises} maximum-bang-for-your-buck compound or antagonist-paired exercises totaling ${volumeTarget.minSets}–${volumeTarget.maxSets} sets (3 sets each, crisp 60–75s rest or alternating supersets). Zero fluff, zero long isolation queues so every single minute counts inside ${volumeTarget.targetMinutes} minutes!`;
+
+  parts.push(
+    `SESSION DURATION & WORKOUT VOLUME BUDGET (STRICT): Target ~${volumeTarget.targetMinutes} minutes per workout (${volumeTarget.explicit ? 'EXPLICITLY REQUESTED BY ATHLETE' : 'standard full-length training session'}).
+${sessionArchitectureGuide}`
+  );
+
   if (scheduleFatigue.isEveryDay) {
     parts.push(
       `DAILY / 7-DAY-PER-WEEK FATIGUE MANAGEMENT (CRITICAL): The athlete selected ALL 7 DAYS per week (every day, zero full rest days). You MUST engineer the split so they can train all 7 days safely WITHOUT overtraining, joint overuse, or CNS burnout:
 - NEVER hit the same primary muscle group heavily on consecutive days (guarantee 48–72 hours recovery between heavy sessions for chest, back, shoulders, and legs).
 - NEVER place heavy spinal/axial loading (squats, deadlifts, heavy barbell rows) on back-to-back days.
-- Cap working sets per exercise at 2–3 focused sets (3–4 exercises max per day) so total weekly volume stays inside Maximum Recoverable Volume.
-- Make 2 non-consecutive days (e.g. Day 4 / Thursday and Day 7 / Sunday) LOW-CNS ACTIVE-RECOVERY & JOINT-CARE DAYS (2–3 RIR, zero failure, focusing on core stability, scapular/rotator-cuff resilience, mobility, light blood-flow conditioning, or crisp low-fatigue skill technique if skills are requested).
+- Keep primary training days at ${volumeTarget.minExercises}–${volumeTarget.maxExercises} well-spaced exercises (~${volumeTarget.compoundSets} sets on primary lifts, 3 sets on accessories/isolations/prehab) so each session fills ~${volumeTarget.targetMinutes} minutes productively via low-fatigue hypertrophy accessories, core, and mobility without systemic CNS burnout.
+- Make 2 non-consecutive days (e.g. Day 4 / Thursday and Day 7 / Sunday) LOW-CNS ACTIVE-RECOVERY & JOINT-CARE DAYS (2–3 RIR, zero failure, focusing on mobility flows, scapular/rotator-cuff resilience, core stability, light blood-flow Zone-2 conditioning, or crisp low-fatigue skill alignment if skills are requested).
 - Enforce 1–2 RIR on primary training days and 2–3 RIR on recovery-modulated days.`
     );
   } else if (scheduleFatigue.isHighFrequency) {
     parts.push(
       `HIGH-FREQUENCY / CONSECUTIVE-DAY FATIGUE MANAGEMENT (CRITICAL): The athlete trains ${scheduleFatigue.daysPerWeek} days/week (up to ${scheduleFatigue.maxConsecutiveDays} consecutive days).
 - Rotate muscle groups intelligently (e.g., Push / Pull / Legs / Active Conditioning or Upper / Lower / Weak-Point) so no primary muscle group is trained heavily back-to-back.
-- Cap working sets at 3 sets per exercise (3–4 exercises/day) to control systemic fatigue and tendon load across consecutive days.
+- Use ${volumeTarget.minExercises}–${volumeTarget.maxExercises} complementary exercises (~${volumeTarget.compoundSets} sets on main lifts, 3–4 on targeted low-fatigue isolations/prehab/core) to match their ~${volumeTarget.targetMinutes}-minute session duration without consecutive spinal/CNS overload.
 - Include at least one lower-CNS conditioning/mobility/core-focused session when 5+ consecutive days are scheduled, and keep all compounds at 1–2 RIR.`
     );
   } else {
     parts.push(
-      `FATIGUE BUDGET (${workoutDays.length} days/week): Distribute push, pull, legs, and core stimulus evenly across their ${workoutDays.length} selected days, enforce 1–2 RIR on primary lifts, and keep every session efficient with zero junk volume.`
+      `FATIGUE BUDGET (${workoutDays.length} days/week): Distribute push, pull, legs, and core stimulus evenly across their ${workoutDays.length} selected days, enforce 1–2 RIR on primary lifts, and fill their full ~${volumeTarget.targetMinutes}-minute training window with purposeful compounds, accessories, prehab, and core work (zero filler or redundant junk volume).`
     );
   }
 
@@ -208,7 +252,7 @@ function buildContext(data = {}, wantsSkills = true) {
   }
 
   if (equipment) {
-    parts.push(`AVAILABLE EQUIPMENT (STRICT): ${equipment} (ONLY program exercises the athlete can actually perform with this equipment.)`);
+    parts.push(`AVAILABLE EQUIPMENT (STRICT): ${equipment} (ONLY use equipment compatible with the athlete's selected TRAINING MODALITY (${trainingType || 'calisthenics'}). Having access to "everything" or a full gym NEVER permits switching disciplines — keep Calisthenics 100% bodyweight/calisthenics, Weighted Calisthenics 100% loaded/unweighted calisthenics, and Weight Training 100% weights.)`);
   }
 
   if (requirements) {
@@ -342,11 +386,10 @@ If the user typed anywhere in their onboarding profile that something hurts, tha
 ── PREMIER EXERCISE SELECTION — HIGHEST VALUE, ZERO GIMMICKS OR DANGEROUS LIFTS ──
 - Program ONLY the gold-standard, time-tested, highest-yield exercises that maximize muscular and neural adaptation with optimal joint health.
 - NEVER select stupid, dangerous, high-risk, or gimmick exercises (e.g., behind-the-neck presses, upright rows with severe internal rotation, unstable surface circus stunts, uncontrolled ballistic lifts, extreme spinal flexion under heavy load, kipping or uncontrolled jerking movements).
-- Prioritize premier exercises tailored to the user's circumstances, experience level, and equipment:
-  * Upper Push: Barbell/Dumbbell Flat & Incline Bench Press, Weighted or Strict Parallel Dips, Strict Push-ups, Overhead Barbell/Dumbbell Press, Lateral Raises, Tricep Rope Pushdowns.
-  * Upper Pull: Strict Pull-ups/Chin-ups, Lat Pulldowns, Chest-Supported Rows, Barbell Bent-Over Rows, Inverted Rows, Cable Rope Face Pulls, Incline Dumbbell Curls.
-  * Lower Body (when legs are trained): Barbell/Dumbbell Back Squats, Romanian Deadlifts (RDLs), Bulgarian Split Squats, Leg Press, Walking Lunges, Goblet Squats, Hamstring Curls, Nordic Hamstring Negatives, Standing Calf Raises.
-  * Core: Hanging Leg/Knee Raises, Ab Wheel Rollouts, Cable Woodchoppers, Hollow Body Holds.
+- Prioritize premier exercises strictly within the athlete's selected TRAINING MODALITY, tailored to their circumstances, experience level, and equipment:
+  * If Weight Training or Hybrid: Barbell/Dumbbell Flat & Incline Bench Press, Overhead Barbell/Dumbbell Press, Barbell/Chest-Supported Rows, Lat Pulldowns, Lateral Raises, Triceps Pushdowns, Incline Dumbbell Curls, Barbell/Dumbbell Squats, Romanian Deadlifts (RDLs), Leg Press, Hamstring Curls, Standing Calf Raises.
+  * If Calisthenics or Weighted Calisthenics: Strict/Weighted Pull-ups & Chin-ups, Parallel Bar or Ring Dips, Strict/Ring/Pike Push-ups, Inverted Horizontal Rows, Pistol/Bulgarian Split Squats, Nordic Hamstring Negatives, Cossack Squats, Single-Leg Calf Raises.
+  * Core (matching modality): Hanging Leg/Knee Raises, Ab Wheel Rollouts, Hollow Body Holds, Dragon Flags (calisthenics), Cable Woodchoppers/Crunches (weights).
 - Every exercise must be purposeful, biomechanically sound, and safe for long-term progression.`;
 
 // ------------------------------------------------------------
@@ -357,14 +400,16 @@ function getTrainingTypeRules(trainingType, wantsSkills = true) {
   switch (trainingType) {
     case 'calisthenics':
       if (!wantsSkills) {
-        return `TRAINING TYPE: CALISTHENICS (NO SKILL WORK — STRENGTH, HYPERTROPHY & CONDITIONING ONLY)
+        return `TRAINING TYPE: CALISTHENICS ONLY (NO SKILL WORK — STRENGTH, HYPERTROPHY & CONDITIONING ONLY)
+- EXCLUSIVE DISCIPLINE LOCK (NON-NEGOTIABLE): Program 100% PURE CALISTHENICS & BODYWEIGHT movements (pull-up bars, rings, dip bars, parallettes, floor, resistance bands). Even if the athlete has access to a full gym or "everything", NEVER include barbells, dumbbells, kettlebells, cables, gym machines, bench presses, lat pulldowns, or weight-lifting routines — they chose pure Calisthenics, NOT Weights or Hybrid.
 - GOAL ACCELERATION: Drive bodyweight muscle growth, raw strength, fat loss/recomp, and conditioning toward the athlete's selected goals as fast as safely possible.
 - ZERO SKILLS MANDATE (STRICT): The athlete did NOT choose "Learn Skills" as a goal. Do NOT program ANY calisthenics skills, skill holds, or gymnastics skill progressions (NO handstands, handstand push-ups, muscle-ups, planches, front levers, back levers, elbow levers, human flags, L-sits, V-sits, mannas, or frog stands).
 - HIGH STIMULUS-TO-FATIGUE (SFR): Use premier compound bodyweight exercises (strict pull-ups, chin-ups, inverted rows, parallel bar dips, push-ups, elevated pike push-ups, squats, lunges, Nordic negatives, hanging leg/knee raises, hollow body holds) with zero junk volume.
 - REST INTERVALS: Prescribe 90-150s rest on primary bodyweight compounds and 60-90s on accessories.
 - BALANCED PUSH/PULL: Equalize horizontal and vertical pulling to protect shoulders from internal rotation.`;
       }
-      return `TRAINING TYPE: CALISTHENICS
+      return `TRAINING TYPE: CALISTHENICS ONLY
+- EXCLUSIVE DISCIPLINE LOCK (NON-NEGOTIABLE): Program 100% PURE CALISTHENICS & BODYWEIGHT movements (pull-up bars, rings, dip bars, parallettes, floor, resistance bands). Even if the athlete has access to a full gym or "everything", NEVER include barbells, dumbbells, kettlebells, cables, gym machines, bench presses, lat pulldowns, or weight-lifting routines — they chose pure Calisthenics, NOT Weights or Hybrid.
 - GOAL ACCELERATION: Drive bodyweight strength, skill acquisition (handstands, planche, levers, muscle-ups), and relative power toward the athlete's goals as fast as safely possible.
 - FATIGUE & TENDON MANAGEMENT: Calisthenics straight-arm holds place severe mechanical strain on distal biceps tendons, wrists, and shoulders. High-demand skills MUST be programmed first while the CNS is completely fresh. Keep all skill attempts at 1-2 RIR (stop 2-3 seconds before failure) to build neural pathways without frying connective tissues.
 - HIGH STIMULUS-TO-FATIGUE (SFR): Use premier compound bodyweight exercises (strict pull-ups, parallel bar dips, pike/handstand push-ups, hollow body holds) with zero junk volume.
@@ -373,22 +418,25 @@ function getTrainingTypeRules(trainingType, wantsSkills = true) {
 
     case 'weighted_calisthenics':
       if (!wantsSkills) {
-        return `TRAINING TYPE: WEIGHTED CALISTHENICS (NO SKILL WORK — LOADED & BODYWEIGHT STRENGTH ONLY)
+        return `TRAINING TYPE: WEIGHTED CALISTHENICS ONLY (NO SKILL WORK — LOADED & BODYWEIGHT STRENGTH ONLY)
+- EXCLUSIVE DISCIPLINE LOCK (NON-NEGOTIABLE): Keep 100% of exercises within WEIGHTED & BODYWEIGHT CALISTHENICS (weighted pull-ups/chin-ups, weighted parallel bar dips, weighted push-ups, weighted inverted rows, weighted pistol/belt squats, Nordic curls, rings/parallettes/bars using dip belt, weight vest, plates, or dumbbells strictly as attached load). Even if the athlete has access to a full gym or "everything", NEVER convert this into bodybuilding/powerlifting routines (NO bench presses, cable flyes, lat pulldowns, leg presses, leg extensions, machine rows, or dumbbell lateral-raise/curl splits).
 - GOAL ACCELERATION: Rapidly build elite relative and absolute pulling, pushing, and lower-body strength through weighted pull-ups, weighted dips, weighted push-ups, and loaded bodyweight variations.
 - ZERO SKILLS MANDATE (STRICT): The athlete did NOT choose "Learn Skills" as a goal. Do NOT include any static gymnastics or calisthenics skills (NO handstands, muscle-ups, planches, front/back levers, human flags, L-sits, or V-sits). Focus 100% on strength, hypertrophy, and conditioning.
 - FATIGUE & JOINT MANAGEMENT: Adding load to bodyweight movements multiplies joint shear forces. Always enforce 1-2 RIR on primary compounds (never grind to failure). Prescribe 120-180s rest on primary weighted compounds to manage systemic fatigue and maintain high force production.
 - PROGRESSION VELOCITY: Use double progression—hit the top of the rep range (e.g. 5-6 reps) with textbook lockout before adding external load (+2.5 to 5 lbs).
 - ACCESSORY RESILIENCE: Include scapular pull-up shrugs, inverted rows, and core work to insulate wrists, elbows, and shoulders.`;
       }
-      return `TRAINING TYPE: WEIGHTED CALISTHENICS
+      return `TRAINING TYPE: WEIGHTED CALISTHENICS ONLY
+- EXCLUSIVE DISCIPLINE LOCK (NON-NEGOTIABLE): Keep 100% of exercises within WEIGHTED & BODYWEIGHT CALISTHENICS (weighted pull-ups/chin-ups, weighted parallel bar dips, weighted push-ups, weighted inverted rows, weighted pistol/belt squats, Nordic curls, and calisthenics skills — using dip belt, weight vest, plates, or dumbbells strictly as attached load). Even if the athlete has access to a full gym or "everything", NEVER convert this into bodybuilding/powerlifting routines (NO bench presses, cable flyes, lat pulldowns, leg presses, leg extensions, machine rows, or dumbbell lateral-raise/curl splits).
 - GOAL ACCELERATION: Rapidly build elite relative and absolute pulling and pushing strength through weighted pull-ups, weighted dips, and loaded bodyweight variations.
 - FATIGUE & JOINT MANAGEMENT: Adding load to bodyweight movements multiplies joint shear forces. Always enforce 1-2 RIR on primary compounds (never grind to failure). Prescribe 120-180s rest on primary weighted compounds to manage systemic fatigue and maintain high force production.
 - NEURAL SEQUENCING: Unweighted skill practice (e.g. handstand balance, lever holds) must strictly precede heavy loaded sets.
 - PROGRESSION VELOCITY: Use double progression—hit the top of the rep range (e.g. 5-6 reps) with textbook lockout before adding external load (+2.5 to 5 lbs).
-- ACCESSORY RESILIENCE: Include scapular pull-up shrugs, face pulls, and grip work to insulate wrists, elbows, and shoulders.`;
+- ACCESSORY RESILIENCE: Include scapular pull-up shrugs, inverted rows, and grip work to insulate wrists, elbows, and shoulders.`;
 
     case 'weights':
-      return `TRAINING TYPE: WEIGHT TRAINING
+      return `TRAINING TYPE: WEIGHT TRAINING ONLY
+- EXCLUSIVE DISCIPLINE LOCK (NON-NEGOTIABLE): Program 100% WEIGHT TRAINING exercises (barbells, dumbbells, cables, machines matching their equipment). Even if the athlete has access to pull-up bars, rings, or "everything", keep the program 100% Weight Training — do NOT turn this into a calisthenics or hybrid program or add bodyweight skill holds (that is reserved strictly for Calisthenics or Hybrid).
 - GOAL ACCELERATION: Maximize muscle hypertrophy and raw strength as fast as safely possible through progressive mechanical tension.
 - FATIGUE MANAGEMENT: Maximize Stimulus-to-Fatigue Ratio (SFR). Eliminate junk volume by programming 3-4 intense, focused working sets per exercise. Keep primary barbell/dumbbell compounds at 1-2 RIR (RPE 8-9) to avoid CNS exhaustion and excessive muscle damage that impairs recovery.
 - NEURAL SEQUENCING: Heavy multi-joint compounds (Squats, Bench Press, Rows, Overhead Press, RDLs) placed first, followed by secondary compounds and isolation accessories.
@@ -427,7 +475,7 @@ Every workout program generated MUST actively manage fatigue while driving the a
 
 2. STIMULUS-TO-FATIGUE RATIO (SFR) & ZERO JUNK VOLUME:
    - High SFR exercise selection: Prioritize movements that deliver high mechanical tension and motor recruitment to the target tissue with minimal spinal/axial exhaustion and minimal joint shear.
-   - Eliminate junk volume: 3 to 4 focused, high-intent working sets per exercise create the ideal adaptive stimulus. Excessive sets (5+ sloppy sets) create fatigue debt that halts progress for days without additional growth.
+   - Eliminate junk volume: prescribe 3–4 focused, high-intent working sets per exercise (up to 4–5 on primary lifts in extended 90–180 min sessions, or 2–3 dense compound/superset sets in 20–30 min sessions). Fill longer training windows with complementary angles, unilateral stabilizers, joint prehab, core, and Zone-2 capacity rather than endless sloppy sets on a single lift.
 
 3. NEURAL HIERARCHY & EXERCISE SEQUENCING:
    - Always place the most neurologically demanding exercises (${wantsSkills ? 'technical calisthenics skills, ' : ''}heavy compound barbell/weighted lifts, primary bodyweight compounds, explosive movements) at the very START of the session when the nervous system and stabilizers are fresh.
@@ -509,6 +557,7 @@ function buildProgramPrompt(
 ) {
   const wantsSkills = hasLearnSkillsGoal({ trainingType, ...data });
   const context = buildContext({ ...data, trainingType }, wantsSkills);
+  const includeWeightsNote = trainingType === 'weights' || trainingType === 'hybrid';
 
   return `You are Kael, an expert ${
     trainingType || 'fitness'
@@ -522,9 +571,7 @@ ${LEG_TRAINING_MANDATE}
 
 ${HUNTER_STEIN_METHOD}
 
-${HUNTER_STEIN_WEIGHTS_NOTE}
-
-${buildRecoveryRules(wantsSkills)}
+${includeWeightsNote ? `${HUNTER_STEIN_WEIGHTS_NOTE}\n\n` : ''}${buildRecoveryRules(wantsSkills)}
 
 ${buildAdaptationRules(adaptationHistory)}
 
@@ -535,7 +582,7 @@ ${buildAdaptationRules(adaptationHistory)}
 4. Neural Sequencing: Place ${wantsSkills ? 'highest skill demands and heavy compound lifts' : 'heavy compound lifts and primary bodyweight movements'} at the beginning of each session when the athlete is fresh.
 5. Prescribe adequate rest periods (90-180s on primary compound lifts, 60-90s on accessories) for complete neuromuscular recovery.
 6. Progress exercise difficulty, load, reps, sets, density, or quality strategically using double progression.
-7. Eliminate junk volume: prescribe 3-4 high-intent sets per exercise; do not inflate volume needlessly.
+7. Eliminate junk volume: calibrate exercise count and working sets directly to the athlete's SESSION DURATION & WORKOUT VOLUME BUDGET (using secondary angles, isolations, unilateral work, core, and prehab to fill longer 90–120+ minute sessions productively).
 8. Include appropriate recovery days and balanced agonist/antagonist volume.
 9. Include deload/reduced-fatigue periods when justified by the program structure and athlete context.
 10. Respect available equipment and stated restrictions.${!wantsSkills ? ' Do NOT include any calisthenics skill exercises (no handstands, planches, levers, muscle-ups, human flags, L-sits, or V-sits).' : ''}
@@ -791,7 +838,13 @@ export function buildWeekPrompt(
     .replace(SCHEMA_INSTRUCTION, '');
 
   const workoutDays = resolveWorkoutDays({ trainingType, ...data });
-  const scheduleFatigue = analyzeScheduleFatigue(workoutDays);
+  const prefs = parseOnboardingPreferences(data);
+  const scheduleFatigue = analyzeScheduleFatigue(workoutDays, prefs.sessionMinutes);
+  const volumeTarget = computeSessionVolumeTarget({
+    sessionMinutes: prefs.sessionMinutes,
+    level: data.level,
+    scheduleFatigue,
+  });
 
   return `${baseRules}
 
@@ -802,19 +855,23 @@ SCHEDULE & NAMING MANDATE (STRICT):
 - Program EXACTLY ${workoutDays.length} workout day(s) for these exact days: ${workoutDays.join(', ')}.
 - Every day's "day_name" MUST start with the exact weekday name (for example: "${workoutDays[0]} - Upper Push Hypertrophy"), NEVER "Day 1", "Day 2", etc.
 
+SESSION DURATION & VOLUME TARGET (STRICT — DO NOT UNDER-PROGRAM):
+- Target workout duration: ~${volumeTarget.targetMinutes} minutes per session.
+- Include ${volumeTarget.minExercises}–${volumeTarget.maxExercises} distinct, complementary exercises on primary training days (~${volumeTarget.minSets}–${volumeTarget.maxSets} total working sets per session; ${volumeTarget.recoveryExercises} exercises on Low-CNS recovery days). Never return a short 3–4 exercise session when the athlete has ${volumeTarget.targetMinutes >= 75 ? '75–120+' : '50+'} minutes available!
+
 FATIGUE MANAGEMENT & GOAL ACCELERATION MANDATE:
 - Program workouts to manage fatigue and drive towards EVERY SINGLE ONE of the athlete's selected goals and typed preferences as fast as safely possible.
 - This Week 1 serves as the foundation for the full 12-week periodized program, so every movement must align with their equipment, skill level, timeframe, lagging priorities, and injury restrictions.
 - EXACT SKILL & STRENGTH STARTING CALIBRATION (STRICT): Respect the athlete's exact current skills, working lifts, and experience tier ("beginner", "intermediate", "advanced", "elite"). NEVER regress an advanced or skilled athlete back to beginner prerequisites they already surpass (e.g., if they already have Front Lever Touch, Full Planche, Muscle-Ups, Freestanding HSPU, or heavy barbell PRs, start directly at their current/next progression tier — NEVER assign Tuck Front Lever, Wall Handstand Holds, or beginner circuits).${
     scheduleFatigue.isEveryDay
-      ? '\n- 7-DAY EVERY-DAY RULE: Alternate primary muscle groups so no muscle is stressed heavily on back-to-back days, cap sets at 2–3 per exercise, and dedicate 2 non-consecutive days (e.g. Thursday & Sunday) to low-CNS active recovery, core stability, joint care, and light skill/mobility work (2–3 RIR).'
+      ? `\n- 7-DAY EVERY-DAY RULE: Alternate primary muscle groups so no muscle is stressed heavily on back-to-back days, target ${volumeTarget.minExercises}–${volumeTarget.maxExercises} smartly distributed exercises (~${volumeTarget.compoundSets} sets on main lifts, 3 on low-fatigue accessories/prehab/core), and dedicate 2 non-consecutive days (e.g. Thursday & Sunday) to low-CNS active recovery, core stability, joint care, and light skill/mobility work (2–3 RIR).`
       : scheduleFatigue.isHighFrequency
-        ? `\n- HIGH-FREQUENCY RULE (${workoutDays.length} days): Prevent consecutive-day muscle/spinal overlap, cap sets at 3 per exercise, and include at least one low-CNS conditioning/mobility/core day.`
+        ? `\n- HIGH-FREQUENCY RULE (${workoutDays.length} days): Prevent consecutive-day muscle/spinal overlap, program ${volumeTarget.minExercises}–${volumeTarget.maxExercises} exercises filling ~${volumeTarget.targetMinutes} minutes via low-fatigue isolations/prehab/core, and include at least one low-CNS conditioning/mobility/core day.`
         : ''
   }
 - Enforce 1-2 RIR on primary compounds (never grind to muscular failure) with 90-180s rest to preserve CNS and accelerate strength adaptations.
 - Place highest ${wantsSkills ? 'neural/skill' : 'compound strength'} demands first in each workout.${!wantsSkills ? '\n- ZERO SKILLS POLICY: The athlete did NOT choose "Learn Skills" as a goal — do NOT include any handstands, muscle-ups, planches, front/back levers, human flags, L-sits, V-sits, or skill holds.' : ''}
-- Eliminate junk volume (2-4 high-quality sets per exercise depending on weekly frequency) and fit any stated session duration budget.
+- Strictly fit the ~${volumeTarget.targetMinutes}-minute session duration budget with high-value compounds, accessories, prehab, and core work (zero filler).
 - Strictly exclude every exercise the athlete said hurts, aggravates a stated injury, or cannot do, along with any biomechanically related movement that could stress that area.
 - Balance push/pull movements for joint longevity while respecting every equipment constraint, focus area, and injury/limitation stated in onboarding.
 

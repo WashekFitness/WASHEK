@@ -4,6 +4,7 @@ import { queryClientInstance } from '@/lib/query-client';
 import {
   buildScientificBaselineWeekOne,
   buildSingleWeekMicrocycle,
+  calibrateMicrocycleToSessionDuration,
   WEEK_CONFIGS,
 } from '@/lib/periodizationEngine';
 import {
@@ -11,7 +12,11 @@ import {
   hasLearnSkillsGoal,
 } from '@/lib/programExclusions';
 import { buildWeekPrompt } from '@/lib/trainingTypes';
-import { resolveWorkoutDays, analyzeScheduleFatigue } from '@/lib/workoutSchedule';
+import {
+  resolveWorkoutDays,
+  analyzeScheduleFatigue,
+  parseSessionMinutesFromText,
+} from '@/lib/workoutSchedule';
 import {
   checkProgramGenerationLock,
   recordProgramGenerated,
@@ -114,6 +119,7 @@ export async function generateNewProgram(options = {}) {
 
   let localCachedUser = null;
   let previousTrainingDays = null;
+  let previousSessionMinutes = null;
   try {
     const rawUser = localStorage.getItem('washek_user');
     if (rawUser) localCachedUser = JSON.parse(rawUser);
@@ -126,6 +132,8 @@ export async function generateNewProgram(options = {}) {
       const parsedProg = JSON.parse(rawProg);
       previousTrainingDays =
         parsedProg?.training_days || parsedProg?.macrocycle?.training_days || null;
+      previousSessionMinutes =
+        parsedProg?.macrocycle?.athlete_profile?.session_minutes || null;
     }
   } catch {
     // ignore storage errors
@@ -224,6 +232,15 @@ export async function generateNewProgram(options = {}) {
     goalDescription: primaryGoal,
   });
 
+  const sessionMinutes =
+    Number(options.sessionMinutes ?? options.session_minutes) ||
+    parseSessionMinutesFromText(`${requirements} ${primaryGoal}`) ||
+    Number(profile?.session_minutes) ||
+    Number(localCachedUser?.session_minutes) ||
+    Number(user?.user_metadata?.session_minutes) ||
+    Number(previousSessionMinutes) ||
+    60;
+
   const userOptions = {
     firstName: athleteName,
     language,
@@ -240,6 +257,7 @@ export async function generateNewProgram(options = {}) {
     gender,
     age,
     workoutDays,
+    sessionMinutes,
   };
 
   // 3. Generate Week 1 microcycle (AI with quick fallback to scientific baseline)
@@ -319,6 +337,7 @@ export async function generateNewProgram(options = {}) {
       fitnessGoals,
       weightGoals,
       workoutDays,
+      sessionMinutes,
     };
 
     const aiPromise = supabaseApi.ai.invoke({
@@ -353,6 +372,7 @@ export async function generateNewProgram(options = {}) {
     weekOne = buildScientificBaselineWeekOne(userOptions);
   } else {
     weekOne = sanitizeMicrocycleExclusions(weekOne, userOptions);
+    weekOne = calibrateMicrocycleToSessionDuration(weekOne, userOptions);
   }
 
   // 4. Build all 12 weeks with periodization progressions
@@ -443,6 +463,7 @@ export async function generateNewProgram(options = {}) {
         training_requirements: requirements,
         current_skills: currentSkills,
         workout_days: workoutDays,
+        session_minutes: sessionMinutes,
       },
       phases: mesocycles.map((m) => ({
         name: m.name,
@@ -575,6 +596,7 @@ export async function generateNewProgram(options = {}) {
         training_type: trainingType,
         fitness_level: fitnessLevel,
         training_days: workoutDays,
+        session_minutes: sessionMinutes,
         last_program_generated_at: nowIso,
         calorie_target: personalizedNutrition.calories,
         protein_target: personalizedNutrition.protein,
