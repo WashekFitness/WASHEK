@@ -2641,12 +2641,13 @@ async function streamAI({
   });
 
   const streamController = new AbortController();
-  let streamHardTimer = setTimeout(() => streamController.abort(), 48000);
+  let streamHardTimer = setTimeout(() => streamController.abort(), 75000);
   let stallTimer = null;
   const resetStallTimer = () => {
     if (stallTimer) clearTimeout(stallTimer);
-    stallTimer = setTimeout(() => streamController.abort(), 14000);
+    stallTimer = setTimeout(() => streamController.abort(), 25000);
   };
+  let lastStreamFailure = null;
 
   try {
     resetStallTimer();
@@ -2693,12 +2694,12 @@ async function streamAI({
       };
     }
 
-    if (res.status === 503) {
+    if (res.status === 503 || res.status === 504) {
       const errData = await res.json().catch(() => ({}));
-      return {
+      lastStreamFailure = {
         __ai_error: true,
-        message: errData?.error || 'Coach Kael is temporarily experiencing high demand. Please try again in a moment.',
-        code: errData?.error_code || 'AI_HIGH_DEMAND',
+        message: errData?.error || 'Streaming failed.',
+        code: errData?.error_code || (res.status === 503 ? 'AI_HIGH_DEMAND' : 'AI_TIMEOUT'),
         details: errData,
       };
     }
@@ -2751,8 +2752,7 @@ async function streamAI({
         if (
           fatalStreamError.error_code === 'SUBSCRIPTION_REQUIRED' ||
           fatalStreamError.error_code === 'FEATURE_REQUIRES_PLAN' ||
-          fatalStreamError.error_code === 'KAEL_LIMIT_REACHED' ||
-          fatalStreamError.error_code === 'AI_HIGH_DEMAND'
+          fatalStreamError.error_code === 'KAEL_LIMIT_REACHED'
         ) {
           return {
             __ai_error: true,
@@ -2761,10 +2761,13 @@ async function streamAI({
             details: fatalStreamError,
           };
         }
-        throw new Error(fatalStreamError.error);
-      }
-
-      if (fullText.trim()) {
+        lastStreamFailure = {
+          __ai_error: true,
+          message: fatalStreamError.error,
+          code: fatalStreamError.error_code || 'AI_GENERATION_FAILED',
+          details: fatalStreamError,
+        };
+      } else if (fullText.trim()) {
         return {
           content: fullText.trim(),
           quota,
@@ -2774,6 +2777,13 @@ async function streamAI({
     }
   } catch (streamErr) {
     console.warn('[streamAI] Stream error, falling back to unary invokeAI:', streamErr);
+    if (streamErr?.name === 'AbortError') {
+      lastStreamFailure = {
+        __ai_error: true,
+        message: 'Coach Kael took longer than expected to respond. Please tap Retry.',
+        code: 'AI_TIMEOUT',
+      };
+    }
   } finally {
     clearTimeout(streamHardTimer);
     if (stallTimer) clearTimeout(stallTimer);
@@ -2790,7 +2800,7 @@ async function streamAI({
   });
 
   if (fallback && fallback.__ai_error) {
-    return fallback;
+    return fallback.code ? fallback : (lastStreamFailure || fallback);
   }
 
   const text =
@@ -2913,7 +2923,7 @@ async function invokeAI({
     })();
 
     const invokeController = new AbortController();
-    const invokeTimer = setTimeout(() => invokeController.abort(), 45000);
+    const invokeTimer = setTimeout(() => invokeController.abort(), 55000);
     let res;
     try {
       res = await fetch('/api/ai-generate', {
@@ -2995,7 +3005,9 @@ async function invokeAI({
       return {
         __ai_error: true,
         message: errData?.error || 'AI generation failed.',
-        code: errData?.error_code || (res.status === 503 ? 'AI_HIGH_DEMAND' : 'AI_ERROR'),
+        code:
+          errData?.error_code ||
+          (res.status === 503 ? 'AI_HIGH_DEMAND' : res.status === 504 ? 'AI_TIMEOUT' : 'AI_ERROR'),
         details: errData,
       };
     }
@@ -3027,6 +3039,14 @@ async function invokeAI({
       }
     }
   } catch (geminiError) {
+    if (geminiError?.name === 'AbortError') {
+      return {
+        __ai_error: true,
+        message: 'Coach Kael took longer than expected to respond. Please tap Retry.',
+        code: 'AI_TIMEOUT',
+        details: geminiError,
+      };
+    }
     console.warn('[invokeAI] Local Google Gemini endpoint error, falling back to Supabase function:', geminiError);
   }
 

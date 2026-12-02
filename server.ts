@@ -5601,23 +5601,34 @@ async function resolveAuthoritativeAiUser(
           autoRefreshToken: false,
         },
       });
-      const { data: userData, error: userError } = await supabaseUser.auth.getUser(rawToken);
+      const { data: userData, error: userError } = await Promise.race([
+        supabaseUser.auth.getUser(rawToken),
+        new Promise<{ data: null; error: { message: string } }>((resolve) =>
+          setTimeout(() => resolve({ data: null, error: { message: 'auth_lookup_timeout' } }), 3000)
+        ),
+      ]);
       if (!userError && userData?.user?.id) {
         const userId = userData.user.id;
         const jwtEmail = userData.user.email ? String(userData.user.email).toLowerCase().trim() : null;
         const profileLookupDb = getServiceRoleSupabase() || supabaseUser;
-        let { data: profileRow } = await profileLookupDb
-          .from('profiles')
-          .select('id, email, subscription_plan, subscription_status, subscription_cancelled_at, subscription_grace_until, subscription_updated_at, kael_msg_count, kael_msg_month, timezone')
-          .eq('id', userId)
-          .maybeSingle();
-
-        if (!profileRow && jwtEmail && getServiceRoleSupabase()) {
-          const { data: emailProfileRow } = await adminDb
+        let { data: profileRow } = await Promise.race([
+          profileLookupDb
             .from('profiles')
             .select('id, email, subscription_plan, subscription_status, subscription_cancelled_at, subscription_grace_until, subscription_updated_at, kael_msg_count, kael_msg_month, timezone')
-            .ilike('email', jwtEmail)
-            .maybeSingle();
+            .eq('id', userId)
+            .maybeSingle(),
+          new Promise<{ data: null }>((resolve) => setTimeout(() => resolve({ data: null }), 2000)),
+        ]);
+
+        if (!profileRow && jwtEmail && getServiceRoleSupabase()) {
+          const { data: emailProfileRow } = await Promise.race([
+            adminDb
+              .from('profiles')
+              .select('id, email, subscription_plan, subscription_status, subscription_cancelled_at, subscription_grace_until, subscription_updated_at, kael_msg_count, kael_msg_month, timezone')
+              .ilike('email', jwtEmail)
+              .maybeSingle(),
+            new Promise<{ data: null }>((resolve) => setTimeout(() => resolve({ data: null }), 2000)),
+          ]);
           if (emailProfileRow) profileRow = emailProfileRow;
         }
 
@@ -5629,12 +5640,18 @@ async function resolveAuthoritativeAiUser(
           email,
         });
 
-        const synced = await syncStripeEntitlementViaSupabaseEdge({
+        const syncedPromise = syncStripeEntitlementViaSupabaseEdge({
           rawToken,
           userId: profileRow?.id || userId,
           email,
           cancelledAtIso: profileRow?.subscription_cancelled_at || null,
         });
+        const synced = opts.skipSlowEmailStripeSync
+          ? await Promise.race([
+              syncedPromise,
+              new Promise<null>((resolve) => setTimeout(() => resolve(null), 1200)),
+            ])
+          : await syncedPromise;
         if (synced?.downgraded) {
           effectivePlan = 'free';
         } else if (
@@ -5661,10 +5678,16 @@ async function resolveAuthoritativeAiUser(
               profileRow?.subscription_cancelled_at || null
             ).catch(() => null);
           } else {
-            const syncedByEmail = await syncStripeEntitlementByEmail(
+            const emailSyncPromise = syncStripeEntitlementByEmail(
               email,
               profileRow?.subscription_cancelled_at || null
             );
+            const syncedByEmail = opts.skipSlowEmailStripeSync
+              ? await Promise.race([
+                  emailSyncPromise,
+                  new Promise<null>((resolve) => setTimeout(() => resolve(null), 1200)),
+                ])
+              : await emailSyncPromise;
             if (syncedByEmail?.customerFound && !syncedByEmail.active) {
               effectivePlan = 'free';
               if (getServiceRoleSupabase()) {
@@ -5756,28 +5779,41 @@ async function resolveAuthoritativeAiUser(
     });
 
     if (resolvedEmail) {
-      const syncedByEmail = await syncStripeEntitlementByEmail(
-        resolvedEmail,
-        profileRow?.subscription_cancelled_at || null
-      );
-      if (syncedByEmail?.customerFound && !syncedByEmail.active) {
-        effectivePlan = 'free';
-      } else if (
-        syncedByEmail?.active &&
-        syncedByEmail.plan !== 'free' &&
-        hasRequiredServerPlan(syncedByEmail.plan, effectivePlan) &&
-        syncedByEmail.plan !== effectivePlan
-      ) {
+      if (opts.skipSlowEmailStripeSync && effectivePlan !== 'free') {
+        syncStripeEntitlementByEmail(
+          resolvedEmail,
+          profileRow?.subscription_cancelled_at || null
+        ).catch(() => null);
+      } else {
+        const emailSyncPromise = syncStripeEntitlementByEmail(
+          resolvedEmail,
+          profileRow?.subscription_cancelled_at || null
+        );
+        const syncedByEmail = opts.skipSlowEmailStripeSync
+          ? await Promise.race([
+              emailSyncPromise,
+              new Promise<null>((resolve) => setTimeout(() => resolve(null), 1200)),
+            ])
+          : await emailSyncPromise;
+        if (syncedByEmail?.customerFound && !syncedByEmail.active) {
+          effectivePlan = 'free';
+        } else if (
+          syncedByEmail?.active &&
+          syncedByEmail.plan !== 'free' &&
+          hasRequiredServerPlan(syncedByEmail.plan, effectivePlan) &&
+          syncedByEmail.plan !== effectivePlan
+        ) {
         effectivePlan = syncedByEmail.plan;
         const targetUid = profileRow?.id || (isValidUUID(resolvedUid) ? resolvedUid : null);
-        if (getServiceRoleSupabase() && targetUid) {
-          updateProfileSubscriptionSafely(adminDb, targetUid, {
-            subscription_plan: syncedByEmail.plan,
-            subscription_status: syncedByEmail.status || 'active',
-            subscription_grace_until: null,
-            subscription_cancelled_at: null,
-            subscription_updated_at: new Date().toISOString(),
-          }, {}).catch(() => {});
+          if (getServiceRoleSupabase() && targetUid) {
+            updateProfileSubscriptionSafely(adminDb, targetUid, {
+              subscription_plan: syncedByEmail.plan,
+              subscription_status: syncedByEmail.status || 'active',
+              subscription_grace_until: null,
+              subscription_cancelled_at: null,
+              subscription_updated_at: new Date().toISOString(),
+            }, {}).catch(() => {});
+          }
         }
       }
     }
@@ -5819,16 +5855,25 @@ async function resolveAuthoritativeKaelUsageSnapshot(params: {
 
   if (authCtx.isVerifiedJwt && authCtx.userId) {
     try {
-      let { data: rpcUsage, error: rpcErr } = await authCtx.client.rpc('get_kael_usage', {
-        p_timezone: effectiveTz,
-      });
-      if (rpcErr && rpcErr.code === 'PGRST202') {
-        const fallbackRes = await authCtx.client.rpc('get_kael_usage');
-        if (!fallbackRes.error) {
-          rpcUsage = fallbackRes.data;
-          rpcErr = null;
+      const rpcAttempt = (async () => {
+        let { data: rpcUsage, error: rpcErr } = await authCtx.client.rpc('get_kael_usage', {
+          p_timezone: effectiveTz,
+        });
+        if (rpcErr && rpcErr.code === 'PGRST202') {
+          const fallbackRes = await authCtx.client.rpc('get_kael_usage');
+          if (!fallbackRes.error) {
+            rpcUsage = fallbackRes.data;
+            rpcErr = null;
+          }
         }
-      }
+        return { rpcUsage, rpcErr };
+      })();
+      const { rpcUsage, rpcErr } = await Promise.race([
+        rpcAttempt,
+        new Promise<{ rpcUsage: null; rpcErr: null }>((resolve) =>
+          setTimeout(() => resolve({ rpcUsage: null, rpcErr: null }), 2000)
+        ),
+      ]);
       if (!rpcErr && rpcUsage && typeof rpcUsage.used === 'number') {
         const candidateMonth = String(rpcUsage.monthKey || '').trim();
         if (/^\d{4}-\d{2}$/.test(candidateMonth)) {
@@ -5846,11 +5891,14 @@ async function resolveAuthoritativeKaelUsageSnapshot(params: {
   let tableUsed = 0;
   if (adminDb && authCtx.userId && isValidUUID(authCtx.userId)) {
     try {
-      const { data: uRow } = await adminDb
-        .from('kael_usage')
-        .select('message_count, month_key')
-        .eq('user_id', authCtx.userId)
-        .maybeSingle();
+      const { data: uRow } = await Promise.race([
+        adminDb
+          .from('kael_usage')
+          .select('message_count, month_key')
+          .eq('user_id', authCtx.userId)
+          .maybeSingle(),
+        new Promise<{ data: null }>((resolve) => setTimeout(() => resolve({ data: null }), 1500)),
+      ]);
       if (uRow && uRow.month_key === currentMonthKey && typeof uRow.message_count === 'number') {
         tableUsed = Math.max(0, Number(uRow.message_count));
       }
@@ -6535,30 +6583,52 @@ app.post('/api/ai-generate', async (req, res) => {
 
     let lastError: any = null;
     const modelErrors: string[] = [];
+    const attemptOutcomes: Array<{ model: string; isCapacity: boolean; isTimeout: boolean; msg: string }> = [];
     let response: any = null;
     let successfulModel = activeModels[0];
 
-    const isHighDemandError = (msg: string) => {
+    const isCapacityOr503Error = (msg: string) => {
       const m = String(msg || '').toLowerCase();
       return (
-        m.includes('503') ||
+        /\b503\b/.test(m) ||
+        m.includes('status":503') ||
         m.includes('unavailable') ||
         m.includes('high demand') ||
         m.includes('overloaded') ||
-        m.includes('resource_exhausted')
+        m.includes('model is overloaded') ||
+        m.includes('too many requests')
       );
     };
 
-    const isTransientUpstreamError = (msg: string) => {
+    const isTimeoutOrAbortError = (msg: string, errObj?: any) => {
       const m = String(msg || '').toLowerCase();
       return (
-        isHighDemandError(m) ||
+        errObj?.name === 'AbortError' ||
         m.includes('abort') ||
         m.includes('timeout') ||
+        m.includes('timed out') ||
+        m.includes('etimedout')
+      );
+    };
+
+    const isTransientUpstreamError = (msg: string, errObj?: any) => {
+      const m = String(msg || '').toLowerCase();
+      return (
+        isCapacityOr503Error(m) ||
+        isTimeoutOrAbortError(m, errObj) ||
+        m.includes('resource_exhausted') ||
         m.includes('econnreset') ||
-        m.includes('etimedout') ||
         m.includes('fetch failed')
       );
+    };
+
+    const markHydrogenCooldownIfNeeded = (modelName: string, errMsg: string) => {
+      if (modelName !== 'gemini-4-hydrogen') return;
+      if (errMsg.includes('GenerateRequestsPerDay') || /per\s*day/i.test(errMsg)) {
+        hydrogenDailyExhaustedUntil = Date.now() + 5 * 60 * 1000;
+      } else if (errMsg.includes('RESOURCE_EXHAUSTED')) {
+        hydrogenDailyExhaustedUntil = Date.now() + 30 * 1000;
+      }
     };
 
     const buildSchemaFallbackHint = (schemaObj: any): string => {
@@ -6573,7 +6643,7 @@ app.post('/api/ai-generate', async (req, res) => {
     const runModelOnce = async (
       currentModel: string,
       timeoutMs: number,
-      opts: { dropResponseSchema?: boolean; omitThinkingConfig?: boolean } = {}
+      opts: { dropResponseSchema?: boolean } = {}
     ) => {
       const callConfig: Record<string, any> = { ...config };
       let callParts = parts;
@@ -6588,24 +6658,17 @@ app.post('/api/ai-generate', async (req, res) => {
           );
         }
       }
-      // Omit prohibited sampling parameters for gemini-4 and 3.8 series per gemini-api guidelines
+      // Omit prohibited sampling parameters for gemini-4 and 3.8 series per gemini-api guidelines;
+      // keep ThinkingLevel.LOW on gemini-4-hydrogen so retries don't fall back to slower HIGH thinking.
       if (currentModel.includes('gemini-4') || currentModel.includes('3.8')) {
         delete callConfig.temperature;
         delete callConfig.topP;
         delete callConfig.topK;
-        if (opts.omitThinkingConfig) {
-          delete callConfig.thinkingConfig;
-        } else if (!callConfig.thinkingConfig) {
-          callConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
-        }
+        callConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
       } else if (currentModel.includes('gemini-3')) {
-        if (opts.omitThinkingConfig) {
-          delete callConfig.thinkingConfig;
-        } else if (!callConfig.thinkingConfig) {
-          callConfig.thinkingConfig = {
-            thinkingLevel: type === 'form_analysis' ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL,
-          };
-        }
+        callConfig.thinkingConfig = {
+          thinkingLevel: type === 'form_analysis' ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL,
+        };
       }
 
       const controller = new AbortController();
@@ -6634,10 +6697,10 @@ app.post('/api/ai-generate', async (req, res) => {
       type === 'form_analysis'
         ? 35000
         : type === 'microcycle' || type === 'structure'
-          ? 24000
+          ? 28000
           : ['weekly_update', 'food_scan', 'food_barcode', 'progress_photo'].includes(type)
-            ? 15000
-            : 9000;
+            ? 20000
+            : 22000;
 
     let sawTransient = false;
     for (const currentModel of activeModels) {
@@ -6650,14 +6713,15 @@ app.post('/api/ai-generate', async (req, res) => {
         lastError = modelErr;
         const errMsg = modelErr?.message || String(modelErr);
         modelErrors.push(`[${currentModel}] ${errMsg}`);
+        attemptOutcomes.push({
+          model: currentModel,
+          isCapacity: isCapacityOr503Error(errMsg),
+          isTimeout: isTimeoutOrAbortError(errMsg, modelErr),
+          msg: errMsg,
+        });
         console.warn(`[Gemini API] Model "${currentModel}" failed:`, errMsg);
-        if (
-          currentModel === 'gemini-4-hydrogen' &&
-          (errMsg.includes('GenerateRequestsPerDay') || errMsg.includes('RESOURCE_EXHAUSTED'))
-        ) {
-          hydrogenDailyExhaustedUntil = Date.now() + 10 * 60 * 1000;
-        }
-        if (isTransientUpstreamError(errMsg)) {
+        markHydrogenCooldownIfNeeded(currentModel, errMsg);
+        if (isTransientUpstreamError(errMsg, modelErr)) {
           sawTransient = true;
         }
       }
@@ -6666,9 +6730,9 @@ app.post('/api/ai-generate', async (req, res) => {
     // Alternating staggered retries across active models if transient 503/timeout/abort errors occur;
     // when responseSchema constrained decoding is slow/congested, drop responseSchema while keeping JSON MIME
     if (!response && sawTransient) {
-      const retryDelays = [500, 1200, 2200];
+      const retryDelays = [400, 1000];
       for (const [retryIdx, baseDelay] of retryDelays.entries()) {
-        const jitter = Math.floor(Math.random() * 250);
+        const jitter = Math.floor(Math.random() * 200);
         await new Promise((r) => setTimeout(r, baseDelay + jitter));
         const retryHydrogenOk = Date.now() >= hydrogenDailyExhaustedUntil;
         const retryPool = retryHydrogenOk
@@ -6676,9 +6740,8 @@ app.post('/api/ai-generate', async (req, res) => {
           : ['gemini-3.1-flash-lite'];
         const retryModel = retryPool[retryIdx % retryPool.length];
         try {
-          response = await runModelOnce(retryModel, Math.max(primaryTimeoutMs, 10000), {
+          response = await runModelOnce(retryModel, Math.max(primaryTimeoutMs, 22000), {
             dropResponseSchema: Boolean(config.responseSchema),
-            omitThinkingConfig: retryIdx >= 1,
           });
           successfulModel = retryModel;
           break;
@@ -6686,13 +6749,14 @@ app.post('/api/ai-generate', async (req, res) => {
           lastError = retryErr;
           const errMsg = retryErr?.message || String(retryErr);
           modelErrors.push(`[${retryModel}#retry${retryIdx + 1}] ${errMsg}`);
-          if (
-            retryModel === 'gemini-4-hydrogen' &&
-            (errMsg.includes('GenerateRequestsPerDay') || errMsg.includes('RESOURCE_EXHAUSTED'))
-          ) {
-            hydrogenDailyExhaustedUntil = Date.now() + 10 * 60 * 1000;
-          }
-          if (!isTransientUpstreamError(errMsg)) {
+          attemptOutcomes.push({
+            model: retryModel,
+            isCapacity: isCapacityOr503Error(errMsg),
+            isTimeout: isTimeoutOrAbortError(errMsg, retryErr),
+            msg: errMsg,
+          });
+          markHydrogenCooldownIfNeeded(retryModel, errMsg);
+          if (!isTransientUpstreamError(errMsg, retryErr)) {
             break;
           }
         }
@@ -6701,10 +6765,14 @@ app.post('/api/ai-generate', async (req, res) => {
 
     if (!response) {
       const combinedMessage = modelErrors.join(' | ') || lastError?.message || 'All Gemini models failed to respond.';
+      const allCapacityOrHighDemand =
+        attemptOutcomes.length > 0 && attemptOutcomes.every((a) => a.isCapacity);
+      const anyTimedOut = attemptOutcomes.some((a) => a.isTimeout);
       const combinedErr: any = new Error(combinedMessage);
       combinedErr.modelErrors = modelErrors;
-      combinedErr.isHighDemand = isHighDemandError(combinedMessage);
-      combinedErr.statusCode = combinedErr.isHighDemand ? 503 : 500;
+      combinedErr.isHighDemand = allCapacityOrHighDemand;
+      combinedErr.isTimeout = !allCapacityOrHighDemand && anyTimedOut;
+      combinedErr.statusCode = allCapacityOrHighDemand ? 503 : anyTimedOut ? 504 : 500;
       throw combinedErr;
     }
 
@@ -6788,18 +6856,19 @@ app.post('/api/ai-generate', async (req, res) => {
   } catch (error: any) {
     console.error('[Gemini API Error]', error);
     const rawMsg = error?.message || 'Google Gemini AI generation failed.';
-    const isHighDemand =
-      Boolean(error?.isHighDemand) ||
-      /\b503\b|unavailable|high demand|overloaded/i.test(rawMsg);
-    const statusCode = isHighDemand ? 503 : Number(error?.statusCode) || 500;
+    const isHighDemand = Boolean(error?.isHighDemand);
+    const isTimeout = !isHighDemand && (Boolean(error?.isTimeout) || Number(error?.statusCode) === 504);
+    const statusCode = isHighDemand ? 503 : isTimeout ? 504 : Number(error?.statusCode) || 500;
     return res.status(statusCode).json({
       success: false,
       error: isHighDemand
         ? 'Coach Kael is temporarily experiencing high demand from our AI provider. Please wait a moment and try again.'
-        : rawMsg,
+        : isTimeout
+          ? 'Coach Kael took longer than expected to respond. Please tap Retry.'
+          : rawMsg,
       raw_error: rawMsg,
-      error_code: isHighDemand ? 'AI_HIGH_DEMAND' : 'AI_GENERATION_FAILED',
-      retryable: isHighDemand,
+      error_code: isHighDemand ? 'AI_HIGH_DEMAND' : isTimeout ? 'AI_TIMEOUT' : 'AI_GENERATION_FAILED',
+      retryable: isHighDemand || isTimeout,
       provider: 'Google Gemini',
     });
   }
@@ -7063,54 +7132,86 @@ app.post('/api/ai-stream', async (req, res) => {
 
     const buildStreamCallConfig = (
       modelName: string,
-      timeoutMs: number,
-      opts: { omitThinkingConfig?: boolean } = {}
+      firstChunkTimeoutMs: number,
+      chunkIdleTimeoutMs = 12000,
+      hardTimeoutMs = 45000
     ) => {
       const callConfig: Record<string, any> = { ...config };
       if (modelName.includes('gemini-4') || modelName.includes('3.8')) {
         delete callConfig.temperature;
         delete callConfig.topP;
         delete callConfig.topK;
-        if (opts.omitThinkingConfig) {
-          delete callConfig.thinkingConfig;
-        } else {
-          callConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
-        }
+        callConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
       } else if (modelName.includes('gemini-3')) {
-        if (opts.omitThinkingConfig) {
-          delete callConfig.thinkingConfig;
-        } else {
-          callConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.MINIMAL };
-        }
+        callConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.MINIMAL };
       }
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      let idleTimer: ReturnType<typeof setTimeout> | null = setTimeout(
+        () => controller.abort(),
+        firstChunkTimeoutMs
+      );
+      const hardTimer = setTimeout(() => controller.abort(), hardTimeoutMs);
+      const resetIdle = () => {
+        if (idleTimer) clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => controller.abort(), chunkIdleTimeoutMs);
+      };
       const onResClose = () => controller.abort();
       res.once('close', onResClose);
       callConfig.abortSignal = controller.signal;
       return {
         callConfig,
+        resetIdle,
         clear: () => {
-          clearTimeout(timer);
+          if (idleTimer) clearTimeout(idleTimer);
+          idleTimer = null;
+          clearTimeout(hardTimer);
           res.off('close', onResClose);
         },
       };
     };
 
-    const isTransientStreamErr = (msg: string) => {
+    const isCapacityStreamErr = (msg: string) => {
       const m = String(msg || '').toLowerCase();
       return (
-        m.includes('503') ||
+        /\b503\b/.test(m) ||
+        m.includes('status":503') ||
         m.includes('unavailable') ||
         m.includes('high demand') ||
         m.includes('overloaded') ||
-        m.includes('resource_exhausted') ||
+        m.includes('model is overloaded') ||
+        m.includes('too many requests')
+      );
+    };
+
+    const isTimeoutStreamErr = (msg: string, errObj?: any) => {
+      const m = String(msg || '').toLowerCase();
+      return (
+        errObj?.name === 'AbortError' ||
         m.includes('abort') ||
         m.includes('timeout') ||
+        m.includes('timed out') ||
+        m.includes('etimedout')
+      );
+    };
+
+    const isTransientStreamErr = (msg: string, errObj?: any) => {
+      const m = String(msg || '').toLowerCase();
+      return (
+        isCapacityStreamErr(m) ||
+        isTimeoutStreamErr(m, errObj) ||
+        m.includes('resource_exhausted') ||
         m.includes('econnreset') ||
-        m.includes('etimedout') ||
         m.includes('fetch failed')
       );
+    };
+
+    const markStreamHydrogenCooldown = (modelName: string, errMsg: string) => {
+      if (modelName !== 'gemini-4-hydrogen') return;
+      if (errMsg.includes('GenerateRequestsPerDay') || /per\s*day/i.test(errMsg)) {
+        hydrogenDailyExhaustedUntil = Date.now() + 5 * 60 * 1000;
+      } else if (errMsg.includes('RESOURCE_EXHAUSTED')) {
+        hydrogenDailyExhaustedUntil = Date.now() + 30 * 1000;
+      }
     };
 
     let fullOutput = '';
@@ -7138,11 +7239,12 @@ app.post('/api/ai-stream', async (req, res) => {
 
     let lastError: any = null;
     const streamErrors: string[] = [];
+    const streamOutcomes: Array<{ model: string; isCapacity: boolean; isTimeout: boolean; msg: string }> = [];
     let sawTransientStream = false;
 
-    const tryStreamAttempt = async (currentModel: string, timeoutMs: number, omitThinkingConfig = false) => {
+    const tryStreamAttempt = async (currentModel: string, firstChunkTimeoutMs: number) => {
       if (clientClosed) return false;
-      const { callConfig, clear } = buildStreamCallConfig(currentModel, timeoutMs, { omitThinkingConfig });
+      const { callConfig, resetIdle, clear } = buildStreamCallConfig(currentModel, firstChunkTimeoutMs);
       try {
         const streamResponse = await ai.models.generateContentStream({
           model: currentModel,
@@ -7152,6 +7254,7 @@ app.post('/api/ai-stream', async (req, res) => {
         if (streamResponse) {
           for await (const chunk of streamResponse) {
             if (clientClosed) break;
+            resetIdle();
             const text = chunk.text;
             if (text) {
               if (needsKaelActionSanitize) {
@@ -7169,17 +7272,21 @@ app.post('/api/ai-stream', async (req, res) => {
           if (fullOutput) return true;
         }
       } catch (modelErr: any) {
+        if (fullOutput.trim()) {
+          return true;
+        }
         lastError = modelErr;
         const errMsg = modelErr?.message || String(modelErr);
         streamErrors.push(`[stream:${currentModel}] ${errMsg}`);
+        streamOutcomes.push({
+          model: currentModel,
+          isCapacity: isCapacityStreamErr(errMsg),
+          isTimeout: isTimeoutStreamErr(errMsg, modelErr),
+          msg: errMsg,
+        });
         console.warn(`[Gemini Stream] Model "${currentModel}" failed:`, errMsg);
-        if (
-          currentModel === 'gemini-4-hydrogen' &&
-          (errMsg.includes('GenerateRequestsPerDay') || errMsg.includes('RESOURCE_EXHAUSTED'))
-        ) {
-          hydrogenDailyExhaustedUntil = Date.now() + 10 * 60 * 1000;
-        }
-        if (isTransientStreamErr(errMsg)) {
+        markStreamHydrogenCooldown(currentModel, errMsg);
+        if (isTransientStreamErr(errMsg, modelErr)) {
           sawTransientStream = true;
         }
       } finally {
@@ -7191,22 +7298,22 @@ app.post('/api/ai-stream', async (req, res) => {
     try {
       for (const currentModel of modelsToTry) {
         if (clientClosed || fullOutput) break;
-        const ok = await tryStreamAttempt(currentModel, 8500, false);
+        const ok = await tryStreamAttempt(currentModel, 18000);
         if (ok) break;
       }
 
-      // Exponential backoff retries across alternating active models if transient 503/timeout occurred
+      // Exponential backoff retry across active models if transient error occurred
       if (!fullOutput && sawTransientStream && !clientClosed) {
-        for (const [retryIdx, baseDelay] of [400, 1000].entries()) {
+        for (const [retryIdx, baseDelay] of [400].entries()) {
           if (clientClosed) break;
-          await new Promise((r) => setTimeout(r, baseDelay + Math.floor(Math.random() * 250)));
+          await new Promise((r) => setTimeout(r, baseDelay + Math.floor(Math.random() * 200)));
           if (clientClosed) break;
           const retryHydrogenOk = Date.now() >= hydrogenDailyExhaustedUntil;
           const retryPool = retryHydrogenOk
             ? (preferHydrogenStream ? ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'] : ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'])
             : ['gemini-3.1-flash-lite'];
           const retryModel = retryPool[retryIdx % retryPool.length];
-          const ok = await tryStreamAttempt(retryModel, 9500, true);
+          const ok = await tryStreamAttempt(retryModel, 18000);
           if (ok) break;
         }
       }
@@ -7223,7 +7330,7 @@ app.post('/api/ai-stream', async (req, res) => {
               : ['gemini-3.1-flash-lite', 'gemini-4-hydrogen']);
         for (const fallbackModel of unaryModels) {
           if (clientClosed) break;
-          const { callConfig, clear } = buildStreamCallConfig(fallbackModel, 9500, { omitThinkingConfig: true });
+          const { callConfig, clear } = buildStreamCallConfig(fallbackModel, 20000, 20000, 25000);
           try {
             const unaryRes = await ai.models.generateContent({
               model: fallbackModel,
@@ -7244,13 +7351,14 @@ app.post('/api/ai-stream', async (req, res) => {
             lastError = unaryErr;
             const uMsg = unaryErr?.message || String(unaryErr);
             streamErrors.push(`[unary:${fallbackModel}] ${uMsg}`);
+            streamOutcomes.push({
+              model: fallbackModel,
+              isCapacity: isCapacityStreamErr(uMsg),
+              isTimeout: isTimeoutStreamErr(uMsg, unaryErr),
+              msg: uMsg,
+            });
             console.warn(`[Gemini Stream Unary Fallback] ${fallbackModel} failed:`, uMsg);
-            if (
-              fallbackModel === 'gemini-4-hydrogen' &&
-              (uMsg.includes('GenerateRequestsPerDay') || uMsg.includes('RESOURCE_EXHAUSTED'))
-            ) {
-              hydrogenDailyExhaustedUntil = Date.now() + 10 * 60 * 1000;
-            }
+            markStreamHydrogenCooldown(fallbackModel, uMsg);
           }
         }
       }
@@ -7261,16 +7369,19 @@ app.post('/api/ai-stream', async (req, res) => {
 
       if (!fullOutput) {
         const combinedErrMsg = streamErrors.join(' | ') || lastError?.message || 'AI streaming failed to generate a response.';
-        const isHighDemand = /\b503\b|unavailable|high demand|overloaded|resource_exhausted/i.test(combinedErrMsg);
-        const isTransient = isTransientStreamErr(combinedErrMsg);
+        const allCapacity = streamOutcomes.length > 0 && streamOutcomes.every((o) => o.isCapacity);
+        const anyTimedOut = streamOutcomes.some((o) => o.isTimeout);
+        const isTransient = isTransientStreamErr(combinedErrMsg, lastError);
         res.write(
           `data: ${JSON.stringify({
-            error: isHighDemand
+            error: allCapacity
               ? 'Coach Kael is temporarily experiencing high demand from our AI provider. Please wait a moment and tap Retry.'
-              : (lastError?.message || 'AI streaming failed to generate a response.'),
+              : anyTimedOut
+                ? 'Coach Kael took longer than expected to respond. Please tap Retry.'
+                : (lastError?.message || 'AI streaming failed to generate a response.'),
             raw_error: combinedErrMsg,
-            error_code: isHighDemand ? 'AI_HIGH_DEMAND' : 'AI_GENERATION_FAILED',
-            retryable: isHighDemand || isTransient,
+            error_code: allCapacity ? 'AI_HIGH_DEMAND' : anyTimedOut ? 'AI_TIMEOUT' : 'AI_GENERATION_FAILED',
+            retryable: allCapacity || isTransient,
           })}\n\n`
         );
         return res.end();
@@ -7330,16 +7441,19 @@ app.post('/api/ai-stream', async (req, res) => {
   } catch (error: any) {
     console.error('[Gemini Stream Error]', error);
     const rawMsg = error?.message || 'Streaming failed.';
-    const isHighDemand = /\b503\b|unavailable|high demand|overloaded/i.test(rawMsg);
+    const isHighDemand = Boolean(error?.isHighDemand);
+    const isTimeout = !isHighDemand && (error?.name === 'AbortError' || /\babort|timeout|timed out\b/i.test(rawMsg));
     if (!res.writableEnded) {
       res.write(
         `data: ${JSON.stringify({
           error: isHighDemand
             ? 'Coach Kael is temporarily experiencing high demand from our AI provider. Please wait a moment and tap Retry.'
-            : rawMsg,
+            : isTimeout
+              ? 'Coach Kael took longer than expected to respond. Please tap Retry.'
+              : rawMsg,
           raw_error: rawMsg,
-          error_code: isHighDemand ? 'AI_HIGH_DEMAND' : 'AI_GENERATION_FAILED',
-          retryable: isHighDemand,
+          error_code: isHighDemand ? 'AI_HIGH_DEMAND' : isTimeout ? 'AI_TIMEOUT' : 'AI_GENERATION_FAILED',
+          retryable: isHighDemand || isTimeout,
         })}\n\n`
       );
       res.end();

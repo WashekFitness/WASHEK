@@ -1715,15 +1715,24 @@ export const kaelStore = {
         const isLimitError =
           error?.code === 'KAEL_LIMIT_REACHED' ||
           /reached your monthly (?:kael )?message limit/i.test(rawMsg);
+        const isTimeoutError =
+          !isLimitError &&
+          (error?.code === 'AI_TIMEOUT' ||
+            error?.name === 'AbortError' ||
+            /\b504\b|timed out|timeout|\babort/i.test(rawMsg));
         const isHighDemandError =
-          error?.code === 'AI_HIGH_DEMAND' ||
-          /\b503\b|unavailable|high demand|overloaded|abort/i.test(rawMsg);
+          !isLimitError &&
+          !isTimeoutError &&
+          (error?.code === 'AI_HIGH_DEMAND' ||
+            /\b503\b|high demand|overloaded/i.test(rawMsg));
 
         const errorMessageText = isLimitError
           ? 'You have reached your monthly message limit for Coach Kael. Upgrade your plan to continue chatting with advanced guidance.'
-          : isHighDemandError
-            ? 'Coach Kael is temporarily experiencing high demand from our AI service. Please wait a moment and tap Retry.'
-            : 'Sorry — I had trouble generating that response. Please tap Retry to try again.';
+          : isTimeoutError
+            ? 'Coach Kael took longer than expected to respond. Please tap Retry to try again.'
+            : isHighDemandError
+              ? 'Coach Kael is temporarily experiencing high demand from our AI service. Please wait a moment and tap Retry.'
+              : 'Sorry — I had trouble generating that response. Please tap Retry to try again.';
 
         this.failAssistantMessage(
           temporaryId,
@@ -1736,9 +1745,11 @@ export const kaelStore = {
           toast.error('Kael could not complete that reply', {
             description: isLimitError
               ? 'Monthly message limit reached.'
-              : isHighDemandError
-                ? 'AI service is temporarily busy — open Kael to retry.'
-                : 'Open Kael to retry your question.',
+              : isTimeoutError
+                ? 'That request timed out — open Kael to retry.'
+                : isHighDemandError
+                  ? 'AI service is temporarily busy — open Kael to retry.'
+                  : 'Open Kael to retry your question.',
           });
         }
 
