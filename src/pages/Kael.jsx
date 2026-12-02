@@ -1032,6 +1032,7 @@ export default function Kael() {
                     'user'
                   }
                   userOrPlan={effectiveUser || plan}
+                  onRetry={(retryText) => sendMessage(retryText)}
                   onAction={(action) =>
                     executeKaelAction(action, {
                       isAuto: false,

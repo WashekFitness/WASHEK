@@ -2474,7 +2474,7 @@ async function syncStripeEntitlementViaSupabaseEdge(params: {
 
   const runSync = (async () => {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8000);
+    const timer = setTimeout(() => controller.abort(), 2500);
     try {
       const fnRes = await fetch(`${SUPABASE_URL}/functions/v1/create-checkout-session`, {
         method: 'POST',
@@ -5565,7 +5565,10 @@ function getTimezoneMonthKey(tz?: string): string {
   }
 }
 
-async function resolveAuthoritativeAiUser(req: express.Request): Promise<{
+async function resolveAuthoritativeAiUser(
+  req: express.Request,
+  opts: { skipSlowEmailStripeSync?: boolean } = {}
+): Promise<{
   client: any;
   userId: string | null;
   email: string | null;
@@ -5651,38 +5654,46 @@ async function resolveAuthoritativeAiUser(req: express.Request): Promise<{
             }, {}).catch(() => {});
           }
         } else if (email && !synced?.downgraded) {
-          const syncedByEmail = await syncStripeEntitlementByEmail(
-            email,
-            profileRow?.subscription_cancelled_at || null
-          );
-          if (syncedByEmail?.customerFound && !syncedByEmail.active) {
-            effectivePlan = 'free';
-            if (getServiceRoleSupabase()) {
-              updateProfileSubscriptionSafely(adminDb, profileRow?.id || userId, {
-                subscription_plan: 'free',
-                subscription_status: syncedByEmail.status || 'canceled',
-                subscription_grace_until: null,
-                subscription_cancelled_at: new Date().toISOString(),
-                subscription_updated_at: new Date().toISOString(),
-              }, {
-                stripe_subscription_id: null,
-              }).catch(() => {});
-            }
-          } else if (
-            syncedByEmail?.active &&
-            syncedByEmail.plan !== 'free' &&
-            hasRequiredServerPlan(syncedByEmail.plan, effectivePlan) &&
-            syncedByEmail.plan !== effectivePlan
-          ) {
-            effectivePlan = syncedByEmail.plan;
-            if (getServiceRoleSupabase()) {
-              updateProfileSubscriptionSafely(adminDb, profileRow?.id || userId, {
-                subscription_plan: syncedByEmail.plan,
-                subscription_status: syncedByEmail.status || 'active',
-                subscription_grace_until: null,
-                subscription_cancelled_at: null,
-                subscription_updated_at: new Date().toISOString(),
-              }, {}).catch(() => {});
+          const shouldSkipBlockingStripeEmail = Boolean(opts.skipSlowEmailStripeSync && effectivePlan !== 'free');
+          if (shouldSkipBlockingStripeEmail) {
+            syncStripeEntitlementByEmail(
+              email,
+              profileRow?.subscription_cancelled_at || null
+            ).catch(() => null);
+          } else {
+            const syncedByEmail = await syncStripeEntitlementByEmail(
+              email,
+              profileRow?.subscription_cancelled_at || null
+            );
+            if (syncedByEmail?.customerFound && !syncedByEmail.active) {
+              effectivePlan = 'free';
+              if (getServiceRoleSupabase()) {
+                updateProfileSubscriptionSafely(adminDb, profileRow?.id || userId, {
+                  subscription_plan: 'free',
+                  subscription_status: syncedByEmail.status || 'canceled',
+                  subscription_grace_until: null,
+                  subscription_cancelled_at: new Date().toISOString(),
+                  subscription_updated_at: new Date().toISOString(),
+                }, {
+                  stripe_subscription_id: null,
+                }).catch(() => {});
+              }
+            } else if (
+              syncedByEmail?.active &&
+              syncedByEmail.plan !== 'free' &&
+              hasRequiredServerPlan(syncedByEmail.plan, effectivePlan) &&
+              syncedByEmail.plan !== effectivePlan
+            ) {
+              effectivePlan = syncedByEmail.plan;
+              if (getServiceRoleSupabase()) {
+                updateProfileSubscriptionSafely(adminDb, profileRow?.id || userId, {
+                  subscription_plan: syncedByEmail.plan,
+                  subscription_status: syncedByEmail.status || 'active',
+                  subscription_grace_until: null,
+                  subscription_cancelled_at: null,
+                  subscription_updated_at: new Date().toISOString(),
+                }, {}).catch(() => {});
+              }
             }
           }
         }
@@ -6273,7 +6284,7 @@ app.post('/api/ai-generate', async (req, res) => {
     }
 
     // Authoritatively resolve user subscription tier on the server (never trust req.body.plan)
-    const authCtx = await resolveAuthoritativeAiUser(req);
+    const authCtx = await resolveAuthoritativeAiUser(req, { skipSlowEmailStripeSync: type === 'kael' });
     let effectivePlan = authCtx.effectivePlan;
 
     // Determine required tier: live in-workout single-exercise adjustment is Elite,
@@ -6527,12 +6538,21 @@ app.post('/api/ai-generate', async (req, res) => {
     let response: any = null;
     let successfulModel = activeModels[0];
 
-    const isTransientUpstreamError = (msg: string) => {
+    const isHighDemandError = (msg: string) => {
       const m = String(msg || '').toLowerCase();
       return (
         m.includes('503') ||
         m.includes('unavailable') ||
         m.includes('high demand') ||
+        m.includes('overloaded') ||
+        m.includes('resource_exhausted')
+      );
+    };
+
+    const isTransientUpstreamError = (msg: string) => {
+      const m = String(msg || '').toLowerCase();
+      return (
+        isHighDemandError(m) ||
         m.includes('abort') ||
         m.includes('timeout') ||
         m.includes('econnreset') ||
@@ -6553,7 +6573,7 @@ app.post('/api/ai-generate', async (req, res) => {
     const runModelOnce = async (
       currentModel: string,
       timeoutMs: number,
-      opts: { dropResponseSchema?: boolean } = {}
+      opts: { dropResponseSchema?: boolean; omitThinkingConfig?: boolean } = {}
     ) => {
       const callConfig: Record<string, any> = { ...config };
       let callParts = parts;
@@ -6573,11 +6593,15 @@ app.post('/api/ai-generate', async (req, res) => {
         delete callConfig.temperature;
         delete callConfig.topP;
         delete callConfig.topK;
-        if (!callConfig.thinkingConfig) {
+        if (opts.omitThinkingConfig) {
+          delete callConfig.thinkingConfig;
+        } else if (!callConfig.thinkingConfig) {
           callConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
         }
       } else if (currentModel.includes('gemini-3')) {
-        if (!callConfig.thinkingConfig) {
+        if (opts.omitThinkingConfig) {
+          delete callConfig.thinkingConfig;
+        } else if (!callConfig.thinkingConfig) {
           callConfig.thinkingConfig = {
             thinkingLevel: type === 'form_analysis' ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL,
           };
@@ -6613,7 +6637,7 @@ app.post('/api/ai-generate', async (req, res) => {
           ? 24000
           : ['weekly_update', 'food_scan', 'food_barcode', 'progress_photo'].includes(type)
             ? 15000
-            : 10000;
+            : 9000;
 
     let sawTransient = false;
     for (const currentModel of activeModels) {
@@ -6639,21 +6663,35 @@ app.post('/api/ai-generate', async (req, res) => {
       }
     }
 
-    // Up to 3 staggered retries on fast fallback model if transient 503/timeout/abort errors occur;
+    // Alternating staggered retries across active models if transient 503/timeout/abort errors occur;
     // when responseSchema constrained decoding is slow/congested, drop responseSchema while keeping JSON MIME
     if (!response && sawTransient) {
-      for (const [retryIdx, delayMs] of [600, 1500, 2500].entries()) {
-        await new Promise((r) => setTimeout(r, delayMs));
+      const retryDelays = [500, 1200, 2200];
+      for (const [retryIdx, baseDelay] of retryDelays.entries()) {
+        const jitter = Math.floor(Math.random() * 250);
+        await new Promise((r) => setTimeout(r, baseDelay + jitter));
+        const retryHydrogenOk = Date.now() >= hydrogenDailyExhaustedUntil;
+        const retryPool = retryHydrogenOk
+          ? (preferHydrogen ? ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'] : ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'])
+          : ['gemini-3.1-flash-lite'];
+        const retryModel = retryPool[retryIdx % retryPool.length];
         try {
-          response = await runModelOnce('gemini-3.1-flash-lite', Math.max(primaryTimeoutMs, 12000), {
+          response = await runModelOnce(retryModel, Math.max(primaryTimeoutMs, 10000), {
             dropResponseSchema: Boolean(config.responseSchema),
+            omitThinkingConfig: retryIdx >= 1,
           });
-          successfulModel = 'gemini-3.1-flash-lite';
+          successfulModel = retryModel;
           break;
         } catch (retryErr: any) {
           lastError = retryErr;
           const errMsg = retryErr?.message || String(retryErr);
-          modelErrors.push(`[gemini-3.1-flash-lite#retry${retryIdx + 1}] ${errMsg}`);
+          modelErrors.push(`[${retryModel}#retry${retryIdx + 1}] ${errMsg}`);
+          if (
+            retryModel === 'gemini-4-hydrogen' &&
+            (errMsg.includes('GenerateRequestsPerDay') || errMsg.includes('RESOURCE_EXHAUSTED'))
+          ) {
+            hydrogenDailyExhaustedUntil = Date.now() + 10 * 60 * 1000;
+          }
           if (!isTransientUpstreamError(errMsg)) {
             break;
           }
@@ -6662,8 +6700,11 @@ app.post('/api/ai-generate', async (req, res) => {
     }
 
     if (!response) {
-      const combinedErr: any = new Error(modelErrors.join(' | ') || lastError?.message || 'All Gemini models failed to respond.');
+      const combinedMessage = modelErrors.join(' | ') || lastError?.message || 'All Gemini models failed to respond.';
+      const combinedErr: any = new Error(combinedMessage);
       combinedErr.modelErrors = modelErrors;
+      combinedErr.isHighDemand = isHighDemandError(combinedMessage);
+      combinedErr.statusCode = combinedErr.isHighDemand ? 503 : 500;
       throw combinedErr;
     }
 
@@ -6746,9 +6787,19 @@ app.post('/api/ai-generate', async (req, res) => {
     });
   } catch (error: any) {
     console.error('[Gemini API Error]', error);
-    return res.status(500).json({
+    const rawMsg = error?.message || 'Google Gemini AI generation failed.';
+    const isHighDemand =
+      Boolean(error?.isHighDemand) ||
+      /\b503\b|unavailable|high demand|overloaded/i.test(rawMsg);
+    const statusCode = isHighDemand ? 503 : Number(error?.statusCode) || 500;
+    return res.status(statusCode).json({
       success: false,
-      error: error?.message || 'Google Gemini AI generation failed.',
+      error: isHighDemand
+        ? 'Coach Kael is temporarily experiencing high demand from our AI provider. Please wait a moment and try again.'
+        : rawMsg,
+      raw_error: rawMsg,
+      error_code: isHighDemand ? 'AI_HIGH_DEMAND' : 'AI_GENERATION_FAILED',
+      retryable: isHighDemand,
       provider: 'Google Gemini',
     });
   }
@@ -6772,7 +6823,7 @@ app.post('/api/ai-stream', async (req, res) => {
     }
 
     // Authoritatively resolve user subscription tier on the server (never trust req.body.plan)
-    const authCtx = await resolveAuthoritativeAiUser(req);
+    const authCtx = await resolveAuthoritativeAiUser(req, { skipSlowEmailStripeSync: type === 'kael' });
     let effectivePlan = authCtx.effectivePlan;
     let requiredTier = AI_TYPE_REQUIRED_PLAN[String(type || 'general')];
     if (type === 'live_workout_adjustment') {
@@ -6991,20 +7042,75 @@ app.post('/api/ai-stream', async (req, res) => {
       (res as any).flushHeaders();
     }
 
-    const buildStreamCallConfig = (modelName: string, timeoutMs: number) => {
+    let clientClosed = false;
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        clientClosed = true;
+      }
+    });
+
+    // Send an immediate SSE comment + periodic keepalives so proxies/browsers never stall on 0 bytes
+    res.write(': connected\n\n');
+    const keepaliveTimer = setInterval(() => {
+      if (!clientClosed && !res.writableEnded) {
+        try {
+          res.write(': keepalive\n\n');
+        } catch {
+          clientClosed = true;
+        }
+      }
+    }, 2000);
+
+    const buildStreamCallConfig = (
+      modelName: string,
+      timeoutMs: number,
+      opts: { omitThinkingConfig?: boolean } = {}
+    ) => {
       const callConfig: Record<string, any> = { ...config };
       if (modelName.includes('gemini-4') || modelName.includes('3.8')) {
         delete callConfig.temperature;
         delete callConfig.topP;
         delete callConfig.topK;
-        callConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+        if (opts.omitThinkingConfig) {
+          delete callConfig.thinkingConfig;
+        } else {
+          callConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+        }
       } else if (modelName.includes('gemini-3')) {
-        callConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.MINIMAL };
+        if (opts.omitThinkingConfig) {
+          delete callConfig.thinkingConfig;
+        } else {
+          callConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.MINIMAL };
+        }
       }
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
+      const onResClose = () => controller.abort();
+      res.once('close', onResClose);
       callConfig.abortSignal = controller.signal;
-      return { callConfig, clear: () => clearTimeout(timer) };
+      return {
+        callConfig,
+        clear: () => {
+          clearTimeout(timer);
+          res.off('close', onResClose);
+        },
+      };
+    };
+
+    const isTransientStreamErr = (msg: string) => {
+      const m = String(msg || '').toLowerCase();
+      return (
+        m.includes('503') ||
+        m.includes('unavailable') ||
+        m.includes('high demand') ||
+        m.includes('overloaded') ||
+        m.includes('resource_exhausted') ||
+        m.includes('abort') ||
+        m.includes('timeout') ||
+        m.includes('econnreset') ||
+        m.includes('etimedout') ||
+        m.includes('fetch failed')
+      );
     };
 
     let fullOutput = '';
@@ -7029,45 +7135,43 @@ app.post('/api/ai-stream', async (req, res) => {
         res.write(`data: ${JSON.stringify({ chunk: delta, full: fullOutput })}\n\n`);
       }
     };
-    let streamResponse: any = null;
-    let lastError: any = null;
 
-    for (const currentModel of modelsToTry) {
-      const timeoutMs = 14000;
-      const { callConfig, clear } = buildStreamCallConfig(currentModel, timeoutMs);
+    let lastError: any = null;
+    const streamErrors: string[] = [];
+    let sawTransientStream = false;
+
+    const tryStreamAttempt = async (currentModel: string, timeoutMs: number, omitThinkingConfig = false) => {
+      if (clientClosed) return false;
+      const { callConfig, clear } = buildStreamCallConfig(currentModel, timeoutMs, { omitThinkingConfig });
       try {
-        streamResponse = await ai.models.generateContentStream({
+        const streamResponse = await ai.models.generateContentStream({
           model: currentModel,
-          contents: { parts },
+          contents: parts,
           config: callConfig,
         });
         if (streamResponse) {
-          try {
-            for await (const chunk of streamResponse) {
-              const text = chunk.text;
-              if (text) {
-                if (needsKaelActionSanitize) {
-                  streamRawBuffer += text;
-                  flushSanitizedStream(false);
-                } else {
-                  fullOutput += text;
-                  res.write(`data: ${JSON.stringify({ chunk: text, full: fullOutput })}\n\n`);
-                }
+          for await (const chunk of streamResponse) {
+            if (clientClosed) break;
+            const text = chunk.text;
+            if (text) {
+              if (needsKaelActionSanitize) {
+                streamRawBuffer += text;
+                flushSanitizedStream(false);
+              } else {
+                fullOutput += text;
+                res.write(`data: ${JSON.stringify({ chunk: text, full: fullOutput })}\n\n`);
               }
             }
-            if (needsKaelActionSanitize && streamRawBuffer) {
-              flushSanitizedStream(true);
-            }
-          } finally {
-            clear();
           }
-          if (fullOutput) break;
+          if (needsKaelActionSanitize && streamRawBuffer && !clientClosed) {
+            flushSanitizedStream(true);
+          }
+          if (fullOutput) return true;
         }
-        clear();
       } catch (modelErr: any) {
-        clear();
         lastError = modelErr;
         const errMsg = modelErr?.message || String(modelErr);
+        streamErrors.push(`[stream:${currentModel}] ${errMsg}`);
         console.warn(`[Gemini Stream] Model "${currentModel}" failed:`, errMsg);
         if (
           currentModel === 'gemini-4-hydrogen' &&
@@ -7075,109 +7179,171 @@ app.post('/api/ai-stream', async (req, res) => {
         ) {
           hydrogenDailyExhaustedUntil = Date.now() + 10 * 60 * 1000;
         }
+        if (isTransientStreamErr(errMsg)) {
+          sawTransientStream = true;
+        }
+      } finally {
+        clear();
       }
-    }
+      return Boolean(fullOutput);
+    };
 
-    // Unary fallback if streaming yielded empty output or stalled
-    if (!fullOutput) {
-      console.warn('[Gemini Stream] Stream output empty or failed, running reliable unary fallback...');
-      const unaryModels = preferHydrogenStream
-        ? (Date.now() < hydrogenDailyExhaustedUntil
-            ? ['gemini-3.1-flash-lite']
-            : ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'])
-        : (Date.now() < hydrogenDailyExhaustedUntil
-            ? ['gemini-3.1-flash-lite']
-            : ['gemini-3.1-flash-lite', 'gemini-4-hydrogen']);
-      for (const fallbackModel of unaryModels) {
-        const timeoutMs = 14000;
-        const { callConfig, clear } = buildStreamCallConfig(fallbackModel, timeoutMs);
-        try {
-          const unaryRes = await ai.models.generateContent({
-            model: fallbackModel,
-            contents: { parts },
-            config: callConfig,
-          });
-          clear();
-          const text = isKael
-            ? sanitizeKaelResponseActionsForPlan(unaryRes.text || '', effectivePlan)
-            : (unaryRes.text || '');
-          if (text) {
-            fullOutput = text;
-            res.write(`data: ${JSON.stringify({ chunk: text, full: fullOutput })}\n\n`);
-            break;
-          }
-        } catch (unaryErr: any) {
-          clear();
-          lastError = unaryErr;
-          const uMsg = unaryErr?.message || String(unaryErr);
-          console.warn(`[Gemini Stream Unary Fallback] ${fallbackModel} failed:`, uMsg);
-          if (
-            fallbackModel === 'gemini-4-hydrogen' &&
-            (uMsg.includes('GenerateRequestsPerDay') || uMsg.includes('RESOURCE_EXHAUSTED'))
-          ) {
-            hydrogenDailyExhaustedUntil = Date.now() + 10 * 60 * 1000;
+    try {
+      for (const currentModel of modelsToTry) {
+        if (clientClosed || fullOutput) break;
+        const ok = await tryStreamAttempt(currentModel, 8500, false);
+        if (ok) break;
+      }
+
+      // Exponential backoff retries across alternating active models if transient 503/timeout occurred
+      if (!fullOutput && sawTransientStream && !clientClosed) {
+        for (const [retryIdx, baseDelay] of [400, 1000].entries()) {
+          if (clientClosed) break;
+          await new Promise((r) => setTimeout(r, baseDelay + Math.floor(Math.random() * 250)));
+          if (clientClosed) break;
+          const retryHydrogenOk = Date.now() >= hydrogenDailyExhaustedUntil;
+          const retryPool = retryHydrogenOk
+            ? (preferHydrogenStream ? ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'] : ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'])
+            : ['gemini-3.1-flash-lite'];
+          const retryModel = retryPool[retryIdx % retryPool.length];
+          const ok = await tryStreamAttempt(retryModel, 9500, true);
+          if (ok) break;
+        }
+      }
+
+      // Unary fallback if streaming yielded empty output or stalled
+      if (!fullOutput && !clientClosed) {
+        console.warn('[Gemini Stream] Stream output empty or failed, running unary fallback...');
+        const unaryModels = preferHydrogenStream
+          ? (Date.now() < hydrogenDailyExhaustedUntil
+              ? ['gemini-3.1-flash-lite']
+              : ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'])
+          : (Date.now() < hydrogenDailyExhaustedUntil
+              ? ['gemini-3.1-flash-lite']
+              : ['gemini-3.1-flash-lite', 'gemini-4-hydrogen']);
+        for (const fallbackModel of unaryModels) {
+          if (clientClosed) break;
+          const { callConfig, clear } = buildStreamCallConfig(fallbackModel, 9500, { omitThinkingConfig: true });
+          try {
+            const unaryRes = await ai.models.generateContent({
+              model: fallbackModel,
+              contents: parts,
+              config: callConfig,
+            });
+            clear();
+            const text = isKael
+              ? sanitizeKaelResponseActionsForPlan(unaryRes.text || '', effectivePlan)
+              : (unaryRes.text || '');
+            if (text) {
+              fullOutput = text;
+              res.write(`data: ${JSON.stringify({ chunk: text, full: fullOutput })}\n\n`);
+              break;
+            }
+          } catch (unaryErr: any) {
+            clear();
+            lastError = unaryErr;
+            const uMsg = unaryErr?.message || String(unaryErr);
+            streamErrors.push(`[unary:${fallbackModel}] ${uMsg}`);
+            console.warn(`[Gemini Stream Unary Fallback] ${fallbackModel} failed:`, uMsg);
+            if (
+              fallbackModel === 'gemini-4-hydrogen' &&
+              (uMsg.includes('GenerateRequestsPerDay') || uMsg.includes('RESOURCE_EXHAUSTED'))
+            ) {
+              hydrogenDailyExhaustedUntil = Date.now() + 10 * 60 * 1000;
+            }
           }
         }
       }
+
+      if (clientClosed) {
+        return res.end();
+      }
+
+      if (!fullOutput) {
+        const combinedErrMsg = streamErrors.join(' | ') || lastError?.message || 'AI streaming failed to generate a response.';
+        const isHighDemand = /\b503\b|unavailable|high demand|overloaded|resource_exhausted/i.test(combinedErrMsg);
+        const isTransient = isTransientStreamErr(combinedErrMsg);
+        res.write(
+          `data: ${JSON.stringify({
+            error: isHighDemand
+              ? 'Coach Kael is temporarily experiencing high demand from our AI provider. Please wait a moment and tap Retry.'
+              : (lastError?.message || 'AI streaming failed to generate a response.'),
+            raw_error: combinedErrMsg,
+            error_code: isHighDemand ? 'AI_HIGH_DEMAND' : 'AI_GENERATION_FAILED',
+            retryable: isHighDemand || isTransient,
+          })}\n\n`
+        );
+        return res.end();
+      }
+
+      if (isKael && kaelUserSession) {
+        kaelQuota = await persistAuthoritativeKaelIncrement({
+          client: kaelUserSession.client,
+          isVerifiedJwt: Boolean(kaelUserSession.isVerifiedJwt),
+          userId: kaelUserSession.id,
+          email: kaelUserSession.email,
+          effectiveTz: kaelUserSession.effectiveTz,
+          usageLimit: kaelUserSession.usageLimit,
+          resolvedPlan: kaelUserSession.resolvedPlan,
+          currentMonthKey: kaelUserSession.currentMonthKey,
+          baselineUsed: kaelUserSession.currentUsage.used,
+        });
+      }
+
+      if (!kaelQuota && isKael) {
+        const clientUsed = typeof req.body?.current_used === 'number' ? req.body.current_used : 0;
+        const newCount = clientUsed + 1;
+        const PLAN_LIMITS: Record<string, number> = {
+          free: 100,
+          progress: 300,
+          performance: 800,
+          elite: 2000,
+        };
+        const resolvedPlan = PLAN_LIMITS[effectivePlan] ? effectivePlan : 'free';
+        const usageLimit = PLAN_LIMITS[resolvedPlan] || 100;
+        const clientTz = (req.headers['x-timezone'] as string) || (req.body?.timezone as string) || 'UTC';
+        let monthKey = new Date().toISOString().slice(0, 7);
+        try {
+          monthKey = new Intl.DateTimeFormat('en-CA', {
+            timeZone: clientTz,
+            year: 'numeric',
+            month: '2-digit',
+          }).format(new Date()).slice(0, 7);
+        } catch {}
+
+        kaelQuota = {
+          allowed: true,
+          used: newCount,
+          limit: usageLimit,
+          remaining: Math.max(0, usageLimit - newCount),
+          monthKey,
+          plan: resolvedPlan,
+          timezone: clientTz,
+        };
+      }
+
+      res.write(`data: ${JSON.stringify({ done: true, full: fullOutput, quota: kaelQuota })}\n\n`);
+      res.end();
+    } finally {
+      clearInterval(keepaliveTimer);
     }
-
-    if (!fullOutput) {
-      res.write(`data: ${JSON.stringify({ error: lastError?.message || 'AI streaming failed to generate a response.' })}\n\n`);
-      return res.end();
-    }
-
-    if (isKael && kaelUserSession) {
-      kaelQuota = await persistAuthoritativeKaelIncrement({
-        client: kaelUserSession.client,
-        isVerifiedJwt: Boolean(kaelUserSession.isVerifiedJwt),
-        userId: kaelUserSession.id,
-        email: kaelUserSession.email,
-        effectiveTz: kaelUserSession.effectiveTz,
-        usageLimit: kaelUserSession.usageLimit,
-        resolvedPlan: kaelUserSession.resolvedPlan,
-        currentMonthKey: kaelUserSession.currentMonthKey,
-        baselineUsed: kaelUserSession.currentUsage.used,
-      });
-    }
-
-    if (!kaelQuota && isKael) {
-      const clientUsed = typeof req.body?.current_used === 'number' ? req.body.current_used : 0;
-      const newCount = clientUsed + 1;
-      const PLAN_LIMITS: Record<string, number> = {
-        free: 100,
-        progress: 300,
-        performance: 800,
-        elite: 2000,
-      };
-      const resolvedPlan = PLAN_LIMITS[effectivePlan] ? effectivePlan : 'free';
-      const usageLimit = PLAN_LIMITS[resolvedPlan] || 100;
-      const clientTz = (req.headers['x-timezone'] as string) || (req.body?.timezone as string) || 'UTC';
-      let monthKey = new Date().toISOString().slice(0, 7);
-      try {
-        monthKey = new Intl.DateTimeFormat('en-CA', {
-          timeZone: clientTz,
-          year: 'numeric',
-          month: '2-digit',
-        }).format(new Date()).slice(0, 7);
-      } catch {}
-
-      kaelQuota = {
-        allowed: true,
-        used: newCount,
-        limit: usageLimit,
-        remaining: Math.max(0, usageLimit - newCount),
-        monthKey,
-        plan: resolvedPlan,
-        timezone: clientTz,
-      };
-    }
-
-    res.write(`data: ${JSON.stringify({ done: true, full: fullOutput, quota: kaelQuota })}\n\n`);
-    res.end();
   } catch (error: any) {
     console.error('[Gemini Stream Error]', error);
-    res.write(`data: ${JSON.stringify({ error: error?.message || 'Streaming failed.' })}\n\n`);
-    res.end();
+    const rawMsg = error?.message || 'Streaming failed.';
+    const isHighDemand = /\b503\b|unavailable|high demand|overloaded/i.test(rawMsg);
+    if (!res.writableEnded) {
+      res.write(
+        `data: ${JSON.stringify({
+          error: isHighDemand
+            ? 'Coach Kael is temporarily experiencing high demand from our AI provider. Please wait a moment and tap Retry.'
+            : rawMsg,
+          raw_error: rawMsg,
+          error_code: isHighDemand ? 'AI_HIGH_DEMAND' : 'AI_GENERATION_FAILED',
+          retryable: isHighDemand,
+        })}\n\n`
+      );
+      res.end();
+    }
   }
 });
 

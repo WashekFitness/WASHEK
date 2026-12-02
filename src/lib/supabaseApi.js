@@ -2499,26 +2499,31 @@ async function resolveFastAiSession({ plan = 'free', user_id = null, email = nul
 
     if (!authToken) {
       try {
-        if (!storedToken && !currentUserEmail) {
-          await requireUser().catch(() => null);
-        }
-        const { data: sessionData } = await supabase.auth.getSession();
-        const sUser = sessionData?.session?.user || null;
-        const sEmail = sUser?.email ? String(sUser.email).toLowerCase().trim() : '';
-        const targetEmail = currentUserEmail ? String(currentUserEmail).toLowerCase().trim() : '';
-        if (!targetEmail || !sEmail || sEmail === targetEmail) {
-          authToken = sessionData?.session?.access_token || null;
-          sessionUser = sUser;
-          if (!authToken) {
-            const { data: refreshed } = await supabase.auth.refreshSession();
-            const rUser = refreshed?.session?.user || null;
-            const rEmail = rUser?.email ? String(rUser.email).toLowerCase().trim() : '';
-            if (!targetEmail || !rEmail || rEmail === targetEmail) {
-              authToken = refreshed?.session?.access_token || null;
-              sessionUser = rUser || sessionUser;
+        await Promise.race([
+          (async () => {
+            if (!storedToken && !currentUserEmail) {
+              await requireUser().catch(() => null);
             }
-          }
-        }
+            const { data: sessionData } = await supabase.auth.getSession();
+            const sUser = sessionData?.session?.user || null;
+            const sEmail = sUser?.email ? String(sUser.email).toLowerCase().trim() : '';
+            const targetEmail = currentUserEmail ? String(currentUserEmail).toLowerCase().trim() : '';
+            if (!targetEmail || !sEmail || sEmail === targetEmail) {
+              authToken = sessionData?.session?.access_token || null;
+              sessionUser = sUser;
+              if (!authToken) {
+                const { data: refreshed } = await supabase.auth.refreshSession();
+                const rUser = refreshed?.session?.user || null;
+                const rEmail = rUser?.email ? String(rUser.email).toLowerCase().trim() : '';
+                if (!targetEmail || !rEmail || rEmail === targetEmail) {
+                  authToken = refreshed?.session?.access_token || null;
+                  sessionUser = rUser || sessionUser;
+                }
+              }
+            }
+          })(),
+          new Promise((resolve) => setTimeout(resolve, 2500)),
+        ]);
       } catch {
         // Ignore
       }
@@ -2635,21 +2640,33 @@ async function streamAI({
     current_used: currentUsed,
   });
 
+  const streamController = new AbortController();
+  let streamHardTimer = setTimeout(() => streamController.abort(), 48000);
+  let stallTimer = null;
+  const resetStallTimer = () => {
+    if (stallTimer) clearTimeout(stallTimer);
+    stallTimer = setTimeout(() => streamController.abort(), 14000);
+  };
+
   try {
+    resetStallTimer();
     let res = await fetch('/api/ai-stream', {
       method: 'POST',
       credentials: 'include',
       headers,
       body: requestBody,
+      signal: streamController.signal,
     });
 
     if (res.status === 401 && headers['Authorization']) {
       delete headers['Authorization'];
+      resetStallTimer();
       res = await fetch('/api/ai-stream', {
         method: 'POST',
         credentials: 'include',
         headers,
         body: requestBody,
+        signal: streamController.signal,
       });
     }
 
@@ -2676,6 +2693,16 @@ async function streamAI({
       };
     }
 
+    if (res.status === 503) {
+      const errData = await res.json().catch(() => ({}));
+      return {
+        __ai_error: true,
+        message: errData?.error || 'Coach Kael is temporarily experiencing high demand. Please try again in a moment.',
+        code: errData?.error_code || 'AI_HIGH_DEMAND',
+        details: errData,
+      };
+    }
+
     if (res.ok && res.body) {
       const reader = res.body.getReader();
       const decoder = new TextDecoder('utf-8');
@@ -2685,6 +2712,7 @@ async function streamAI({
       let fatalStreamError = null;
 
       while (true) {
+        resetStallTimer();
         const { done, value } = await reader.read();
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
@@ -2723,7 +2751,8 @@ async function streamAI({
         if (
           fatalStreamError.error_code === 'SUBSCRIPTION_REQUIRED' ||
           fatalStreamError.error_code === 'FEATURE_REQUIRES_PLAN' ||
-          fatalStreamError.error_code === 'KAEL_LIMIT_REACHED'
+          fatalStreamError.error_code === 'KAEL_LIMIT_REACHED' ||
+          fatalStreamError.error_code === 'AI_HIGH_DEMAND'
         ) {
           return {
             __ai_error: true,
@@ -2745,6 +2774,9 @@ async function streamAI({
     }
   } catch (streamErr) {
     console.warn('[streamAI] Stream error, falling back to unary invokeAI:', streamErr);
+  } finally {
+    clearTimeout(streamHardTimer);
+    if (stallTimer) clearTimeout(stallTimer);
   }
 
   const fallback = await invokeAI({
@@ -2880,33 +2912,15 @@ async function invokeAI({
       return 'English';
     })();
 
-    let res = await fetch('/api/ai-generate', {
-      method: 'POST',
-      credentials: 'include',
-      headers,
-      body: JSON.stringify({
-        type,
-        prompt,
-        file_urls: normalizedFileUrls,
-        model: model || 'gemini-3.1-flash-lite',
-        schema: schema || response_json_schema || null,
-        response_json_schema: response_json_schema || schema || null,
-        plan: resolvedPlan,
-        timezone: userTz,
-        language: activeAppLanguage,
-        user_id: currentUserId,
-        email: currentUserEmail,
-        current_used: currentUsed,
-      }),
-    });
-
-    // If a stale or invalid token returned 401, retry once without Authorization header
-    if (res.status === 401 && headers['Authorization']) {
-      delete headers['Authorization'];
+    const invokeController = new AbortController();
+    const invokeTimer = setTimeout(() => invokeController.abort(), 45000);
+    let res;
+    try {
       res = await fetch('/api/ai-generate', {
         method: 'POST',
         credentials: 'include',
         headers,
+        signal: invokeController.signal,
         body: JSON.stringify({
           type,
           prompt,
@@ -2922,6 +2936,33 @@ async function invokeAI({
           current_used: currentUsed,
         }),
       });
+
+      // If a stale or invalid token returned 401, retry once without Authorization header
+      if (res.status === 401 && headers['Authorization']) {
+        delete headers['Authorization'];
+        res = await fetch('/api/ai-generate', {
+          method: 'POST',
+          credentials: 'include',
+          headers,
+          signal: invokeController.signal,
+          body: JSON.stringify({
+            type,
+            prompt,
+            file_urls: normalizedFileUrls,
+            model: model || 'gemini-3.1-flash-lite',
+            schema: schema || response_json_schema || null,
+            response_json_schema: response_json_schema || schema || null,
+            plan: resolvedPlan,
+            timezone: userTz,
+            language: activeAppLanguage,
+            user_id: currentUserId,
+            email: currentUserEmail,
+            current_used: currentUsed,
+          }),
+        });
+      }
+    } finally {
+      clearTimeout(invokeTimer);
     }
 
     // Authoritative backend tier & quota enforcement
@@ -2954,7 +2995,7 @@ async function invokeAI({
       return {
         __ai_error: true,
         message: errData?.error || 'AI generation failed.',
-        code: errData?.error_code || 'AI_ERROR',
+        code: errData?.error_code || (res.status === 503 ? 'AI_HIGH_DEMAND' : 'AI_ERROR'),
         details: errData,
       };
     }

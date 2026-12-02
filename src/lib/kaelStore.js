@@ -297,10 +297,12 @@ function readCachedMessages(userKey, deletedIds) {
         if (!m || !m.id) return;
         const chatId = getMessageChatId(m);
         if (deletedIds.has(chatId)) return;
+        const rawContent = typeof m.content === 'string' ? m.content : '';
+        if (m.role === 'assistant' && !rawContent.trim()) return;
         const rawId = String(m.id);
         const canonicalId = normalizeMessageId(
           rawId,
-          `${chatId}:${m.role}:${m.created_at || m.created_date || ''}:${(m.content || '').slice(0, 48)}`
+          `${chatId}:${m.role}:${m.created_at || m.created_date || ''}:${(rawContent).slice(0, 48)}`
         );
         const normalized = {
           ...m,
@@ -350,7 +352,7 @@ function persistSnapshotToStorage(userKey, conversations, messages, activeChatId
   try {
     const { uniqueMessages } = deduplicateMessages(messages);
     const cleanMessages = uniqueMessages
-      .filter((m) => m && !m.isError)
+      .filter((m) => m && !m.isError && !(m.role === 'assistant' && !String(m.content || '').trim()))
       .map((m) => ({
         id: m.id,
         role: m.role,
@@ -425,7 +427,9 @@ function persistSnapshotToStorage(userKey, conversations, messages, activeChatId
   // Mirror asynchronously to IndexedDB for durable cross-session persistence
   writeIndexedDBSnapshot(userKey, {
     conversations,
-    messages: messages.filter((m) => m && !m.isError).slice(-1000),
+    messages: messages
+      .filter((m) => m && !m.isError && !(m.role === 'assistant' && !String(m.content || '').trim()))
+      .slice(-1000),
     activeChatId,
     updatedAt: Date.now(),
   }).catch(() => {});
@@ -735,7 +739,11 @@ export const kaelStore = {
         // Layer 1: IndexedDB backup
         if (idbSnap?.messages && Array.isArray(idbSnap.messages)) {
           idbSnap.messages.forEach((m) => {
-            if (m?.id && !deletedIds.has(getMessageChatId(m))) {
+            if (
+              m?.id &&
+              !deletedIds.has(getMessageChatId(m)) &&
+              !(m.role === 'assistant' && !String(m.content || '').trim())
+            ) {
               const chatId = getMessageChatId(m);
               const canonicalId = normalizeMessageId(
                 m.id,
@@ -1241,7 +1249,7 @@ export const kaelStore = {
     }
   },
 
-  failAssistantMessage(assistantId, errorMessageText, chatId = null) {
+  failAssistantMessage(assistantId, errorMessageText, chatId = null, retryPrompt = null) {
     activeInFlightAssistantIds.delete(assistantId);
     const targetMsg = state.messages.find((m) => m.id === assistantId);
     const resolvedChatId = chatId || (targetMsg ? getMessageChatId(targetMsg) : state.activeChatId);
@@ -1257,6 +1265,7 @@ export const kaelStore = {
           content: errorMessageText,
           isStreaming: false,
           isError: true,
+          retryPrompt: retryPrompt || m.retryPrompt || null,
           _localOnly: true,
         };
       }
@@ -1354,6 +1363,7 @@ export const kaelStore = {
                 : `${clarityMandate}\n\nRESPONSE DEPTH & INTELLIGENCE — FREE: Keep responses concise and direct (roughly 40–80 words). Provide the 100% accurate recommendation, essential execution cue, and immediate next action in plain English without filler or long introductions. Remember: Free users receive the exact same 100% scientific and safety accuracy, delivered concisely.`;
 
         const recentHistory = [...previousMessages, userMessage]
+          .filter((message) => message && !message.isError && String(message.content || '').trim())
           .slice(-CONTEXT_MESSAGE_COUNT)
           .map(
             (message) =>
@@ -1385,9 +1395,13 @@ export const kaelStore = {
               syncQuotaAcrossApp(result.details.quota);
               uiCallbacks.onQuotaUpdate?.(result.details.quota);
             }
-            throw new Error('You have reached your monthly Kael message limit.');
+            const limitErr = new Error('You have reached your monthly Kael message limit.');
+            limitErr.code = 'KAEL_LIMIT_REACHED';
+            throw limitErr;
           }
-          throw new Error(result.message || 'Kael returned an empty response.');
+          const aiErr = new Error(result.message || 'Kael returned an empty response.');
+          aiErr.code = result.code || 'AI_ERROR';
+          throw aiErr;
         }
 
         const responseText =
@@ -1697,22 +1711,34 @@ export const kaelStore = {
       } catch (error) {
         console.error('[KAEL] Failed to send message:', error);
 
+        const rawMsg = String(error?.message || '');
         const isLimitError =
-          error?.message?.includes('monthly') ||
-          error?.message?.includes('limit') ||
-          error?.message?.includes('KAEL_LIMIT_REACHED');
+          error?.code === 'KAEL_LIMIT_REACHED' ||
+          /reached your monthly (?:kael )?message limit/i.test(rawMsg);
+        const isHighDemandError =
+          error?.code === 'AI_HIGH_DEMAND' ||
+          /\b503\b|unavailable|high demand|overloaded|abort/i.test(rawMsg);
 
         const errorMessageText = isLimitError
           ? 'You have reached your monthly message limit for Coach Kael. Upgrade your plan to continue chatting with advanced guidance.'
-          : 'Sorry — I had trouble generating that response. Please try again.';
+          : isHighDemandError
+            ? 'Coach Kael is temporarily experiencing high demand from our AI service. Please wait a moment and tap Retry.'
+            : 'Sorry — I had trouble generating that response. Please tap Retry to try again.';
 
-        this.failAssistantMessage(temporaryId, errorMessageText, currentChatId);
+        this.failAssistantMessage(
+          temporaryId,
+          errorMessageText,
+          currentChatId,
+          isLimitError ? null : trimmed
+        );
 
         if (typeof window !== 'undefined' && window.location.pathname !== '/kael') {
           toast.error('Kael could not complete that reply', {
             description: isLimitError
               ? 'Monthly message limit reached.'
-              : 'Open Kael to retry your question.',
+              : isHighDemandError
+                ? 'AI service is temporarily busy — open Kael to retry.'
+                : 'Open Kael to retry your question.',
           });
         }
 
