@@ -334,7 +334,6 @@ export async function fetchKaelAppContext({ user, settings, timeZone, queryHint 
     baselinesRes,
     weightRes,
     photosRes,
-    formRes,
   ] = await Promise.all([
     withTimeout(
       supabaseApi.entities.WorkoutProgram.filter({ status: 'active' }, '-created_at', 3).then((res) => {
@@ -376,9 +375,6 @@ export async function fetchKaelAppContext({ user, settings, timeZone, queryHint 
       ),
       []
     ),
-    canFormAnalysis
-      ? withTimeout(supabaseApi.entities.FormAnalysis.list('-created_at', 5), [])
-      : Promise.resolve([]),
   ]);
 
   const rawProgram =
@@ -393,7 +389,6 @@ export async function fetchKaelAppContext({ user, settings, timeZone, queryHint 
   const baseline = Array.isArray(baselinesRes) ? baselinesRes[0] : null;
   const weights = Array.isArray(weightRes) ? weightRes : [];
   const photos = Array.isArray(photosRes) ? photosRes : [];
-  const formAnalyses = Array.isArray(formRes) ? formRes : [];
 
   const manualRestDays = settings?.manualRestDays || {};
   const isManualRestToday = Boolean(manualRestDays?.[todayKey]);
@@ -681,14 +676,7 @@ export async function fetchKaelAppContext({ user, settings, timeZone, queryHint 
   if (!canPhotoCompare) {
     lines.push('Side-by-Side Photo Comparison: LOCKED (requires Progress plan or higher).');
   }
-  if (canFormAnalysis && formAnalyses.length > 0) {
-    lines.push(
-      `Recent Form Lab Analyses: ${formAnalyses
-        .slice(0, 3)
-        .map((fa) => `${fa.exercise_name || 'Exercise'} (score: ${fa.score ?? '?'}, focus: ${fa.priority_focus || 'technique'})`)
-        .join(' | ')}`
-    );
-  } else if (!canFormAnalysis) {
+  if (!canFormAnalysis) {
     lines.push('Form Lab Video Analysis (/formlab): LOCKED (requires Elite plan).');
   }
 

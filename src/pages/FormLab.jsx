@@ -1346,23 +1346,10 @@ export default function FormLab() {
           );
         }
 
-        // Instant local preview object URL + background upload to Supabase Storage so uploads are visible remotely
+        // Instant local preview object URL (keep Form Lab clips strictly session-local, not uploaded to Supabase)
         const localBlobUrl = URL.createObjectURL(file);
         setVideoUrl(localBlobUrl);
         setVideoPath(`local/${file.name}`);
-
-        if (file.size <= 30 * 1024 * 1024) {
-          supabaseApi.storage
-            .uploadFile({ file, folder: 'form-analyses' })
-            .then((uploaded) => {
-              if (uploaded?.path) {
-                setVideoPath(uploaded.path);
-              }
-            })
-            .catch((upErr) => {
-              console.debug('[FormLab] Background video upload note:', upErr?.message || upErr);
-            });
-        }
 
         const nextParams =
           new URLSearchParams(
@@ -1823,103 +1810,6 @@ export default function FormLab() {
           );
         }
 
-
-        /*
-         * ------------------------------------------------------
-         * SAVE
-         * ------------------------------------------------------
-         *
-         * Saving history must not destroy a successful result.
-         * ------------------------------------------------------
-         */
-
-        try {
-          const today =
-            new Date()
-              .toISOString()
-              .split(
-                'T'
-              )[0];
-
-          let persistedMediaPath =
-            videoPath && !String(videoPath).startsWith('local/')
-              ? videoPath
-              : null;
-
-          if (!persistedMediaPath && videoFile && videoFile.size <= 30 * 1024 * 1024) {
-            try {
-              const uploadedVideo = await supabaseApi.storage.uploadFile({
-                file: videoFile,
-                folder: 'form-analyses',
-              });
-              if (uploadedVideo?.path) {
-                persistedMediaPath = uploadedVideo.path;
-                setVideoPath(uploadedVideo.path);
-              }
-            } catch (upErr) {
-              console.debug('[FormLab] Video storage upload note:', upErr?.message || upErr);
-            }
-          }
-
-          if (!persistedMediaPath && uploadedFrames?.[0]?.url?.startsWith('data:')) {
-            try {
-              const thumbRes = await fetch(uploadedFrames[0].url);
-              const thumbBlob = await thumbRes.blob();
-              const thumbFile = new File([thumbBlob], `${exercise.replace(/[^a-zA-Z0-9_-]/g, '_') || 'form'}-frame.jpg`, {
-                type: thumbBlob.type || 'image/jpeg',
-              });
-              const uploadedThumb = await supabaseApi.storage.uploadFile({
-                file: thumbFile,
-                folder: 'form-analyses',
-              });
-              if (uploadedThumb?.path) {
-                persistedMediaPath = uploadedThumb.path;
-              }
-            } catch (thumbErr) {
-              console.debug('[FormLab] Frame thumbnail upload note:', thumbErr?.message || thumbErr);
-            }
-          }
-
-          await supabaseApi.entities.FormAnalysis.create(
-            {
-              video_url:
-                persistedMediaPath ||
-                videoPath ||
-                null,
-
-              exercise_name:
-                exercise,
-
-              exercise_category:
-                exCategory,
-
-              score:
-                cleaned.score,
-
-              rep_count:
-                cleaned.rep_count === 'N/A' || cleaned.rep_count == null ? null : Number(cleaned.rep_count),
-
-              hold_time_seconds:
-                cleaned.hold_time_seconds === 'N/A' || cleaned.hold_time_seconds == null ? null : Number(cleaned.hold_time_seconds),
-
-              analysis:
-                cleaned.overall_assessment,
-
-              issues:
-                cleaned.issues,
-
-              date:
-                today,
-            }
-          );
-        } catch (
-          saveError
-        ) {
-          console.error(
-            '[FormLab] Could not save analysis history:',
-            saveError
-          );
-        }
 
         setAnalysisStatus(
           ''
