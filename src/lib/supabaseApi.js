@@ -429,6 +429,7 @@ export function resetClientAccountState() {
         'washek_auth_token',
         'washek_refresh_token',
         'washek_srv_session',
+        'washek_deleted_progress_photo_ids',
       ]);
       const prefixKeys = [
         'washek_entity_',
@@ -1111,10 +1112,14 @@ function removeLocalEntityRecord(table, userId, recordId) {
   }
   for (const key of keys) {
     try {
-      const existing = JSON.parse(localStorage.getItem(key) || '[]');
+      const raw = localStorage.getItem(key);
+      if (!raw) continue;
+      const existing = JSON.parse(raw);
       if (Array.isArray(existing)) {
         const filtered = existing.filter((item) => item && String(item.id) !== idStr);
-        writeCompactLocalArray(key, filtered, table);
+        if (filtered.length !== existing.length) {
+          writeCompactLocalArray(key, filtered, table);
+        }
       }
     } catch (_err) {
       // Ignore
@@ -1284,27 +1289,162 @@ function extractUnknownColumnName(err) {
   return match?.[1] || null;
 }
 
+const DELETED_PROGRESS_PHOTOS_KEY = 'washek_deleted_progress_photo_ids';
+
+function readDeletedProgressPhotoEntries() {
+  if (typeof localStorage === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(DELETED_PROGRESS_PHOTOS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((e) => e && e.id) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeDeletedProgressPhotoEntries(entries) {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(DELETED_PROGRESS_PHOTOS_KEY, JSON.stringify((entries || []).slice(0, 250)));
+  } catch {
+    // ignore storage write errors
+  }
+}
+
+export function isProgressPhotoDeleted(id) {
+  if (!id) return false;
+  const idStr = String(id);
+  return readDeletedProgressPhotoEntries().some((entry) => String(entry.id) === idStr);
+}
+
+function getDeletedProgressPhotoSet() {
+  return new Set(readDeletedProgressPhotoEntries().map((entry) => String(entry.id)));
+}
+
+function markProgressPhotoDeleted(id, storagePaths = [], syncedRemote = false) {
+  if (!id) return;
+  const idStr = String(id);
+  const existing = readDeletedProgressPhotoEntries();
+  const prev = existing.find((e) => String(e.id) === idStr);
+  const mergedPaths = Array.from(
+    new Set([
+      ...(Array.isArray(prev?.storagePaths) ? prev.storagePaths : []),
+      ...(Array.isArray(storagePaths) ? storagePaths : []),
+    ].filter(Boolean))
+  );
+  const next = [
+    {
+      id: idStr,
+      storagePaths: mergedPaths,
+      deletedAt: prev?.deletedAt || Date.now(),
+      syncedRemote: Boolean(syncedRemote || prev?.syncedRemote),
+    },
+    ...existing.filter((e) => String(e.id) !== idStr),
+  ];
+  writeDeletedProgressPhotoEntries(next);
+}
+
+function markProgressPhotoRemoteSynced(id) {
+  if (!id) return;
+  const idStr = String(id);
+  const existing = readDeletedProgressPhotoEntries();
+  const next = existing.map((e) =>
+    String(e.id) === idStr ? { ...e, syncedRemote: true, storagePaths: [] } : e
+  );
+  writeDeletedProgressPhotoEntries(next);
+}
+
+function isJwtExpiredSoon(jwt) {
+  if (!jwt || isVaultTokenString(jwt) || String(jwt).split('.').length !== 3) return true;
+  try {
+    const payloadPart = String(jwt).split('.')[1];
+    const decoded = JSON.parse(atob(payloadPart.replace(/-/g, '+').replace(/_/g, '/')));
+    return Boolean(decoded?.exp && decoded.exp * 1000 <= Date.now() + 30000);
+  } catch {
+    return false;
+  }
+}
+
 async function ensureSupabaseSessionReady() {
   try {
+    const isFreshSession = (sess) => {
+      if (!sess?.access_token || !sess?.user?.id) return false;
+      const expMs = Number(sess.expires_at || 0) * 1000;
+      if (expMs) return expMs - Date.now() > 30000;
+      return !isJwtExpiredSoon(sess.access_token);
+    };
+
     const { data: sessionData } = await supabase.auth.getSession();
-    if (sessionData?.session?.user?.id) {
+    if (isFreshSession(sessionData?.session)) {
       return sessionData.session;
     }
 
+    const nativeSession = readNativeSupabaseStorageSession();
+    const refreshTok =
+      sessionData?.session?.refresh_token ||
+      nativeSession?.refresh_token ||
+      (typeof localStorage !== 'undefined' ? localStorage.getItem('washek_refresh_token') || '' : '');
     const storedTok =
       typeof localStorage !== 'undefined' ? localStorage.getItem('washek_auth_token') || '' : '';
-    if (storedTok && !isVaultTokenString(storedTok) && storedTok.split('.').length === 3) {
-      const nativeSession = readNativeSupabaseStorageSession();
-      const refreshTok =
-        nativeSession?.refresh_token ||
-        (typeof localStorage !== 'undefined' ? localStorage.getItem('washek_refresh_token') || '' : '');
+
+    if (storedTok && !isVaultTokenString(storedTok) && storedTok.split('.').length === 3 && !isJwtExpiredSoon(storedTok)) {
       const synced = await syncClientSessionSafely({
         access_token: storedTok,
         refresh_token: refreshTok,
       });
-      if (synced?.user?.id) return synced;
+      if (isFreshSession(synced)) return synced;
+    }
+
+    if (refreshTok) {
       const refreshed = await refreshSupabaseSessionLocked(refreshTok);
-      if (refreshed?.user?.id) return refreshed;
+      if (isFreshSession(refreshed)) return refreshed;
+    }
+
+    const srvTok =
+      typeof localStorage !== 'undefined' ? localStorage.getItem('washek_srv_session') || '' : '';
+    if (srvTok || (storedTok && storedTok.split('.').length === 3)) {
+      try {
+        let parsedUser = null;
+        try {
+          parsedUser = JSON.parse(localStorage.getItem('washek_user') || 'null');
+        } catch {
+          parsedUser = null;
+        }
+        const res = await fetch('/api/auth/refresh-supabase-session', {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(storedTok ? { Authorization: `Bearer ${storedTok}` } : {}),
+            ...(srvTok ? { 'x-washek-server-session': srvTok } : {}),
+          },
+          body: JSON.stringify({
+            email: parsedUser?.email || undefined,
+            userId: parsedUser?.id || undefined,
+            ...(refreshTok ? { refreshToken: refreshTok } : {}),
+          }),
+        });
+        const data = await res.json().catch(() => null);
+        if (res.ok && data?.serverSessionToken) {
+          try {
+            localStorage.setItem('washek_srv_session', data.serverSessionToken);
+          } catch {
+            // ignore
+          }
+        }
+        if (res.ok && data?.session?.access_token) {
+          const synced = await syncClientSessionSafely(data.session);
+          if (synced?.access_token) return synced;
+          return data.session;
+        }
+      } catch {
+        // ignore backend recovery note
+      }
+    }
+
+    if (sessionData?.session?.user?.id) {
+      return sessionData.session;
     }
   } catch {
     // Non-blocking session hydration
@@ -1317,22 +1457,31 @@ const SERVER_SYNC_TABLES = new Set(['progress_photos', 'form_analyses', 'saved_m
 async function getAuthenticatedServerHeaders(extra = {}) {
   let token = '';
   let srvTok = '';
+  let refreshTok = '';
   try {
     token = (typeof localStorage !== 'undefined' ? localStorage.getItem('washek_auth_token') : '') || '';
     srvTok = (typeof localStorage !== 'undefined' ? localStorage.getItem('washek_srv_session') : '') || '';
+    refreshTok = (typeof localStorage !== 'undefined' ? localStorage.getItem('washek_refresh_token') : '') || '';
   } catch {
     // ignore storage errors
   }
-  if (!token || isVaultTokenString(token)) {
+
+  if (!token || isVaultTokenString(token) || isJwtExpiredSoon(token)) {
     try {
       const { data } = await supabase.auth.getSession();
-      if (data?.session?.access_token) {
+      if (data?.session?.access_token && !isJwtExpiredSoon(data.session.access_token)) {
         token = data.session.access_token;
+      } else if (refreshTok && !isVaultTokenString(token)) {
+        const refreshed = await refreshSupabaseSessionLocked(refreshTok);
+        if (refreshed?.access_token) {
+          token = refreshed.access_token;
+        }
       }
     } catch {
       // ignore session check
     }
   }
+
   return {
     'Content-Type': 'application/json',
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
@@ -1395,6 +1544,121 @@ async function callServerEntitySync(table, operation, { id, payload, limit } = {
   return null;
 }
 
+async function deleteProgressPhotoFromRemote(id, { user = null, validUserId = null, storagePaths = [] } = {}) {
+  const idStr = String(id || '').trim();
+  if (!idStr) return { deleted: true, storagePaths };
+
+  const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const isUuidId = uuidRegex.test(idStr);
+  const extraPaths = new Set((Array.isArray(storagePaths) ? storagePaths : []).map(getStoragePath).filter(Boolean));
+
+  let activeSession = null;
+  if (!user?._isLocalVault) {
+    activeSession = await ensureSupabaseSessionReady();
+  }
+
+  // Query Supabase DB before deleting the row so we never miss a remote photo_url that wasn't cached locally
+  if (isUuidId && activeSession?.user?.id) {
+    try {
+      const { data: existingRow } = await supabase
+        .from('progress_photos')
+        .select('id, photo_url')
+        .eq('id', idStr)
+        .maybeSingle();
+      const dbPath = getStoragePath(existingRow?.photo_url);
+      if (dbPath) extraPaths.add(dbPath);
+    } catch {
+      // ignore pre-delete lookup failure
+    }
+  }
+
+  const allPaths = Array.from(extraPaths);
+  if (allPaths.length > 0) {
+    await Promise.all(allPaths.map((p) => deleteFile(p).catch(() => false)));
+  }
+
+  if (!isUuidId) {
+    return { deleted: true, storagePaths: allPaths };
+  }
+
+  let remoteRowDeleted = false;
+  if (!user?._isLocalVault && activeSession?.user?.id) {
+    const queryUserId = activeSession.user.id || validUserId;
+    try {
+      let q = supabase.from('progress_photos').delete().eq('id', idStr);
+      if (queryUserId) {
+        q = q.eq('user_id', queryUserId);
+      }
+      const { data: deletedRows, error } = await q.select('id');
+      if (!error && Array.isArray(deletedRows) && deletedRows.length > 0) {
+        remoteRowDeleted = true;
+      } else if (!error) {
+        // Verify if the row still exists under RLS (e.g. legacy row with differing user_id format)
+        const { data: remaining, error: checkErr } = await supabase
+          .from('progress_photos')
+          .select('id')
+          .eq('id', idStr)
+          .maybeSingle();
+        if (!checkErr && !remaining) {
+          remoteRowDeleted = true;
+        } else if (!checkErr && remaining) {
+          const { data: rlsDeleted, error: rlsErr } = await supabase
+            .from('progress_photos')
+            .delete()
+            .eq('id', idStr)
+            .select('id');
+          if (!rlsErr && Array.isArray(rlsDeleted) && rlsDeleted.length > 0) {
+            remoteRowDeleted = true;
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('[supabaseApi] Supabase delete note on progress_photos:', err?.message || err);
+    }
+  }
+
+  if (!remoteRowDeleted) {
+    const synced = await callServerEntitySync('progress_photos', 'delete', {
+      id: idStr,
+      payload: { storagePaths: allPaths },
+    });
+    if (synced?.success) {
+      remoteRowDeleted = true;
+    }
+  }
+
+  return { deleted: remoteRowDeleted, storagePaths: allPaths };
+}
+
+let flushDeletedPhotosInFlight = null;
+async function flushPendingProgressPhotoDeletes(user = null, validUserId = null) {
+  const pending = readDeletedProgressPhotoEntries().filter((e) => !e.syncedRemote);
+  if (pending.length === 0) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+  if (flushDeletedPhotosInFlight) return flushDeletedPhotosInFlight;
+
+  flushDeletedPhotosInFlight = (async () => {
+    for (const entry of pending.slice(0, 15)) {
+      try {
+        const res = await deleteProgressPhotoFromRemote(entry.id, {
+          user,
+          validUserId,
+          storagePaths: entry.storagePaths || [],
+        });
+        if (res.deleted) {
+          markProgressPhotoRemoteSynced(entry.id);
+        }
+      } catch {
+        // retry on next sync
+      }
+    }
+  })().finally(() => {
+    flushDeletedPhotosInFlight = null;
+  });
+
+  return flushDeletedPhotosInFlight;
+}
+
 function entity(table) {
   return {
     async list(sort = '-created_at', limit = 100) {
@@ -1409,14 +1673,18 @@ function entity(table) {
 
       if (table === 'progress_photos') {
         await pruneLegacyLocalStoragePhotos();
+        await flushPendingProgressPhotoDeletes(user, validUserId);
       }
 
-      const localRecords = getLocalEntityRecords(table, validUserId);
+      const deletedPhotoIds = table === 'progress_photos' ? getDeletedProgressPhotoSet() : null;
+      const localRecords = getLocalEntityRecords(table, validUserId).filter(
+        (item) => !deletedPhotoIds || !deletedPhotoIds.has(String(item?.id))
+      );
       if (table === 'progress_photos') {
         const idbRecords = await getAllPhotoRecords();
         const existingMap = new Map(localRecords.map((r) => [r.id, r]));
         idbRecords.forEach((rec) => {
-          if (rec?.id) {
+          if (rec?.id && !deletedPhotoIds?.has(String(rec.id))) {
             const prev = existingMap.get(rec.id) || {};
             existingMap.set(rec.id, { ...prev, ...rec });
           }
@@ -1445,7 +1713,9 @@ function entity(table) {
 
           const { data, error } = await q;
           if (!error && Array.isArray(data)) {
-            remoteRecords = data;
+            remoteRecords = deletedPhotoIds
+              ? data.filter((item) => item?.id && !deletedPhotoIds.has(String(item.id)))
+              : data;
             directRemoteFetched = true;
             remoteRecords.forEach((item) => saveLocalEntityRecord(table, validUserId, item));
           }
@@ -1457,14 +1727,18 @@ function entity(table) {
       if (!directRemoteFetched && SERVER_SYNC_TABLES.has(table)) {
         const synced = await callServerEntitySync(table, 'list', { limit });
         if (synced && Array.isArray(synced.data)) {
-          remoteRecords = synced.data;
+          remoteRecords = deletedPhotoIds
+            ? synced.data.filter((item) => item?.id && !deletedPhotoIds.has(String(item.id)))
+            : synced.data;
           remoteRecords.forEach((item) => saveLocalEntityRecord(table, validUserId, item));
         }
       }
 
       let firestoreRecords = [];
       if (remoteRecords.length === 0) {
-        firestoreRecords = await fetchFromFirestore(table);
+        firestoreRecords = (await fetchFromFirestore(table)).filter(
+          (item) => !deletedPhotoIds || !deletedPhotoIds.has(String(item?.id))
+        );
         firestoreRecords.forEach((item) => saveLocalEntityRecord(table, validUserId, item));
       }
 
@@ -1493,7 +1767,9 @@ function entity(table) {
         }
       });
 
-      const merged = Array.from(map.values());
+      const merged = Array.from(map.values()).filter(
+        (item) => !deletedPhotoIds || !deletedPhotoIds.has(String(item?.id))
+      );
       const rawColumn = sort.replace(/^-/, '');
       const column = ORDER_ALIASES[rawColumn] || rawColumn;
       const ascending = !sort.startsWith('-');
@@ -1520,14 +1796,18 @@ function entity(table) {
 
       if (table === 'progress_photos') {
         await pruneLegacyLocalStoragePhotos();
+        await flushPendingProgressPhotoDeletes(user, validUserId);
       }
 
-      const allLocal = getLocalEntityRecords(table, validUserId);
+      const deletedPhotoIds = table === 'progress_photos' ? getDeletedProgressPhotoSet() : null;
+      const allLocal = getLocalEntityRecords(table, validUserId).filter(
+        (item) => !deletedPhotoIds || !deletedPhotoIds.has(String(item?.id))
+      );
       if (table === 'progress_photos') {
         const idbRecords = await getAllPhotoRecords();
         const existingMap = new Map(allLocal.map((r) => [r.id, r]));
         idbRecords.forEach((rec) => {
-          if (rec?.id) {
+          if (rec?.id && !deletedPhotoIds?.has(String(rec.id))) {
             const prev = existingMap.get(rec.id) || {};
             existingMap.set(rec.id, { ...prev, ...rec });
           }
@@ -1574,7 +1854,9 @@ function entity(table) {
 
           const { data, error } = await q;
           if (!error && Array.isArray(data)) {
-            remoteRecords = data;
+            remoteRecords = deletedPhotoIds
+              ? data.filter((item) => item?.id && !deletedPhotoIds.has(String(item.id)))
+              : data;
             directRemoteFetched = true;
             remoteRecords.forEach((item) => saveLocalEntityRecord(table, validUserId, item));
           }
@@ -1587,6 +1869,7 @@ function entity(table) {
         const synced = await callServerEntitySync(table, 'list', { limit });
         if (synced && Array.isArray(synced.data)) {
           remoteRecords = synced.data.filter((item) => {
+            if (deletedPhotoIds?.has(String(item?.id))) return false;
             for (const [key, value] of Object.entries(filters || {})) {
               if (value === undefined || value === null || key === 'created_by') continue;
               if (key === 'date') {
@@ -1608,7 +1891,9 @@ function entity(table) {
 
       let firestoreRecords = [];
       if (remoteRecords.length === 0) {
-        firestoreRecords = await fetchFromFirestore(table);
+        firestoreRecords = (await fetchFromFirestore(table)).filter(
+          (item) => !deletedPhotoIds || !deletedPhotoIds.has(String(item?.id))
+        );
         if (filters && Object.keys(filters).length > 0) {
           firestoreRecords = firestoreRecords.filter((item) => {
             for (const [key, value] of Object.entries(filters)) {
@@ -1663,7 +1948,9 @@ function entity(table) {
         }
       });
 
-      const merged = Array.from(map.values());
+      const merged = Array.from(map.values()).filter(
+        (item) => !deletedPhotoIds || !deletedPhotoIds.has(String(item?.id))
+      );
       const rawColumn = sort.replace(/^-/, '');
       const column = ORDER_ALIASES[rawColumn] || rawColumn;
       const ascending = !sort.startsWith('-');
@@ -1816,6 +2103,10 @@ function entity(table) {
     },
 
     async update(id, payload = {}) {
+      if (table === 'progress_photos' && isProgressPhotoDeleted(id)) {
+        return null;
+      }
+
       let validUserId = null;
       let user = null;
       try {
@@ -1879,6 +2170,7 @@ function entity(table) {
       }
 
       if (table === 'progress_photos') {
+        if (isProgressPhotoDeleted(id)) return null;
         await storePhotoRecord(row);
       }
 
@@ -1910,6 +2202,7 @@ function entity(table) {
                 directUpdated = true;
                 const merged = { ...row, ...data };
                 if (table === 'progress_photos') {
+                  if (isProgressPhotoDeleted(id)) return null;
                   await storePhotoRecord(merged);
                 }
                 saveLocalEntityRecord(table, validUserId, merged);
@@ -1933,10 +2226,12 @@ function entity(table) {
       }
 
       if (!directUpdated && SERVER_SYNC_TABLES.has(table)) {
+        if (table === 'progress_photos' && isProgressPhotoDeleted(id)) return null;
         const synced = await callServerEntitySync(table, 'update', { id, payload: cleanForDb });
         if (synced?.data) {
           const merged = { ...row, ...synced.data };
           if (table === 'progress_photos') {
+            if (isProgressPhotoDeleted(id)) return null;
             await storePhotoRecord(merged);
           }
           saveLocalEntityRecord(table, validUserId, merged);
@@ -1947,7 +2242,7 @@ function entity(table) {
       return row;
     },
 
-    async delete(id) {
+    async delete(id, options = {}) {
       let validUserId = null;
       let user = null;
       try {
@@ -1957,52 +2252,112 @@ function entity(table) {
         // Fallback
       }
 
-      // 0. If this entity references a Supabase Storage file, remove the remote upload cleanly too
+      const idStr = String(id || '').trim();
+      if (!idStr) return true;
+
+      // 0. Collect any media storage paths from passed record, localStorage, and IndexedDB BEFORE removing local caches
+      const candidateStoragePaths = new Set();
+      const addPathCandidate = (val) => {
+        const clean = getStoragePath(val);
+        if (clean) candidateStoragePaths.add(clean);
+      };
+
       if (table === 'progress_photos' || table === 'form_analyses') {
         try {
-          const localList = getLocalEntityRecords(table, validUserId);
-          let match = localList.find((item) => item?.id === id) || null;
-          if (!match && table === 'progress_photos') {
-            const idbRecords = await getAllPhotoRecords();
-            match = idbRecords.find((item) => item?.id === id) || null;
+          const supplied = options?.record;
+          if (supplied && typeof supplied === 'object') {
+            addPathCandidate(supplied.storage_path);
+            addPathCandidate(supplied.path);
+            addPathCandidate(supplied.photo_url);
+            addPathCandidate(supplied.video_url);
+            addPathCandidate(supplied.resolved_photo_url);
           }
-          const mediaPath =
-            match?.storage_path ||
-            match?.path ||
-            match?.photo_url ||
-            match?.video_url ||
-            null;
-          if (mediaPath && getStoragePath(mediaPath)) {
-            deleteFile(mediaPath).catch(() => {});
+
+          const localList = getLocalEntityRecords(table, validUserId);
+          const match = localList.find((item) => item && String(item.id) === idStr) || null;
+          if (match) {
+            addPathCandidate(match.storage_path);
+            addPathCandidate(match.path);
+            addPathCandidate(match.photo_url);
+            addPathCandidate(match.video_url);
+            addPathCandidate(match.resolved_photo_url);
+          }
+
+          if (table === 'progress_photos') {
+            const idbRecords = await getAllPhotoRecords();
+            const idbMatch = idbRecords.find((item) => item && String(item.id) === idStr) || null;
+            if (idbMatch) {
+              addPathCandidate(idbMatch.storage_path);
+              addPathCandidate(idbMatch.path);
+              addPathCandidate(idbMatch.photo_url);
+              addPathCandidate(idbMatch.resolved_photo_url);
+            }
           }
         } catch {
           // Non-blocking pre-lookup
         }
       }
 
-      // 1. Remove from local storage & IndexedDB
-      removeLocalEntityRecord(table, validUserId, id);
+      const initialPaths = Array.from(candidateStoragePaths);
+
+      // 1. Mark tombstone & purge device storage (localStorage + IndexedDB) immediately
       if (table === 'progress_photos') {
-        await deletePhotoData(id);
+        markProgressPhotoDeleted(idStr, initialPaths, false);
+      }
+      removeLocalEntityRecord(table, validUserId, idStr);
+      if (table === 'progress_photos') {
+        await deletePhotoData(idStr);
       }
 
       // 2. Remove from Firestore
-      await syncToFirestore(table, { id }, 'delete');
+      await syncToFirestore(table, { id: idStr }, 'delete');
 
-      // 3. Attempt Supabase delete + verified backend fallback
+      // 3. Dedicated full remote deletion (DB + Storage) for progress_photos
+      if (table === 'progress_photos') {
+        const result = await deleteProgressPhotoFromRemote(idStr, {
+          user,
+          validUserId,
+          storagePaths: initialPaths,
+        });
+        if (result.deleted) {
+          markProgressPhotoRemoteSynced(idStr);
+        }
+        return true;
+      }
+
+      // 4. Delete media files + row for other tables (verify deleted count with .select('id'))
+      const otherPaths = Array.from(candidateStoragePaths);
+      if (otherPaths.length > 0) {
+        await Promise.all(otherPaths.map((p) => deleteFile(p).catch(() => false)));
+      }
+
       let directDeleted = false;
+      const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+      if (!uuidRegex.test(idStr)) {
+        return true;
+      }
+
       if (!user?._isLocalVault) {
         try {
           const activeSession = await ensureSupabaseSessionReady();
           const queryUserId = activeSession?.user?.id || validUserId;
           if (activeSession?.user?.id) {
-            let q = supabase.from(table).delete().eq('id', id);
+            let q = supabase.from(table).delete().eq('id', idStr);
             if (queryUserId) {
               q = q.eq('user_id', queryUserId);
             }
-            const { error } = await q;
-            if (!error) {
+            const { data: deletedRows, error } = await q.select('id');
+            if (!error && Array.isArray(deletedRows) && deletedRows.length > 0) {
               directDeleted = true;
+            } else if (!error) {
+              const { data: remaining, error: checkErr } = await supabase
+                .from(table)
+                .select('id')
+                .eq('id', idStr)
+                .maybeSingle();
+              if (!checkErr && !remaining) {
+                directDeleted = true;
+              }
             }
           }
         } catch (err) {
@@ -2011,7 +2366,7 @@ function entity(table) {
       }
 
       if (!directDeleted && SERVER_SYNC_TABLES.has(table)) {
-        await callServerEntitySync(table, 'delete', { id });
+        await callServerEntitySync(table, 'delete', { id: idStr, payload: { storagePaths: otherPaths } });
       }
 
       return true;
@@ -2287,6 +2642,7 @@ async function deleteFile(value) {
     new Set([MEDIA_BUCKET, 'user-media', 'washek-media', 'media'].filter(Boolean))
   );
 
+  let removedDirectly = false;
   try {
     const activeSession = await ensureSupabaseSessionReady();
     if (activeSession?.user?.id) {
@@ -2296,8 +2652,10 @@ async function deleteFile(value) {
           if (clean.startsWith(`${bucket}/`)) {
             clean = clean.slice(bucket.length + 1);
           }
-          const { error } = await supabase.storage.from(bucket).remove([clean]);
-          if (!error) return true;
+          const { data, error } = await supabase.storage.from(bucket).remove([clean]);
+          if (!error && Array.isArray(data) && data.length > 0) {
+            removedDirectly = true;
+          }
         } catch {
           // try next bucket
         }
@@ -2306,6 +2664,8 @@ async function deleteFile(value) {
   } catch {
     // fall through to server delete
   }
+
+  if (removedDirectly) return true;
 
   try {
     const headers = await getAuthenticatedServerHeaders();

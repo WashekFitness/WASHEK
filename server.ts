@@ -7866,6 +7866,30 @@ async function resolveVerifiedServerIdentity(req: express.Request): Promise<{
   const verified = Boolean(verifiedUser || expiredJwtProof || srvProof || isVaultWithSession);
   const adminDb = verified ? getServiceRoleSupabase() : null;
 
+  if (verified && !adminDb && !userClient) {
+    try {
+      const headerSrvTok =
+        typeof req.headers['x-washek-server-session'] === 'string'
+          ? req.headers['x-washek-server-session'].trim()
+          : '';
+      const recovered = await tryRecoverSupabaseSession({
+        authToken: origToken,
+        refreshToken: typeof req.body?.refreshToken === 'string' ? req.body.refreshToken : '',
+        serverSessionToken: headerSrvTok,
+        cookieHeader: req.headers.cookie,
+        targetEmail: email || undefined,
+      });
+      if (recovered?.session?.access_token) {
+        userClient = createStatelessSupabase(recovered.session.access_token);
+        if (!verifiedUser && recovered.session.user?.id) {
+          verifiedUser = recovered.session.user;
+        }
+      }
+    } catch {
+      // ignore session recovery fallback error
+    }
+  }
+
   let uid =
     (verifiedUser?.id && isValidUUID(verifiedUser.id) ? verifiedUser.id : '') ||
     (expiredJwtProof?.userId && isValidUUID(expiredJwtProof.userId) ? expiredJwtProof.userId : '') ||
@@ -8121,30 +8145,71 @@ app.post('/api/storage/delete', async (req, res) => {
       return res.status(503).json({ success: false, error: 'Storage client unavailable.' });
     }
 
-    const cleanPath = getServerStoragePath(req.body?.path || req.body?.value);
-    if (!cleanPath || !isOwnedStoragePath(cleanPath, identity.uid, identity.rawUserId)) {
-      return res.status(403).json({ success: false, error: 'Access denied for requested storage path.' });
+    const rawList = Array.isArray(req.body?.paths)
+      ? req.body.paths
+      : [req.body?.path || req.body?.value];
+    const cleanPaths = Array.from(
+      new Set(rawList.map((v: any) => getServerStoragePath(v)).filter(Boolean))
+    ) as string[];
+
+    if (cleanPaths.length === 0) {
+      return res.status(400).json({ success: false, error: 'Valid storage path is required.' });
+    }
+
+    for (const p of cleanPaths) {
+      if (!isOwnedStoragePath(p, identity.uid, identity.rawUserId)) {
+        return res.status(403).json({ success: false, error: 'Access denied for requested storage path.' });
+      }
     }
 
     const envBucket = process.env.VITE_SUPABASE_MEDIA_BUCKET || process.env.SUPABASE_MEDIA_BUCKET || 'user-media';
     const buckets = Array.from(new Set([envBucket, 'user-media', 'washek-media', 'media'].filter(Boolean)));
 
-    for (const bucket of buckets) {
-      let targetPath = cleanPath;
-      if (targetPath.startsWith(`${bucket}/`)) {
-        targetPath = targetPath.slice(bucket.length + 1);
-      }
-      try {
-        const { error } = await db.storage.from(bucket).remove([targetPath]);
-        if (!error) {
-          return res.json({ success: true });
+    let removedCount = 0;
+    let stillExists = false;
+
+    for (const cleanPath of cleanPaths) {
+      let pathRemoved = false;
+      for (const bucket of buckets) {
+        let targetPath = cleanPath;
+        if (targetPath.startsWith(`${bucket}/`)) {
+          targetPath = targetPath.slice(bucket.length + 1);
         }
-      } catch {
-        // try next bucket
+        try {
+          const { data: removed, error } = await db.storage.from(bucket).remove([targetPath]);
+          if (!error && Array.isArray(removed) && removed.length > 0) {
+            removedCount += removed.length;
+            pathRemoved = true;
+          }
+        } catch {
+          // try next bucket
+        }
+      }
+
+      if (!pathRemoved) {
+        for (const bucket of buckets) {
+          let targetPath = cleanPath;
+          if (targetPath.startsWith(`${bucket}/`)) {
+            targetPath = targetPath.slice(bucket.length + 1);
+          }
+          try {
+            const { data: signedData, error: signErr } = await db.storage.from(bucket).createSignedUrl(targetPath, 60);
+            if (!signErr && signedData?.signedUrl) {
+              stillExists = true;
+              break;
+            }
+          } catch {
+            // ignore existence probe
+          }
+        }
       }
     }
 
-    return res.json({ success: false });
+    if (stillExists) {
+      return res.status(403).json({ success: false, removedCount, error: 'Unable to delete storage object.' });
+    }
+
+    return res.json({ success: true, removedCount });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err?.message || 'Failed to delete storage object.' });
   }
@@ -8233,17 +8298,54 @@ app.post('/api/entity/sync', async (req, res) => {
         return res.status(400).json({ success: false, error: 'Record id is required.' });
       }
 
+      const ownerCandidates = Array.from(
+        new Set(
+          [
+            ownerUid,
+            isValidUUID(identity.rawUserId) ? identity.rawUserId : '',
+            identity.email ? toDeterministicUuid(identity.email) : '',
+          ].filter(Boolean)
+        )
+      );
+
+      let storageDeleted = 0;
       if (table === 'progress_photos' || table === 'form_analyses') {
         try {
           const col = table === 'progress_photos' ? 'photo_url' : 'video_url';
-          const { data: existingRow } = await db
-            .from(table)
-            .select(col)
-            .eq('id', String(id))
-            .eq('user_id', ownerUid)
-            .maybeSingle();
+          const pathsToDelete = new Set<string>();
+
+          const suppliedPaths = Array.isArray(payload?.storagePaths) ? payload.storagePaths : [];
+          for (const sp of suppliedPaths) {
+            const cleaned = getServerStoragePath(sp);
+            if (cleaned && isOwnedStoragePath(cleaned, identity.uid, identity.rawUserId)) {
+              pathsToDelete.add(cleaned);
+            }
+          }
+
+          let existingRow: any = null;
+          if (identity.adminDb) {
+            const { data } = await identity.adminDb
+              .from(table)
+              .select(col)
+              .eq('id', String(id))
+              .in('user_id', ownerCandidates)
+              .maybeSingle();
+            existingRow = data;
+          } else {
+            const { data } = await db
+              .from(table)
+              .select(col)
+              .eq('id', String(id))
+              .maybeSingle();
+            existingRow = data;
+          }
+
           const refPath = getServerStoragePath(existingRow?.[col]);
           if (refPath && isOwnedStoragePath(refPath, identity.uid, identity.rawUserId)) {
+            pathsToDelete.add(refPath);
+          }
+
+          if (pathsToDelete.size > 0) {
             const buckets = Array.from(
               new Set(
                 [
@@ -8255,10 +8357,15 @@ app.post('/api/entity/sync', async (req, res) => {
                 ].filter(Boolean)
               )
             );
-            for (const b of buckets) {
-              let targetPath = refPath;
-              if (targetPath.startsWith(`${b}/`)) targetPath = targetPath.slice(b.length + 1);
-              await db.storage.from(b).remove([targetPath]).catch(() => {});
+            for (const cleanPath of pathsToDelete) {
+              for (const b of buckets) {
+                let targetPath = cleanPath;
+                if (targetPath.startsWith(`${b}/`)) targetPath = targetPath.slice(b.length + 1);
+                const { data: removed } = await db.storage.from(b).remove([targetPath]).catch(() => ({ data: null }));
+                if (Array.isArray(removed) && removed.length > 0) {
+                  storageDeleted += removed.length;
+                }
+              }
             }
           }
         } catch {
@@ -8266,19 +8373,55 @@ app.post('/api/entity/sync', async (req, res) => {
         }
       }
 
-      const { error } = await db
-        .from(table)
-        .delete()
-        .eq('id', String(id))
-        .eq('user_id', ownerUid);
+      let deletedRows: any[] | null = null;
+      let delError: any = null;
 
-      if (error) {
-        if (isMissingRelationError(error) || /invalid input syntax for type uuid/i.test(String(error.message || ''))) {
-          return res.json({ success: true, deleted: true, skipped: true });
+      if (identity.adminDb) {
+        const resDel = await identity.adminDb
+          .from(table)
+          .delete()
+          .eq('id', String(id))
+          .in('user_id', ownerCandidates)
+          .select('id');
+        deletedRows = resDel.data;
+        delError = resDel.error;
+      } else {
+        const resDel = await db
+          .from(table)
+          .delete()
+          .eq('id', String(id))
+          .eq('user_id', ownerUid)
+          .select('id');
+        deletedRows = resDel.data;
+        delError = resDel.error;
+
+        // If 0 rows matched explicit ownerUid check under RLS, retry relying on RLS user_id = auth.uid()
+        if (!delError && (!Array.isArray(deletedRows) || deletedRows.length === 0)) {
+          const rlsDel = await db
+            .from(table)
+            .delete()
+            .eq('id', String(id))
+            .select('id');
+          if (!rlsDel.error && Array.isArray(rlsDel.data) && rlsDel.data.length > 0) {
+            deletedRows = rlsDel.data;
+          } else if (rlsDel.error) {
+            delError = rlsDel.error;
+          }
         }
-        return res.status(400).json({ success: false, error: error.message });
       }
-      return res.json({ success: true, deleted: true });
+
+      if (delError) {
+        if (isMissingRelationError(delError) || /invalid input syntax for type uuid/i.test(String(delError.message || ''))) {
+          return res.json({ success: true, deleted: true, skipped: true, storageDeleted });
+        }
+        return res.status(400).json({ success: false, error: delError.message });
+      }
+      return res.json({
+        success: true,
+        deleted: true,
+        deletedCount: Array.isArray(deletedRows) ? deletedRows.length : 0,
+        storageDeleted,
+      });
     }
 
     const rawObj = payload && typeof payload === 'object' ? { ...payload } : {};

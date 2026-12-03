@@ -74,6 +74,7 @@ import {
 
 import {
   supabaseApi,
+  isProgressPhotoDeleted,
 } from '@/lib/supabaseApi';
 
 import { useAuth } from '@/lib/AuthContext';
@@ -105,7 +106,6 @@ import PhotoTagModal from '@/components/photos/PhotoTagModal';
 import {
   getPhotoData,
   storePhotoData,
-  deletePhotoData,
   pruneLegacyLocalStoragePhotos,
 } from '@/lib/photoDb';
 
@@ -990,7 +990,9 @@ export default function ProgressPhotos() {
           }
         }
 
-        const safeRows = Array.isArray(rows) ? rows : [];
+        const safeRows = (Array.isArray(rows) ? rows : []).filter(
+          (photo) => photo?.id && !isProgressPhotoDeleted(photo.id)
+        );
         return Promise.all(
           safeRows.map(async (photo) => {
             const idbData = photo?.id ? await getPhotoData(photo.id) : null;
@@ -1027,17 +1029,21 @@ export default function ProgressPhotos() {
               directUrl ||
               candidate;
 
-            if (photo?.id && finalUrl && finalUrl.startsWith('data:')) {
+            if (photo?.id && !isProgressPhotoDeleted(photo.id) && finalUrl && finalUrl.startsWith('data:')) {
               await storePhotoData(photo.id, finalUrl);
-            } else if (photo?.id && !idbData && finalUrl && finalUrl.startsWith('http')) {
+            } else if (photo?.id && !isProgressPhotoDeleted(photo.id) && !idbData && finalUrl && finalUrl.startsWith('http')) {
               // Hybrid hydration: cache remote Supabase Storage image locally in IndexedDB for offline/instant loads
               fetch(finalUrl)
                 .then((res) => (res.ok ? res.blob() : null))
                 .then((blob) => {
-                  if (!blob || !blob.type.startsWith('image/')) return;
+                  if (!blob || !blob.type.startsWith('image/') || isProgressPhotoDeleted(photo.id)) return;
                   const reader = new FileReader();
                   reader.onloadend = () => {
-                    if (typeof reader.result === 'string' && reader.result.startsWith('data:image/')) {
+                    if (
+                      !isProgressPhotoDeleted(photo.id) &&
+                      typeof reader.result === 'string' &&
+                      reader.result.startsWith('data:image/')
+                    ) {
                       storePhotoData(photo.id, reader.result).catch(() => {});
                       setCachedPhotoMap((prev) =>
                         prev[photo.id] ? prev : { ...prev, [photo.id]: reader.result }
@@ -1075,8 +1081,9 @@ export default function ProgressPhotos() {
     let active = true;
 
     photos.forEach(async (p) => {
-      if (!p?.id) return;
+      if (!p?.id || isProgressPhotoDeleted(p.id)) return;
       let stored = await getPhotoData(p.id);
+      if (!active || isProgressPhotoDeleted(p.id)) return;
       if (stored && active) {
         clearPhotoFailed(p.id);
         setCachedPhotoMap((prev) => (prev[p.id] === stored ? prev : { ...prev, [p.id]: stored }));
@@ -1084,14 +1091,17 @@ export default function ProgressPhotos() {
         const candidate = getCandidatePhotoUrl(p, cachedPhotoMap);
         if (candidate && candidate.startsWith('data:')) {
           stored = candidate;
-          await storePhotoData(p.id, candidate);
-          if (active) {
+          if (!isProgressPhotoDeleted(p.id)) {
+            await storePhotoData(p.id, candidate);
+          }
+          if (active && !isProgressPhotoDeleted(p.id)) {
             clearPhotoFailed(p.id);
             setCachedPhotoMap((prev) => (prev[p.id] === candidate ? prev : { ...prev, [p.id]: candidate }));
           }
         }
       }
 
+      if (!active || isProgressPhotoDeleted(p.id)) return;
       const rawPhotoUrl = String(p?.photo_url || '').trim();
       const needsCloudUpload =
         stored &&
@@ -1112,11 +1122,16 @@ export default function ProgressPhotos() {
             type: rawBlob.type || 'image/jpeg',
           });
           const compressedFile = await compressImageFile(rawFile, 1080, 0.78);
+          if (!active || isProgressPhotoDeleted(p.id)) return;
           const uploaded = await supabaseApi.storage.uploadFile({
             file: compressedFile,
             folder: 'progress-photos',
           });
           if (uploaded?.path) {
+            if (isProgressPhotoDeleted(p.id)) {
+              await supabaseApi.storage.deleteFile?.(uploaded.path).catch(() => {});
+              return;
+            }
             await supabaseApi.entities.ProgressPhoto.update(p.id, {
               photo_url: uploaded.path,
             });
@@ -1352,14 +1367,19 @@ export default function ProgressPhotos() {
     useMutation({
       mutationFn:
         (
-          id
-        ) =>
-          supabaseApi.entities.ProgressPhoto.delete(
-            id
-          ),
+          arg
+        ) => {
+          const photoId = typeof arg === 'object' && arg !== null ? arg.id : arg;
+          const record = typeof arg === 'object' && arg !== null ? arg.record : null;
+          return supabaseApi.entities.ProgressPhoto.delete(
+            photoId,
+            record ? { record } : undefined
+          );
+        },
 
       onMutate:
-        async (id) => {
+        async (arg) => {
+          const id = typeof arg === 'object' && arg !== null ? arg.id : arg;
           await queryClient.cancelQueries({
             queryKey: ['progress-photos'],
           });
@@ -1370,6 +1390,14 @@ export default function ProgressPhotos() {
               return old.filter((item) => item?.id !== id);
             }
           );
+          if (id) {
+            setCachedPhotoMap((prev) => {
+              if (!prev[id]) return prev;
+              const next = { ...prev };
+              delete next[id];
+              return next;
+            });
+          }
         },
 
       onSuccess:
@@ -1381,6 +1409,7 @@ export default function ProgressPhotos() {
               ],
             }
           );
+          toast.success('Progress photo deleted.');
         },
 
       onError:
@@ -2115,22 +2144,7 @@ insights must contain personalized coaching analysis.
     }
 
     try {
-      await deletePhotoData(id);
-      setCachedPhotoMap((prev) => {
-        const next = { ...prev };
-        delete next[id];
-        return next;
-      });
-      const remoteCandidate = target.storage_path || target.path || target.photo_url;
-      if (
-        remoteCandidate &&
-        !String(remoteCandidate).startsWith('data:') &&
-        !String(remoteCandidate).startsWith('blob:') &&
-        !String(remoteCandidate).startsWith('idb://')
-      ) {
-        await supabaseApi.storage.deleteFile?.(remoteCandidate).catch(() => {});
-      }
-      await deleteMutation.mutateAsync(id);
+      await deleteMutation.mutateAsync({ id, record: target });
     } catch {
       // Handled in onError
     }

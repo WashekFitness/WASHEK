@@ -100,6 +100,7 @@ export async function storePhotoData(id, dataUrl) {
       const req = store.put(record);
       req.onsuccess = () => resolve(true);
       req.onerror = () => resolve(false);
+      transaction.onabort = () => resolve(false);
     } catch {
       resolve(false);
     }
@@ -173,6 +174,7 @@ export async function storePhotoRecord(record) {
         putReq.onsuccess = () => resolve(true);
         putReq.onerror = () => resolve(false);
       };
+      transaction.onabort = () => resolve(false);
     } catch {
       resolve(false);
     }
@@ -254,6 +256,7 @@ export async function deletePhotoData(id) {
       }
       transaction.oncomplete = () => resolve(true);
       transaction.onerror = () => resolve(false);
+      transaction.onabort = () => resolve(false);
     } catch {
       resolve(false);
     }
