@@ -57,31 +57,51 @@ export async function refreshSupabaseSessionLocked(explicitRefreshToken = '') {
   inFlightRefreshPromise = (async () => {
     try {
       const nativeSession = readNativeSupabaseStorageSession();
-      const candidateRefresh =
-        nativeSession?.refresh_token ||
-        explicitRefreshToken ||
-        (() => {
-          try {
-            return localStorage.getItem('washek_refresh_token') || '';
-          } catch {
-            return '';
-          }
-        })();
-
-      const { data, error } = await supabase.auth.refreshSession(
-        candidateRefresh ? { refresh_token: candidateRefresh } : undefined
+      const storedRefresh = (() => {
+        try {
+          return localStorage.getItem('washek_refresh_token') || '';
+        } catch {
+          return '';
+        }
+      })();
+      const candidates = Array.from(
+        new Set([explicitRefreshToken, storedRefresh, nativeSession?.refresh_token].filter(Boolean))
       );
 
-      if (!error && data?.session?.access_token) {
+      for (const candidateRefresh of candidates) {
         try {
-          localStorage.setItem('washek_auth_token', data.session.access_token);
-          if (data.session.refresh_token) {
-            localStorage.setItem('washek_refresh_token', data.session.refresh_token);
+          const { data, error } = await supabase.auth.refreshSession({
+            refresh_token: candidateRefresh,
+          });
+          if (!error && data?.session?.access_token) {
+            try {
+              localStorage.setItem('washek_auth_token', data.session.access_token);
+              if (data.session.refresh_token) {
+                localStorage.setItem('washek_refresh_token', data.session.refresh_token);
+              }
+            } catch {
+              // ignore storage errors
+            }
+            return data.session;
           }
         } catch {
-          // ignore storage errors
+          // try next distinct refresh token candidate
         }
-        return data.session;
+      }
+
+      if (candidates.length === 0) {
+        const { data, error } = await supabase.auth.refreshSession();
+        if (!error && data?.session?.access_token) {
+          try {
+            localStorage.setItem('washek_auth_token', data.session.access_token);
+            if (data.session.refresh_token) {
+              localStorage.setItem('washek_refresh_token', data.session.refresh_token);
+            }
+          } catch {
+            // ignore storage errors
+          }
+          return data.session;
+        }
       }
       return null;
     } catch {
@@ -97,7 +117,7 @@ export async function refreshSupabaseSessionLocked(explicitRefreshToken = '') {
 /**
  * Persists Supabase session tokens and synchronizes the client SDK without risking lock deadlocks.
  */
-export async function syncClientSessionSafely(session, timeoutMs = 1500) {
+export async function syncClientSessionSafely(session, timeoutMs = 4000) {
   if (!session?.access_token) return null;
   try {
     localStorage.setItem('washek_auth_token', session.access_token);
@@ -119,7 +139,7 @@ export async function syncClientSessionSafely(session, timeoutMs = 1500) {
     })();
 
   if (!refreshTok) {
-    return session;
+    return { ...session, _sdkNotSynced: true };
   }
 
   try {
@@ -132,9 +152,12 @@ export async function syncClientSessionSafely(session, timeoutMs = 1500) {
         setTimeout(() => resolve({ data: { session }, error: null, timedOut: true }), timeoutMs)
       ),
     ]);
-    return result?.data?.session || session;
+    if (result?.timedOut || result?.error || !result?.data?.session?.access_token) {
+      return { ...session, _sdkNotSynced: true };
+    }
+    return result.data.session;
   } catch {
-    return session;
+    return { ...session, _sdkNotSynced: true };
   }
 }
 

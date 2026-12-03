@@ -439,6 +439,33 @@ async function compactDataUrlForAI(dataUrl, maxDimension = 960, quality = 0.82) 
    PAGE
    ========================================================== */
 
+function isSupabaseStorageObjectUrl(str) {
+  return typeof str === 'string' && str.includes('/storage/v1/object/');
+}
+
+function isBrokenOrExpiredMediaUrl(str) {
+  if (!str || typeof str !== 'string') return true;
+  const trimmed = str.trim();
+  if (!trimmed || trimmed.startsWith('idb://')) return true;
+  if (trimmed.startsWith('data:') || trimmed.startsWith('blob:')) return false;
+  if (trimmed.includes('/storage/v1/object/public/user-media/')) return true;
+  if (trimmed.includes('/storage/v1/object/sign/')) {
+    try {
+      const parsed = new URL(trimmed);
+      const token = parsed.searchParams.get('token');
+      if (token && token.split('.').length === 3) {
+        const payload = JSON.parse(atob(token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')));
+        if (payload?.exp && payload.exp * 1000 <= Date.now() + 30000) {
+          return true;
+        }
+      }
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
 function getCandidatePhotoUrl(photo, localMap = {}) {
   if (!photo) return null;
   if (typeof photo === 'string') return photo.trim();
@@ -453,15 +480,20 @@ function getCandidatePhotoUrl(photo, localMap = {}) {
     try {
       const cached = localStorage.getItem(`washek_photo_${photo.id}`);
       if (cached && (cached.startsWith('data:') || cached.startsWith('http') || cached.startsWith('blob:'))) {
-        return cached;
+        if (!isBrokenOrExpiredMediaUrl(cached)) {
+          return cached;
+        }
       }
     } catch {
       // ignore
     }
   }
 
+  if (photo.resolved_photo_url && !isBrokenOrExpiredMediaUrl(photo.resolved_photo_url)) {
+    return String(photo.resolved_photo_url).trim();
+  }
+
   const raw =
-    photo.resolved_photo_url ||
     photo.photo_url ||
     photo.photoUrl ||
     photo.data_url ||
@@ -506,14 +538,15 @@ function getPhotoDisplayUrl(photo, localMap = {}) {
   }
 
   if (str.startsWith('http://') || str.startsWith('https://')) {
+    if (str.includes('/storage/v1/object/public/user-media/')) {
+      return null;
+    }
     return str;
   }
 
-  // Raw storage path (e.g. user-id/progress-photos/...)
-  const bucket = import.meta.env.VITE_SUPABASE_MEDIA_BUCKET || 'user-media';
-  const baseUrl = (import.meta.env.VITE_SUPABASE_URL || 'https://edvvwnaxmjuvwnxineph.supabase.co').replace(/\/+$/, '');
-  const cleanPath = str.replace(/^\/+/, '');
-  return `${baseUrl}/storage/v1/object/public/${bucket}/${cleanPath}`;
+  // Raw storage path inside private 'user-media' bucket cannot be loaded via /object/public/;
+  // wait for signed URL resolution instead of triggering a doomed 400 that marks the photo failed.
+  return null;
 }
 
 function resolveFallbackPhotoUrl(currentSrc, photo, localMap = {}) {
@@ -526,7 +559,12 @@ function resolveFallbackPhotoUrl(currentSrc, photo, localMap = {}) {
   if (id && typeof localStorage !== 'undefined') {
     try {
       const cached = localStorage.getItem(`washek_photo_${id}`);
-      if (cached && cached !== currentSrc && (cached.startsWith('data:') || cached.startsWith('blob:') || cached.startsWith('http'))) {
+      if (
+        cached &&
+        cached !== currentSrc &&
+        !isBrokenOrExpiredMediaUrl(cached) &&
+        (cached.startsWith('data:') || cached.startsWith('blob:') || cached.startsWith('http'))
+      ) {
         return cached;
       }
     } catch (_err) {
@@ -535,7 +573,13 @@ function resolveFallbackPhotoUrl(currentSrc, photo, localMap = {}) {
   }
 
   const candidate = getCandidatePhotoUrl(photo, localMap);
-  if (candidate && candidate !== currentSrc && !candidate.startsWith('idb://')) {
+  if (
+    candidate &&
+    candidate !== currentSrc &&
+    !candidate.startsWith('idb://') &&
+    (candidate.startsWith('data:') || candidate.startsWith('blob:') || candidate.startsWith('http')) &&
+    !isBrokenOrExpiredMediaUrl(candidate)
+  ) {
     return candidate;
   }
   return null;
@@ -559,7 +603,7 @@ export default function ProgressPhotos() {
       .toISOString()
       .split('T')[0];
 
-  const { user: authUser } = useAuth() || {};
+  const { user: authUser, isLoadingAuth } = useAuth() || {};
 
   const [
     user,
@@ -590,6 +634,7 @@ export default function ProgressPhotos() {
   const userKey = effectiveUser?.email || effectiveUser?.id || 'athlete';
 
   const [failedPhotoIds, setFailedPhotoIds] = useState(() => new Set());
+  const retriedSignIdsRef = useRef(new Set());
 
   const markPhotoFailed = useCallback((photoId) => {
     if (!photoId) return;
@@ -612,6 +657,47 @@ export default function ProgressPhotos() {
   }, []);
 
   const [cachedPhotoMap, setCachedPhotoMap] = useState({});
+
+  const retrySignPhoto = useCallback(async (photo) => {
+    if (!photo?.id) return false;
+    if (retriedSignIdsRef.current.has(photo.id)) return false;
+    const rawTarget = photo.photo_url || photo.resolved_photo_url;
+    if (!rawTarget || String(rawTarget).startsWith('idb://') || String(rawTarget).startsWith('data:')) {
+      return false;
+    }
+    retriedSignIdsRef.current.add(photo.id);
+    try {
+      const signed = await supabaseApi.storage.resolveMediaUrl(rawTarget, 3600);
+      if (signed && !isBrokenOrExpiredMediaUrl(signed)) {
+        clearPhotoFailed(photo.id);
+        setCachedPhotoMap((prev) => ({ ...prev, [photo.id]: signed }));
+        if (typeof window !== 'undefined' && signed.startsWith('http')) {
+          fetch(signed)
+            .then((res) => (res.ok ? res.blob() : null))
+            .then((blob) => {
+              if (!blob || !blob.type.startsWith('image/') || isProgressPhotoDeleted(photo.id)) return;
+              const reader = new FileReader();
+              reader.onloadend = () => {
+                if (
+                  !isProgressPhotoDeleted(photo.id) &&
+                  typeof reader.result === 'string' &&
+                  reader.result.startsWith('data:image/')
+                ) {
+                  storePhotoData(photo.id, reader.result).catch(() => {});
+                  setCachedPhotoMap((prev) => ({ ...prev, [photo.id]: reader.result }));
+                }
+              };
+              reader.readAsDataURL(blob);
+            })
+            .catch(() => {});
+        }
+        return true;
+      }
+    } catch {
+      // fall through
+    }
+    return false;
+  }, [clearPhotoFailed]);
 
 
   const [
@@ -958,13 +1044,30 @@ export default function ProgressPhotos() {
      LOAD PHOTOS
      ========================================================== */
 
+  useEffect(() => {
+    const handleRecovered = () => {
+      retriedSignIdsRef.current.clear();
+      syncedCloudIdsRef.current.clear();
+      setFailedPhotoIds(new Set());
+      queryClient.invalidateQueries({ queryKey: ['progress-photos'] });
+    };
+    window.addEventListener('washek_session_recovered', handleRecovered);
+    window.addEventListener('online', handleRecovered);
+    return () => {
+      window.removeEventListener('washek_session_recovered', handleRecovered);
+      window.removeEventListener('online', handleRecovered);
+    };
+  }, [queryClient]);
+
   const {
     data: photos = [],
+    isLoading: isLoadingPhotos,
   } =
     useQuery({
       queryKey: [
         'progress-photos',
         userKey,
+        effectiveUser?.id || 'pending',
       ],
 
       queryFn: async () => {
@@ -996,38 +1099,37 @@ export default function ProgressPhotos() {
         return Promise.all(
           safeRows.map(async (photo) => {
             const idbData = photo?.id ? await getPhotoData(photo.id) : null;
-            const candidate = getCandidatePhotoUrl(photo, cachedPhotoMap);
-            const directUrl = getPhotoDisplayUrl(photo, cachedPhotoMap);
-            let resolved = idbData || photo?.resolved_photo_url;
+            const rawSource =
+              (photo?.photo_url && !String(photo.photo_url).startsWith('idb://') ? String(photo.photo_url).trim() : '') ||
+              getCandidatePhotoUrl(photo, cachedPhotoMap);
 
-            if (resolved && String(resolved).startsWith('idb://')) {
-              resolved = idbData || null;
+            let resolved = idbData || null;
+            if (!resolved && photo?.resolved_photo_url && !isBrokenOrExpiredMediaUrl(photo.resolved_photo_url)) {
+              resolved = photo.resolved_photo_url;
             }
 
-            if (!resolved && candidate && (candidate.startsWith('data:') || candidate.startsWith('blob:'))) {
-              resolved = candidate;
+            if (!resolved && rawSource && (rawSource.startsWith('data:') || rawSource.startsWith('blob:'))) {
+              resolved = rawSource;
             } else if (
               !resolved &&
-              candidate &&
-              !candidate.startsWith('data:') &&
-              !candidate.startsWith('blob:') &&
-              !candidate.startsWith('http') &&
-              !candidate.startsWith('idb://')
+              rawSource &&
+              !rawSource.startsWith('idb://') &&
+              (!rawSource.startsWith('http') || isSupabaseStorageObjectUrl(rawSource))
             ) {
               try {
-                resolved = await supabaseApi.storage.resolveMediaUrl(candidate, 3600);
+                resolved = await supabaseApi.storage.resolveMediaUrl(rawSource, 3600);
               } catch {
                 // ignore storage resolve error
               }
+            } else if (!resolved && rawSource && rawSource.startsWith('http') && !isBrokenOrExpiredMediaUrl(rawSource)) {
+              resolved = rawSource;
             }
 
             const finalUrl =
               idbData ||
-              (resolved && (resolved.startsWith('data:') || resolved.startsWith('blob:') || resolved.startsWith('http'))
+              (resolved && !isBrokenOrExpiredMediaUrl(resolved) && (resolved.startsWith('data:') || resolved.startsWith('blob:') || resolved.startsWith('http'))
                 ? resolved
-                : null) ||
-              directUrl ||
-              candidate;
+                : null);
 
             if (photo?.id && !isProgressPhotoDeleted(photo.id) && finalUrl && finalUrl.startsWith('data:')) {
               await storePhotoData(photo.id, finalUrl);
@@ -1061,20 +1163,22 @@ export default function ProgressPhotos() {
             return {
               ...photo,
               photo_url: photo?.photo_url || (photo?.id ? `idb://${photo.id}` : finalUrl),
-              resolved_photo_url: resolved || finalUrl,
+              resolved_photo_url: resolved || finalUrl || undefined,
             };
           })
         );
       },
 
-      enabled: true,
+      enabled: !isLoadingAuth && Boolean(effectiveUser?.email || effectiveUser?.id),
+      staleTime: 30 * 1000,
+      refetchOnMount: 'always',
     });
 
   const syncedCloudIdsRef = useRef(new Set());
 
   /*
-   * Hydrate photo data from IndexedDB into in-memory cachedPhotoMap, and automatically
-   * backfill any local-only (idb:// or legacy base64) photos into Supabase Storage.
+   * Hydrate photo data from IndexedDB into in-memory cachedPhotoMap, re-sign any remote
+   * photos whose signed URL wasn't resolved yet, and backfill local-only (idb://) photos.
    */
   useEffect(() => {
     if (!Array.isArray(photos) || photos.length === 0) return;
@@ -1098,46 +1202,94 @@ export default function ProgressPhotos() {
             clearPhotoFailed(p.id);
             setCachedPhotoMap((prev) => (prev[p.id] === candidate ? prev : { ...prev, [p.id]: candidate }));
           }
+        } else if (
+          (!p.resolved_photo_url || isBrokenOrExpiredMediaUrl(p.resolved_photo_url)) &&
+          p.photo_url &&
+          !String(p.photo_url).startsWith('idb://') &&
+          !String(p.photo_url).startsWith('data:')
+        ) {
+          retrySignPhoto(p);
         }
       }
 
       if (!active || isProgressPhotoDeleted(p.id)) return;
       const rawPhotoUrl = String(p?.photo_url || '').trim();
       const needsCloudUpload =
-        stored &&
-        stored.startsWith('data:image/') &&
+        Boolean(stored && stored.startsWith('data:image/')) &&
         (!rawPhotoUrl || rawPhotoUrl.startsWith('idb://') || rawPhotoUrl.startsWith('data:'));
+      const needsDbRowSync = Boolean(p?._pendingRemoteSync);
 
       if (
-        needsCloudUpload &&
+        (needsCloudUpload || needsDbRowSync) &&
         typeof navigator !== 'undefined' &&
         navigator.onLine !== false &&
         !syncedCloudIdsRef.current.has(p.id)
       ) {
         syncedCloudIdsRef.current.add(p.id);
         try {
-          const res = await fetch(stored);
-          const rawBlob = await res.blob();
-          const rawFile = new File([rawBlob], `progress-${p.id}.jpg`, {
-            type: rawBlob.type || 'image/jpeg',
-          });
-          const compressedFile = await compressImageFile(rawFile, 1080, 0.78);
-          if (!active || isProgressPhotoDeleted(p.id)) return;
-          const uploaded = await supabaseApi.storage.uploadFile({
-            file: compressedFile,
-            folder: 'progress-photos',
-          });
-          if (uploaded?.path) {
-            if (isProgressPhotoDeleted(p.id)) {
-              await supabaseApi.storage.deleteFile?.(uploaded.path).catch(() => {});
-              return;
-            }
-            await supabaseApi.entities.ProgressPhoto.update(p.id, {
-              photo_url: uploaded.path,
+          let targetPhotoUrl = rawPhotoUrl;
+          let targetSignedUrl = null;
+          if (needsCloudUpload) {
+            const res = await fetch(stored);
+            const rawBlob = await res.blob();
+            const rawFile = new File([rawBlob], `progress-${p.id}.jpg`, {
+              type: rawBlob.type || 'image/jpeg',
             });
+            const compressedFile = await compressImageFile(rawFile, 1080, 0.78);
+            if (!active || isProgressPhotoDeleted(p.id)) return;
+            const uploaded = await supabaseApi.storage.uploadFile({
+              file: compressedFile,
+              folder: 'progress-photos',
+            });
+            if (uploaded?.path) {
+              if (isProgressPhotoDeleted(p.id)) {
+                await supabaseApi.storage.deleteFile?.(uploaded.path).catch(() => {});
+                return;
+              }
+              targetPhotoUrl = uploaded.path;
+              targetSignedUrl = uploaded.file_url || null;
+            }
+          }
+
+          if (targetPhotoUrl && !targetPhotoUrl.startsWith('idb://') && !targetPhotoUrl.startsWith('data:')) {
+            const syncedResult = await supabaseApi.entities.ProgressPhoto.update(p.id, {
+              photo_url: targetPhotoUrl,
+              date: p.date || today,
+              created_date: p.created_date || p.date || today,
+              label: p.label || '',
+              custom_label: p.custom_label || p.label || '',
+              tags: Array.isArray(p.tags) ? p.tags : [],
+              weight_lbs: p.weight_lbs ?? null,
+              body_fat_estimate: p.body_fat_estimate ?? null,
+              body_fat_numeric: p.body_fat_numeric ?? null,
+              ai_insights: p.ai_insights ?? null,
+              created_by: p.created_by || userKey,
+            });
+            if (!syncedResult || syncedResult._pendingRemoteSync) {
+              syncedCloudIdsRef.current.delete(p.id);
+            } else {
+              queryClient.setQueriesData({ queryKey: ['progress-photos'] }, (old) => {
+                if (!Array.isArray(old)) return old;
+                return old.map((item) =>
+                  item?.id === p.id
+                    ? {
+                        ...item,
+                        ...syncedResult,
+                        photo_url: targetPhotoUrl,
+                        resolved_photo_url: targetSignedUrl || item.resolved_photo_url,
+                        _pendingRemoteSync: false,
+                        _remoteSyncError: undefined,
+                        _remoteSyncCode: undefined,
+                      }
+                    : item
+                );
+              });
+            }
+          } else {
+            syncedCloudIdsRef.current.delete(p.id);
           }
         } catch {
-          // Will retry on next mount/online sync if upload failed
+          // Will retry on next mount/online sync if upload or row upsert failed
           syncedCloudIdsRef.current.delete(p.id);
         }
       }
@@ -1146,7 +1298,7 @@ export default function ProgressPhotos() {
     return () => {
       active = false;
     };
-  }, [photos, clearPhotoFailed]);
+  }, [photos, clearPhotoFailed, queryClient, today, userKey]);
 
 
   /*
@@ -1564,14 +1716,19 @@ export default function ProgressPhotos() {
       }
 
       if (!uploadedPath && remoteUploadError) {
-        toast.warning('Photo saved locally on this device; cloud sync will retry automatically.');
+        console.warn('[ProgressPhotos] Cloud upload deferred:', remoteUploadError?.message || remoteUploadError);
       }
+
+      const parsedWeight =
+        weight_lbs !== '' && weight_lbs !== null && weight_lbs !== undefined && Number.isFinite(Number(weight_lbs))
+          ? Number(weight_lbs)
+          : null;
 
       // Never store raw base64 data URLs inside the Supabase Postgres table — always store the storage path (or idb:// pointer if offline)
       const recordPhotoUrl = uploadedPath || `idb://${newPhotoId}`;
       const recordResolvedUrl = uploadedUrl || (durableDataUrl && durableDataUrl.startsWith('data:') ? durableDataUrl : null);
 
-      await createMutation.mutateAsync({
+      const savedRecord = await createMutation.mutateAsync({
         id: newPhotoId,
         photo_url: recordPhotoUrl,
         resolved_photo_url: recordResolvedUrl,
@@ -1581,13 +1738,13 @@ export default function ProgressPhotos() {
         label: label || '',
         custom_label: custom_label || label || '',
         tags: Array.isArray(tags) ? tags : [],
-        weight_lbs: weight_lbs,
+        weight_lbs: parsedWeight,
       });
 
-      if (weight_lbs && userKey) {
+      if (parsedWeight && userKey) {
         try {
           await supabaseApi.entities.WeightHistory?.create?.({
-            weight_lbs,
+            weight_lbs: parsedWeight,
             date: date || today,
             created_by: userKey,
             note: label ? `Progress photo: ${label}` : 'Progress photo check-in',
@@ -1600,7 +1757,21 @@ export default function ProgressPhotos() {
       setUploadModalOpen(false);
       setPendingFile(null);
       setPendingFilePreview(null);
-      toast.success('Progress photo saved!');
+
+      const syncCode = remoteUploadError?.code || savedRecord?._remoteSyncCode || '';
+      const syncStatus = remoteUploadError?.status || 0;
+      const isAuthExpired = syncCode === 'SUPABASE_SESSION_EXPIRED' || syncStatus === 401;
+      const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+
+      if (isAuthExpired) {
+        toast.error('Saved on your device, but your cloud session expired. Please sign out and sign back in to sync new photos to Supabase.');
+      } else if (isOffline) {
+        toast.warning('Photo saved on this device (offline). It will sync to Supabase once connected.');
+      } else if (!uploadedPath || savedRecord?._pendingRemoteSync) {
+        toast.warning('Photo saved on this device; Supabase sync is pending and will retry automatically.');
+      } else {
+        toast.success('Progress photo saved!');
+      }
     } catch (error) {
       console.error('[ProgressPhotos] Upload failed:', error);
       toast.error(error?.message || 'The photo could not be saved.');
@@ -2710,13 +2881,16 @@ insights must contain personalized coaching analysis.
                   shadow-2xl
                 "
                 onClick={(event) => event.stopPropagation()}
-                onError={(e) => {
+                onError={async (e) => {
                   console.warn('[ProgressPhotos] Lightbox image fallback for:', lightboxUrl);
                   const nextUrl = resolveFallbackPhotoUrl(e.currentTarget.src, lightboxPhoto, cachedPhotoMap);
                   if (nextUrl && nextUrl !== e.currentTarget.src) {
                     e.currentTarget.src = nextUrl;
                   } else {
-                    markPhotoFailed(lightboxPhoto?.id);
+                    const resigned = await retrySignPhoto(lightboxPhoto);
+                    if (!resigned) {
+                      markPhotoFailed(lightboxPhoto?.id);
+                    }
                   }
                 }}
               />
@@ -3455,12 +3629,15 @@ insights must contain personalized coaching analysis.
                           aspect-[3/4]
                           object-contain
                         "
-                        onError={(e) => {
+                        onError={async (e) => {
                           const nextUrl = resolveFallbackPhotoUrl(e.currentTarget.src, compareLeft, cachedPhotoMap);
                           if (nextUrl && nextUrl !== e.currentTarget.src) {
                             e.currentTarget.src = nextUrl;
                           } else {
-                            markPhotoFailed(compareLeft?.id);
+                            const resigned = await retrySignPhoto(compareLeft);
+                            if (!resigned) {
+                              markPhotoFailed(compareLeft?.id);
+                            }
                           }
                         }}
                       />
@@ -3562,12 +3739,15 @@ insights must contain personalized coaching analysis.
                           aspect-[3/4]
                           object-contain
                         "
-                        onError={(e) => {
+                        onError={async (e) => {
                           const nextUrl = resolveFallbackPhotoUrl(e.currentTarget.src, compareRight, cachedPhotoMap);
                           if (nextUrl && nextUrl !== e.currentTarget.src) {
                             e.currentTarget.src = nextUrl;
                           } else {
-                            markPhotoFailed(compareRight?.id);
+                            const resigned = await retrySignPhoto(compareRight);
+                            if (!resigned) {
+                              markPhotoFailed(compareRight?.id);
+                            }
                           }
                         }}
                       />
@@ -4018,7 +4198,11 @@ insights must contain personalized coaching analysis.
           EMPTY STATE
           ===================================================== */}
 
-      {recentPhotos.length ===
+      {(isLoadingAuth || isLoadingPhotos) && recentPhotos.length === 0 ? (
+        <div className="flex items-center justify-center py-16">
+          <Loader2 className="w-7 h-7 animate-spin text-primary" />
+        </div>
+      ) : recentPhotos.length ===
         0 && (
 
         <div className="
@@ -4334,12 +4518,15 @@ insights must contain personalized coaching analysis.
                                 duration-200
                                 group-hover:scale-[1.01]
                               "
-                              onError={(e) => {
+                              onError={async (e) => {
                                 const nextUrl = resolveFallbackPhotoUrl(e.currentTarget.src, photo, cachedPhotoMap);
                                 if (nextUrl && nextUrl !== e.currentTarget.src) {
                                   e.currentTarget.src = nextUrl;
                                 } else {
-                                  markPhotoFailed(photo?.id);
+                                  const resigned = await retrySignPhoto(photo);
+                                  if (!resigned) {
+                                    markPhotoFailed(photo?.id);
+                                  }
                                 }
                               }}
                             />

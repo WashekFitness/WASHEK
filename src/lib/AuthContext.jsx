@@ -26,6 +26,7 @@ import {
 } from '@/lib/supabaseApi';
 import { isLogo } from '@/lib/avatarUtils';
 import { clearAllPhotoData } from '@/lib/photoDb';
+import { queryClientInstance } from '@/lib/query-client';
 import {
   enforceUserSubscriptionState,
   isActiveSubscriptionStatus,
@@ -358,6 +359,48 @@ export const AuthProvider = ({ children }) => {
             session = await refreshSupabaseSessionLocked(refreshToken);
           }
         }
+
+        if (!session?.access_token && !isVaultTok && !explicitSignOutRef.current && storedUserObj?.email) {
+          const srvTok = (() => {
+            try {
+              return localStorage.getItem('washek_srv_session') || '';
+            } catch {
+              return '';
+            }
+          })();
+          const isJwtToken = Boolean(storedToken && !isVaultTok && storedToken.split('.').length === 3);
+          if (srvTok || isJwtToken) {
+            try {
+              const bridgeRes = await fetch('/api/auth/refresh-supabase-session', {
+                method: 'POST',
+                credentials: 'include',
+                headers: {
+                  'Content-Type': 'application/json',
+                  ...(isJwtToken ? { Authorization: `Bearer ${storedToken}` } : {}),
+                  ...(srvTok ? { 'x-washek-server-session': srvTok } : {}),
+                },
+                body: JSON.stringify({
+                  email: storedUserObj.email,
+                  userId: storedUserObj.id || undefined,
+                  refreshToken: refreshToken || undefined,
+                }),
+              });
+              const bridgeData = await bridgeRes.json().catch(() => null);
+              if (bridgeData?.serverSessionToken) {
+                try {
+                  localStorage.setItem('washek_srv_session', bridgeData.serverSessionToken);
+                } catch {
+                  // ignore
+                }
+              }
+              if (bridgeRes.ok && bridgeData?.session?.access_token) {
+                session = await syncClientSessionSafely(bridgeData.session);
+              }
+            } catch {
+              // server bridge startup recovery note
+            }
+          }
+        }
       }
 
       // Refresh proactively if token is expired or within 60s of expiry
@@ -385,10 +428,20 @@ export const AuthProvider = ({ children }) => {
 
       if (session?.user) {
         try {
+          if (session.user.email) {
+            try {
+              localStorage.setItem('washek_last_photo_owner', String(session.user.email).toLowerCase().trim());
+            } catch {
+              // ignore
+            }
+          }
           const profileUser = await supabaseApi.auth.me(true);
           if (profileUser) {
             setUser(profileUser);
             setIsAuthenticated(true);
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(new CustomEvent('washek_session_recovered'));
+            }
             try {
               localStorage.setItem('washek_user', JSON.stringify(profileUser));
               syncSubscriptionStorageKeys(profileUser);
@@ -695,6 +748,13 @@ export const AuthProvider = ({ children }) => {
               body: JSON.stringify({
                 email: storedParsed?.email || undefined,
                 userId: storedParsed?.id || undefined,
+                refreshToken: (() => {
+                  try {
+                    return localStorage.getItem('washek_refresh_token') || undefined;
+                  } catch {
+                    return undefined;
+                  }
+                })(),
               }),
             })
               .then((r) => (r.ok ? r.json() : null))
@@ -709,7 +769,16 @@ export const AuthProvider = ({ children }) => {
                 }
                 if (d.session?.access_token) {
                   lastLoadedTokenRef.current = d.session.access_token;
-                  syncClientSessionSafely(d.session);
+                  syncClientSessionSafely(d.session).then(() => {
+                    try {
+                      queryClientInstance.invalidateQueries({ queryKey: ['progress-photos'] });
+                      if (typeof window !== 'undefined') {
+                        window.dispatchEvent(new CustomEvent('washek_session_recovered'));
+                      }
+                    } catch {
+                      // ignore
+                    }
+                  });
                 }
               })
               .catch(() => {});
@@ -864,11 +933,25 @@ export const AuthProvider = ({ children }) => {
     setIsLoadingAuth(true);
     setAuthError(null);
     lastLoadedTokenRef.current = '';
-    resetClientAccountState();
-    clearSignupOnboardingPending();
-    setSignupOnboardingPendingState(false);
 
     const cleanEmail = email.trim();
+    const nextEmailLower = cleanEmail.toLowerCase();
+    const prevPhotoOwner = (() => {
+      try {
+        const storedU = localStorage.getItem('washek_user');
+        if (storedU) {
+          const parsed = JSON.parse(storedU);
+          if (parsed?.email) return String(parsed.email).toLowerCase().trim();
+        }
+        return String(localStorage.getItem('washek_last_photo_owner') || '').toLowerCase().trim();
+      } catch {
+        return '';
+      }
+    })();
+    const isSamePhotoOwner = Boolean(prevPhotoOwner && prevPhotoOwner === nextEmailLower);
+    resetClientAccountState({ preservePhotos: isSamePhotoOwner || !prevPhotoOwner });
+    clearSignupOnboardingPending();
+    setSignupOnboardingPendingState(false);
     let authSucceeded = false;
     let finalProfile = null;
     let lastError = null;
@@ -936,6 +1019,7 @@ export const AuthProvider = ({ children }) => {
             );
           }
           localStorage.setItem('washek_user', JSON.stringify(finalProfile));
+          localStorage.setItem('washek_last_photo_owner', nextEmailLower);
         } catch (err) {
           console.debug('[AUTH] Storage note:', err);
         }
@@ -1047,9 +1131,22 @@ export const AuthProvider = ({ children }) => {
     setIsLoadingAuth(true);
     setAuthError(null);
     lastLoadedTokenRef.current = '';
-    resetClientAccountState();
 
     const cleanEmail = email.trim();
+    const nextEmailLower = cleanEmail.toLowerCase();
+    const prevPhotoOwner = (() => {
+      try {
+        const storedU = localStorage.getItem('washek_user');
+        if (storedU) {
+          const parsed = JSON.parse(storedU);
+          if (parsed?.email) return String(parsed.email).toLowerCase().trim();
+        }
+        return String(localStorage.getItem('washek_last_photo_owner') || '').toLowerCase().trim();
+      } catch {
+        return '';
+      }
+    })();
+    resetClientAccountState({ preservePhotos: Boolean(prevPhotoOwner && prevPhotoOwner === nextEmailLower) });
     const firstName = (metadata?.firstName || '').trim();
     const lastName = (metadata?.lastName || '').trim();
     const fullName =
@@ -1517,7 +1614,21 @@ export const AuthProvider = ({ children }) => {
     explicitSignOutRef.current = true;
     clearSignupOnboardingPending();
     setSignupOnboardingPendingState(false);
-    resetClientAccountState();
+    try {
+      const currentEmail = user?.email
+        ? String(user.email).toLowerCase().trim()
+        : (() => {
+            const raw = localStorage.getItem('washek_user');
+            const parsed = raw ? JSON.parse(raw) : null;
+            return parsed?.email ? String(parsed.email).toLowerCase().trim() : '';
+          })();
+      if (currentEmail) {
+        localStorage.setItem('washek_last_photo_owner', currentEmail);
+      }
+    } catch {
+      // ignore
+    }
+    resetClientAccountState({ preservePhotos: true });
     try {
       await supabase.auth.signOut().catch(() => {});
     } catch (err) {
@@ -1529,7 +1640,7 @@ export const AuthProvider = ({ children }) => {
       setIsAuthenticated(false);
       setAuthError(null);
     }
-  }, []);
+  }, [user?.email]);
 
   const syncSupabaseSession = useCallback(async (session, profileData = null, serverSessionToken = '') => {
     if (!session?.access_token) return null;

@@ -7823,6 +7823,7 @@ async function resolveVerifiedServerIdentity(req: express.Request): Promise<{
   email: string | null;
   userClient: any | null;
   adminDb: any | null;
+  recoveredSession: any | null;
 }> {
   const authHeader = req.headers.authorization ? String(req.headers.authorization) : '';
   const origToken = authHeader.startsWith('Bearer ') ? authHeader.replace(/^Bearer\s+/i, '').trim() : '';
@@ -7835,6 +7836,7 @@ async function resolveVerifiedServerIdentity(req: express.Request): Promise<{
 
   let verifiedUser: any = null;
   let userClient: any | null = null;
+  let recoveredSession: any | null = null;
   if (origIsJwt) {
     try {
       const client = createStatelessSupabase(origToken);
@@ -7866,7 +7868,7 @@ async function resolveVerifiedServerIdentity(req: express.Request): Promise<{
   const verified = Boolean(verifiedUser || expiredJwtProof || srvProof || isVaultWithSession);
   const adminDb = verified ? getServiceRoleSupabase() : null;
 
-  if (verified && !adminDb && !userClient) {
+  if (verified && !userClient) {
     try {
       const headerSrvTok =
         typeof req.headers['x-washek-server-session'] === 'string'
@@ -7880,6 +7882,7 @@ async function resolveVerifiedServerIdentity(req: express.Request): Promise<{
         targetEmail: email || undefined,
       });
       if (recovered?.session?.access_token) {
+        recoveredSession = recovered.session;
         userClient = createStatelessSupabase(recovered.session.access_token);
         if (!verifiedUser && recovered.session.user?.id) {
           verifiedUser = recovered.session.user;
@@ -7935,6 +7938,7 @@ async function resolveVerifiedServerIdentity(req: express.Request): Promise<{
     email,
     userClient,
     adminDb,
+    recoveredSession,
   };
 }
 
@@ -7976,9 +7980,10 @@ app.post('/api/storage/upload', async (req, res) => {
 
     const db = identity.adminDb || identity.userClient;
     if (!db) {
-      return res.status(503).json({
+      return res.status(401).json({
         success: false,
-        error: 'Remote Supabase storage client is not available for this session.',
+        code: 'SUPABASE_SESSION_EXPIRED',
+        error: 'Cloud session expired. Please sign in again to sync photos to Supabase.',
       });
     }
 
@@ -8083,6 +8088,7 @@ app.post('/api/storage/upload', async (req, res) => {
       path: objectPath,
       bucket: uploadedBucket,
       file_url: fileUrl,
+      ...(identity.recoveredSession ? { recoveredSession: identity.recoveredSession } : {}),
     });
   } catch (err: any) {
     console.error('[server.ts /api/storage/upload error]', err);
@@ -8101,7 +8107,11 @@ app.post('/api/storage/signed-url', async (req, res) => {
     }
     const db = identity.adminDb || identity.userClient;
     if (!db) {
-      return res.status(503).json({ success: false, error: 'Storage client unavailable.' });
+      return res.status(401).json({
+        success: false,
+        code: 'SUPABASE_SESSION_EXPIRED',
+        error: 'Cloud session expired. Please sign in again.',
+      });
     }
 
     const cleanPath = getServerStoragePath(req.body?.path || req.body?.value);
@@ -8121,14 +8131,23 @@ app.post('/api/storage/signed-url', async (req, res) => {
       try {
         const { data, error } = await db.storage.from(bucket).createSignedUrl(targetPath, expiresIn);
         if (!error && data?.signedUrl) {
-          return res.json({ success: true, signedUrl: data.signedUrl, bucket });
+          return res.json({
+            success: true,
+            signedUrl: data.signedUrl,
+            bucket,
+            ...(identity.recoveredSession ? { recoveredSession: identity.recoveredSession } : {}),
+          });
         }
       } catch {
         // try next bucket
       }
     }
 
-    return res.status(404).json({ success: false, error: 'Media object not found.' });
+    return res.status(404).json({
+      success: false,
+      error: 'Media object not found.',
+      ...(identity.recoveredSession ? { recoveredSession: identity.recoveredSession } : {}),
+    });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err?.message || 'Failed to sign media URL.' });
   }
@@ -8142,7 +8161,11 @@ app.post('/api/storage/delete', async (req, res) => {
     }
     const db = identity.adminDb || identity.userClient;
     if (!db) {
-      return res.status(503).json({ success: false, error: 'Storage client unavailable.' });
+      return res.status(401).json({
+        success: false,
+        code: 'SUPABASE_SESSION_EXPIRED',
+        error: 'Cloud session expired. Please sign in again.',
+      });
     }
 
     const rawList = Array.isArray(req.body?.paths)
@@ -8209,7 +8232,11 @@ app.post('/api/storage/delete', async (req, res) => {
       return res.status(403).json({ success: false, removedCount, error: 'Unable to delete storage object.' });
     }
 
-    return res.json({ success: true, removedCount });
+    return res.json({
+      success: true,
+      removedCount,
+      ...(identity.recoveredSession ? { recoveredSession: identity.recoveredSession } : {}),
+    });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err?.message || 'Failed to delete storage object.' });
   }
@@ -8259,7 +8286,11 @@ app.post('/api/entity/sync', async (req, res) => {
 
     const db = identity.adminDb || identity.userClient;
     if (!db) {
-      return res.status(503).json({ success: false, error: 'Supabase database bridge unavailable.' });
+      return res.status(401).json({
+        success: false,
+        code: 'SUPABASE_SESSION_EXPIRED',
+        error: 'Cloud session expired. Please sign in again.',
+      });
     }
 
     const { table, operation, id, payload, limit } = req.body || {};
@@ -8275,11 +8306,33 @@ app.post('/api/entity/sync', async (req, res) => {
     const maxRows = Math.min(Math.max(Number(limit) || 100, 1), 500);
 
     if (operation === 'list') {
-      const { data, error } = await db
-        .from(table)
-        .select('*')
-        .eq(ownerField, ownerUid)
-        .limit(maxRows);
+      const ownerCandidates = Array.from(
+        new Set(
+          [
+            ownerUid,
+            isValidUUID(identity.rawUserId) ? identity.rawUserId : '',
+            identity.email ? toDeterministicUuid(identity.email) : '',
+          ].filter(Boolean)
+        )
+      );
+
+      let listQuery: any = db.from(table).select('*');
+      if (identity.adminDb) {
+        listQuery =
+          ownerCandidates.length > 1
+            ? listQuery.in(ownerField, ownerCandidates)
+            : listQuery.eq(ownerField, ownerUid);
+      } else if (table === 'profiles') {
+        listQuery = listQuery.eq('id', ownerUid);
+      }
+      // For userClient on entity tables, RLS enforces user_id = auth.uid() automatically,
+      // preventing an overly strict client-side UUID guess from hiding valid user rows.
+
+      if (table !== 'profiles') {
+        listQuery = listQuery.order('created_at', { ascending: false });
+      }
+
+      const { data, error } = await listQuery.limit(maxRows);
 
       if (error) {
         if (isMissingRelationError(error)) {
@@ -8287,7 +8340,11 @@ app.post('/api/entity/sync', async (req, res) => {
         }
         return res.status(400).json({ success: false, error: error.message });
       }
-      return res.json({ success: true, data: Array.isArray(data) ? data : [] });
+      return res.json({
+        success: true,
+        data: Array.isArray(data) ? data : [],
+        ...(identity.recoveredSession ? { recoveredSession: identity.recoveredSession } : {}),
+      });
     }
 
     if (operation === 'delete') {
@@ -8421,6 +8478,7 @@ app.post('/api/entity/sync', async (req, res) => {
         deleted: true,
         deletedCount: Array.isArray(deletedRows) ? deletedRows.length : 0,
         storageDeleted,
+        ...(identity.recoveredSession ? { recoveredSession: identity.recoveredSession } : {}),
       });
     }
 
@@ -8449,11 +8507,34 @@ app.post('/api/entity/sync', async (req, res) => {
       for (let attempt = 0; attempt < 8; attempt++) {
         const { data, error } = await db.from(table).insert(candidate).select().single();
         if (!error && data) {
-          return res.json({ success: true, data });
+          return res.json({
+            success: true,
+            data,
+            ...(identity.recoveredSession ? { recoveredSession: identity.recoveredSession } : {}),
+          });
         }
         if (error) {
           if (isMissingRelationError(error)) {
-            return res.json({ success: true, data: candidate, skippedMissingTable: true });
+            return res.json({
+              success: true,
+              data: candidate,
+              skippedMissingTable: true,
+              ...(identity.recoveredSession ? { recoveredSession: identity.recoveredSession } : {}),
+            });
+          }
+          if (String(error.code || '') === '23505') {
+            const { data: upData, error: upErr } = await db
+              .from(table)
+              .upsert(candidate, { onConflict: 'id' })
+              .select()
+              .single();
+            if (!upErr && upData) {
+              return res.json({
+                success: true,
+                data: upData,
+                ...(identity.recoveredSession ? { recoveredSession: identity.recoveredSession } : {}),
+              });
+            }
           }
           const unknownCol = extractServerUnknownColumn(error);
           if (unknownCol && unknownCol in candidate) {
@@ -8484,16 +8565,46 @@ app.post('/api/entity/sync', async (req, res) => {
     }
 
     for (let attempt = 0; attempt < 8; attempt++) {
-      let query = db.from(table).update(updatePatch).eq(table === 'profiles' ? 'id' : 'id', targetId);
+      let query = db.from(table).update(updatePatch).eq('id', targetId);
       if (table !== 'profiles') {
         query = query.eq('user_id', ownerUid);
       }
       const { data, error } = await query.select().maybeSingle();
       if (!error) {
-        return res.json({ success: true, data: data || null });
+        if (!data && table === 'progress_photos' && isValidUUID(targetId)) {
+          // Row didn't exist yet in Supabase (e.g. saved offline or prior failed insert) — upsert it cleanly
+          const upsertPayload = {
+            ...updatePatch,
+            id: targetId,
+            user_id: ownerUid,
+            photo_url: updatePatch.photo_url || `idb://${targetId}`,
+          };
+          const { data: upData, error: upErr } = await db
+            .from('progress_photos')
+            .upsert(upsertPayload, { onConflict: 'id' })
+            .select()
+            .maybeSingle();
+          if (!upErr && upData) {
+            return res.json({
+              success: true,
+              data: upData,
+              ...(identity.recoveredSession ? { recoveredSession: identity.recoveredSession } : {}),
+            });
+          }
+        }
+        return res.json({
+          success: true,
+          data: data || null,
+          ...(identity.recoveredSession ? { recoveredSession: identity.recoveredSession } : {}),
+        });
       }
       if (isMissingRelationError(error)) {
-        return res.json({ success: true, data: null, skippedMissingTable: true });
+        return res.json({
+          success: true,
+          data: null,
+          skippedMissingTable: true,
+          ...(identity.recoveredSession ? { recoveredSession: identity.recoveredSession } : {}),
+        });
       }
       const unknownCol = extractServerUnknownColumn(error);
       if (unknownCol && unknownCol in updatePatch) {
