@@ -234,13 +234,18 @@ async function requireUser() {
     console.debug('[supabaseApi] localStorage check note:', err);
   }
 
-  const isExplicitVault = Boolean(
-    parsedStored &&
-      (isVaultTokenString(storedTok) || String(parsedStored.id || '').startsWith('usr_'))
+  const isLegacyVaultToken = Boolean(
+    isVaultTokenString(storedTok) || (parsedStored && String(parsedStored.id || '').startsWith('usr_'))
   );
 
-  if (isExplicitVault) {
-    return buildCachedUserObject(parsedStored);
+  if (isLegacyVaultToken) {
+    try {
+      localStorage.removeItem('washek_auth_token');
+      localStorage.removeItem('washek_user');
+    } catch {
+      // ignore storage cleanup errors
+    }
+    throw new Error('Your login session has expired. Please sign in with your email and password.');
   }
 
   // 2. Check active Supabase local session (only if it matches storedEmail when storedEmail is present)
@@ -272,10 +277,6 @@ async function requireUser() {
     console.debug('[supabaseApi] session recovery warning in requireUser:', err);
   }
 
-  if (parsedStored && !storedTok) {
-    return buildCachedUserObject(parsedStored);
-  }
-
   // 4. Query Supabase server only when a genuine JWT session may exist
   if (storedTok && storedTok.split('.').length === 3) {
     try {
@@ -293,11 +294,11 @@ async function requireUser() {
     } catch (err) {
       console.warn('[supabaseApi] getUser network error:', err);
     }
-  }
 
-  // 5. Fallback to cached user in localStorage (washek_user)
-  if (parsedStored) {
-    return buildCachedUserObject(parsedStored);
+    // Offline fallback only when a genuine 3-part JWT session is cached
+    if (parsedStored) {
+      return buildCachedUserObject(parsedStored);
+    }
   }
 
   throw new Error(
@@ -3187,17 +3188,6 @@ async function resolveFastAiSession({ plan = 'free', user_id = null, email = nul
     }
     storedToken = typeof localStorage !== 'undefined' ? localStorage.getItem('washek_auth_token') || null : null;
     refreshToken = typeof localStorage !== 'undefined' ? localStorage.getItem('washek_refresh_token') || null : null;
-    if (!currentUserEmail && storedToken && isVaultTokenString(storedToken)) {
-      const parts = storedToken.split('_');
-      const b64Part =
-        parts.length >= 4 && /^\d+$/.test(parts[2])
-          ? parts.slice(3).join('_')
-          : parts.slice(2).join('_');
-      if (b64Part) {
-        const decoded = atob(b64Part).toLowerCase().trim();
-        if (decoded.includes('@')) currentUserEmail = decoded;
-      }
-    }
   } catch {
     // Ignore storage read error
   }

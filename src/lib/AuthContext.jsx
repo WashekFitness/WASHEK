@@ -74,6 +74,12 @@ const AuthContext = createContext(null);
 export const AuthProvider = ({ children }) => {
   const [user, setUser] = useState(() => {
     try {
+      const tok = localStorage.getItem('washek_auth_token') || '';
+      if (tok.startsWith('vault_tok_') || tok.startsWith('washek_sess_')) {
+        localStorage.removeItem('washek_auth_token');
+        localStorage.removeItem('washek_user');
+        return null;
+      }
       const saved = localStorage.getItem('washek_user');
       if (!saved) return null;
       let parsed = enforceUserSubscriptionState(JSON.parse(saved));
@@ -122,6 +128,8 @@ export const AuthProvider = ({ children }) => {
 
   const [isAuthenticated, setIsAuthenticated] = useState(() => {
     try {
+      const tok = localStorage.getItem('washek_auth_token') || '';
+      if (tok.startsWith('vault_tok_') || tok.startsWith('washek_sess_')) return false;
       return !!localStorage.getItem('washek_user');
     } catch {
       return false;
@@ -130,6 +138,8 @@ export const AuthProvider = ({ children }) => {
 
   const [isLoadingAuth, setIsLoadingAuth] = useState(() => {
     try {
+      const tok = localStorage.getItem('washek_auth_token') || '';
+      if (tok.startsWith('vault_tok_') || tok.startsWith('washek_sess_')) return true;
       return !localStorage.getItem('washek_user');
     } catch {
       return true;
@@ -140,6 +150,8 @@ export const AuthProvider = ({ children }) => {
   const [authError, setAuthError] = useState(null);
   const [authChecked, setAuthChecked] = useState(() => {
     try {
+      const tok = localStorage.getItem('washek_auth_token') || '';
+      if (tok.startsWith('vault_tok_') || tok.startsWith('washek_sess_')) return false;
       return !!localStorage.getItem('washek_user');
     } catch {
       return false;
@@ -280,37 +292,13 @@ export const AuthProvider = ({ children }) => {
       const isVaultTok =
         storedToken.startsWith('vault_tok_') || storedToken.startsWith('washek_sess_');
 
-      // If user is authenticated via a Vault session, never overwrite with a leftover native Supabase session
-      if (isVaultTok && storedUserObj?.email) {
-        const refreshedVaultUser = await supabaseApi.auth.me(true).catch(() => null);
-        const resolvedVaultUser = preserveMonthlyKaelCount(
-          enforceUserSubscriptionState(refreshedVaultUser || storedUserObj),
-          storedUserObj
-        );
-        setUser(resolvedVaultUser);
-        setIsAuthenticated(true);
+      if (isVaultTok) {
         try {
-          localStorage.setItem('washek_user', JSON.stringify(resolvedVaultUser));
-          syncSubscriptionStorageKeys(resolvedVaultUser);
-          const nextPlan = normalizePlan(resolvedVaultUser?.subscription_plan);
-          if (
-            typeof window !== 'undefined' &&
-            nextPlan !== 'free' &&
-            isActiveSubscriptionStatus(resolvedVaultUser?.subscription_status)
-          ) {
-            window.dispatchEvent(
-              new CustomEvent('washek_subscription_updated', {
-                detail: {
-                  plan: nextPlan,
-                  status: resolvedVaultUser.subscription_status || 'active',
-                },
-              })
-            );
-          }
+          localStorage.removeItem('washek_auth_token');
+          localStorage.removeItem('washek_user');
         } catch {
           // ignore
         }
-        return resolvedVaultUser;
       }
 
       let session = null;
@@ -950,153 +938,196 @@ export const AuthProvider = ({ children }) => {
       }
     })();
     const isSamePhotoOwner = Boolean(prevPhotoOwner && prevPhotoOwner === nextEmailLower);
-    resetClientAccountState({ preservePhotos: isSamePhotoOwner || !prevPhotoOwner });
-    clearSignupOnboardingPending();
-    setSignupOnboardingPendingState(false);
     let authSucceeded = false;
     let finalProfile = null;
     let lastError = null;
 
+    const finalizeAuthenticatedSession = async (data) => {
+      const u = data.user || {};
+      const p = data.profile || {};
+      const meta = u.user_metadata || {};
+      const fullName =
+        p.full_name ||
+        meta.full_name ||
+        [p.first_name || meta.first_name, p.last_name || meta.last_name].filter(Boolean).join(' ') ||
+        cleanEmail.split('@')[0] ||
+        'Athlete';
+
+      resetClientAccountState({ preservePhotos: isSamePhotoOwner || !prevPhotoOwner });
+      clearSignupOnboardingPending();
+      setSignupOnboardingPendingState(false);
+
+      finalProfile = enforceUserSubscriptionState({
+        ...p,
+        id: u.id || p.id,
+        email: u.email || p.email || cleanEmail,
+        first_name: p.first_name || meta.first_name || '',
+        last_name: p.last_name || meta.last_name || '',
+        full_name: fullName,
+        role: p.role || meta.role || 'athlete',
+        subscription_plan: p.subscription_plan || p.plan || 'free',
+        subscription_status: p.subscription_status || 'inactive',
+        onboarded: p.onboarded ?? true,
+      });
+
+      if (finalProfile.onboarded === true) {
+        markUserOnboarded(finalProfile.id, cleanEmail);
+      } else if (
+        finalProfile.onboarded === false &&
+        (isUserMarkedOnboarded(finalProfile.id, cleanEmail) ||
+          Boolean(finalProfile.active_program_id || finalProfile.last_program_generated_at))
+      ) {
+        finalProfile.onboarded = true;
+      }
+
+      try {
+        localStorage.removeItem('washek_subscription_cancelled_at');
+        localStorage.removeItem('washek_redirect_upgrade_receipt');
+        localStorage.removeItem('washek_recent_upgrade');
+        if (
+          finalProfile.subscription_plan &&
+          finalProfile.subscription_plan !== 'free' &&
+          isActiveSubscriptionStatus(finalProfile.subscription_status)
+        ) {
+          localStorage.setItem('washek_subscription_plan', finalProfile.subscription_plan);
+          localStorage.setItem('washek_subscription_status', finalProfile.subscription_status);
+        } else {
+          localStorage.removeItem('washek_subscription_plan');
+          localStorage.setItem(
+            'washek_subscription_status',
+            finalProfile.subscription_status || 'inactive'
+          );
+        }
+        localStorage.setItem('washek_user', JSON.stringify(finalProfile));
+        localStorage.setItem('washek_last_photo_owner', nextEmailLower);
+      } catch (err) {
+        console.debug('[AUTH] Storage note:', err);
+      }
+
+      if (data.serverSessionToken) {
+        try {
+          localStorage.setItem('washek_srv_session', data.serverSessionToken);
+        } catch {
+          // ignore
+        }
+      }
+
+      if (data.session?.access_token) {
+        try {
+          lastLoadedTokenRef.current = data.session.access_token;
+          localStorage.setItem('washek_auth_token', data.session.access_token);
+          if (data.session.refresh_token) {
+            localStorage.setItem('washek_refresh_token', data.session.refresh_token);
+            await syncClientSessionSafely({
+              ...data.session,
+              user: data.session.user || data.user,
+            });
+          }
+        } catch (tokenErr) {
+          console.debug('[AUTH] Token storage note:', tokenErr);
+        }
+      }
+      authSucceeded = true;
+    };
+
     try {
-      // Authenticate with Supabase via backend proxy
+      // Authenticate strictly with Supabase via backend proxy
       const response = await fetch('/api/auth/signin', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: cleanEmail, password }),
       });
-      const data = await response.json();
+      const data = await response.json().catch(() => null);
 
-      if (response.ok && (data?.user || data?.profile)) {
-        authSucceeded = true;
-        const u = data.user || {};
-        const p = data.profile || {};
-        const meta = u.user_metadata || {};
-        const fullName =
-          p.full_name ||
-          meta.full_name ||
-          [p.first_name || meta.first_name, p.last_name || meta.last_name].filter(Boolean).join(' ') ||
-          cleanEmail.split('@')[0] ||
-          'Athlete';
+      const hasValidSessionToken = Boolean(
+        data?.session?.access_token &&
+          !String(data.session.access_token).startsWith('vault_tok_') &&
+          !String(data.session.access_token).startsWith('washek_sess_') &&
+          String(data.session.access_token).split('.').length === 3
+      );
 
-        finalProfile = enforceUserSubscriptionState({
-          ...p,
-          id: u.id || p.id,
-          email: u.email || p.email || cleanEmail,
-          first_name: p.first_name || meta.first_name || '',
-          last_name: p.last_name || meta.last_name || '',
-          full_name: fullName,
-          role: p.role || meta.role || 'athlete',
-          subscription_plan: p.subscription_plan || p.plan || 'free',
-          subscription_status: p.subscription_status || 'inactive',
-          onboarded: p.onboarded ?? true,
+      if (response.ok && data?.success && data?.user && hasValidSessionToken) {
+        await finalizeAuthenticatedSession(data);
+      } else if (response.status >= 500 || !data) {
+        // Proxy server transient outage fallback: authenticate directly with Supabase Auth
+        const { data: directData, error: directErr } = await supabase.auth.signInWithPassword({
+          email: cleanEmail,
+          password,
         });
-
-        if (finalProfile.onboarded === true) {
-          markUserOnboarded(finalProfile.id, cleanEmail);
-        } else if (
-          finalProfile.onboarded === false &&
-          (isUserMarkedOnboarded(finalProfile.id, cleanEmail) ||
-            Boolean(finalProfile.active_program_id || finalProfile.last_program_generated_at))
-        ) {
-          finalProfile.onboarded = true;
-        }
-
-        try {
-          localStorage.removeItem('washek_subscription_cancelled_at');
-          localStorage.removeItem('washek_redirect_upgrade_receipt');
-          localStorage.removeItem('washek_recent_upgrade');
-          if (
-            finalProfile.subscription_plan &&
-            finalProfile.subscription_plan !== 'free' &&
-            isActiveSubscriptionStatus(finalProfile.subscription_status)
-          ) {
-            localStorage.setItem('washek_subscription_plan', finalProfile.subscription_plan);
-            localStorage.setItem('washek_subscription_status', finalProfile.subscription_status);
-          } else {
-            localStorage.removeItem('washek_subscription_plan');
-            localStorage.setItem(
-              'washek_subscription_status',
-              finalProfile.subscription_status || 'inactive'
-            );
-          }
-          localStorage.setItem('washek_user', JSON.stringify(finalProfile));
-          localStorage.setItem('washek_last_photo_owner', nextEmailLower);
-        } catch (err) {
-          console.debug('[AUTH] Storage note:', err);
-        }
-
-        if (data.serverSessionToken) {
-          try {
-            localStorage.setItem('washek_srv_session', data.serverSessionToken);
-          } catch {
-            // ignore
-          }
-        }
-
-        if (data.session?.access_token) {
-          try {
-            lastLoadedTokenRef.current = data.session.access_token;
-            localStorage.setItem('washek_auth_token', data.session.access_token);
-            if (data.session.refresh_token) {
-              localStorage.setItem('washek_refresh_token', data.session.refresh_token);
-              await syncClientSessionSafely({
-                ...data.session,
-                user: data.session.user || data.user,
-              });
-            } else if (data.isVaultSession) {
-              // Server /api/auth/signin already verified against Supabase and fell back to vault;
-              // clear stale refresh tokens and any mismatched native session instead of leaking a prior account JWT.
-              localStorage.removeItem('washek_refresh_token');
-              try {
-                const { data: nativeData } = await supabase.auth.getSession();
-                const nativeEmail = nativeData?.session?.user?.email
-                  ? String(nativeData.session.user.email).toLowerCase().trim()
-                  : '';
-                if (nativeEmail && nativeEmail !== cleanEmail.toLowerCase()) {
-                  await supabase.auth.signOut({ scope: 'local' });
-                }
-              } catch {
-                // ignore local signOut cleanup errors
-              }
-            } else {
-              // Non-vault token missing refresh token: try browser signInWithPassword once
-              try {
-                const { data: directData } = await supabase.auth.signInWithPassword({
-                  email: cleanEmail,
-                  password,
-                });
-                if (directData?.session?.access_token) {
-                  lastLoadedTokenRef.current = directData.session.access_token;
-                  localStorage.setItem('washek_auth_token', directData.session.access_token);
-                  if (directData.session.refresh_token) {
-                    localStorage.setItem('washek_refresh_token', directData.session.refresh_token);
-                  }
-                  if (directData.user?.id) {
-                    finalProfile.id = directData.user.id;
-                    localStorage.setItem('washek_user', JSON.stringify(finalProfile));
-                  }
-                }
-              } catch {
-                // keep existing session without triggering SIGNED_OUT
-              }
-            }
-          } catch (tokenErr) {
-            console.debug('[AUTH] Token storage note:', tokenErr);
-          }
+        if (!directErr && directData?.user && directData?.session?.access_token) {
+          await finalizeAuthenticatedSession({
+            user: directData.user,
+            session: directData.session,
+            profile: { id: directData.user.id, email: directData.user.email || cleanEmail, onboarded: true },
+          });
+          ensureServerSessionBridge(directData.session).catch(() => {});
+        } else {
+          const directMsg = String(directErr?.message || '');
+          const srvErr = new Error(
+            /email not confirmed/i.test(directMsg)
+              ? `The email address ${cleanEmail} has not been confirmed yet. Please check your inbox for the confirmation email.`
+              : `Incorrect email or password for ${cleanEmail}. Please double-check your password or use Reset Password if needed.`
+          );
+          srvErr.code = /email not confirmed/i.test(directMsg)
+            ? 'auth/email-not-confirmed'
+            : 'auth/invalid-credential';
+          srvErr.reason = /email not confirmed/i.test(directMsg)
+            ? 'email_not_confirmed'
+            : 'invalid_credentials';
+          srvErr.targetEmail = cleanEmail;
+          lastError = srvErr;
         }
       } else {
-        const srvErr = new Error(data?.error || 'Invalid email or password.');
+        const srvErr = new Error(data?.error || 'Incorrect email or password.');
         srvErr.code = data?.code || 'auth/invalid-credential';
-        srvErr.reason = data?.reason;
+        srvErr.reason = data?.reason || 'invalid_credentials';
         srvErr.suggestion = data?.suggestion;
         srvErr.targetEmail = data?.email || cleanEmail;
         lastError = srvErr;
       }
     } catch (err) {
-      console.debug('[AUTH] Signin error:', err);
-      const netErr = new Error('Invalid email or password. Please verify your credentials or create an athlete account.');
-      netErr.code = 'auth/invalid-credential';
-      lastError = netErr;
+      console.debug('[AUTH] Signin proxy error, trying direct Supabase password auth:', err);
+      try {
+        const { data: directData, error: directErr } = await supabase.auth.signInWithPassword({
+          email: cleanEmail,
+          password,
+        });
+        if (!directErr && directData?.user && directData?.session?.access_token) {
+          await finalizeAuthenticatedSession({
+            user: directData.user,
+            session: directData.session,
+            profile: { id: directData.user.id, email: directData.user.email || cleanEmail, onboarded: true },
+          });
+          ensureServerSessionBridge(directData.session).catch(() => {});
+        } else {
+          const directMsg = String(directErr?.message || '');
+          const isAuthReject = /invalid login credentials|email not confirmed|invalid email|invalid grant/i.test(directMsg);
+          const netErr = new Error(
+            isAuthReject
+              ? /email not confirmed/i.test(directMsg)
+                ? `The email address ${cleanEmail} has not been confirmed yet. Please check your inbox.`
+                : `Incorrect email or password for ${cleanEmail}. Please double-check your password or use Reset Password if needed.`
+              : 'Unable to reach authentication service right now. Please try again.'
+          );
+          netErr.code = /email not confirmed/i.test(directMsg)
+            ? 'auth/email-not-confirmed'
+            : isAuthReject
+              ? 'auth/invalid-credential'
+              : 'auth/network-error';
+          netErr.reason = /email not confirmed/i.test(directMsg)
+            ? 'email_not_confirmed'
+            : isAuthReject
+              ? 'invalid_credentials'
+              : 'network_error';
+          netErr.targetEmail = cleanEmail;
+          lastError = netErr;
+        }
+      } catch {
+        const netErr = new Error('Unable to reach authentication service right now. Please try again.');
+        netErr.code = 'auth/network-error';
+        netErr.targetEmail = cleanEmail;
+        lastError = netErr;
+      }
     }
 
     if (authSucceeded && finalProfile) {
@@ -1118,7 +1149,7 @@ export const AuthProvider = ({ children }) => {
     setIsLoadingAuth(false);
     const friendlyMsg =
       lastError?.message ||
-      'Invalid email or password. Please verify your credentials or create an athlete account.';
+      'Incorrect email or password. Please verify your credentials or reset your password.';
     const finalErr = new Error(friendlyMsg);
     if (lastError?.code) finalErr.code = lastError.code;
     if (lastError?.reason) finalErr.reason = lastError.reason;
@@ -1134,7 +1165,7 @@ export const AuthProvider = ({ children }) => {
       targetEmail: finalErr.targetEmail,
     });
     throw finalErr;
-  }, []);
+  }, [ensureServerSessionBridge]);
 
   const signUpWithEmail = useCallback(async (email, password, metadata = {}) => {
     explicitSignOutRef.current = false;
@@ -1156,7 +1187,6 @@ export const AuthProvider = ({ children }) => {
         return '';
       }
     })();
-    resetClientAccountState({ preservePhotos: Boolean(prevPhotoOwner && prevPhotoOwner === nextEmailLower) });
     const firstName = (metadata?.firstName || '').trim();
     const lastName = (metadata?.lastName || '').trim();
     const fullName =
@@ -1181,9 +1211,28 @@ export const AuthProvider = ({ children }) => {
         }),
       });
 
-      const data = await response.json();
+      const data = await response.json().catch(() => null);
 
-      if (response.ok && (data?.user || data?.profile)) {
+      if (data?.requiresEmailConfirmation) {
+        const confirmErr = new Error(
+          data?.error || `Please confirm your email address for ${cleanEmail} before signing in.`
+        );
+        confirmErr.code = 'auth/email-not-confirmed';
+        confirmErr.reason = 'email_not_confirmed';
+        confirmErr.targetEmail = cleanEmail;
+        throw confirmErr;
+      }
+
+      const hasValidSessionToken = Boolean(
+        data?.session?.access_token &&
+          !String(data.session.access_token).startsWith('vault_tok_') &&
+          !String(data.session.access_token).startsWith('washek_sess_') &&
+          String(data.session.access_token).split('.').length === 3
+      );
+
+      if (response.ok && data?.success !== false && (data?.user || data?.profile) && hasValidSessionToken) {
+        resetClientAccountState({ preservePhotos: Boolean(prevPhotoOwner && prevPhotoOwner === nextEmailLower) });
+
         const u = data.user || {};
         const p = data.profile || {};
         const meta = u.user_metadata || {};
@@ -1241,6 +1290,7 @@ export const AuthProvider = ({ children }) => {
             );
           }
           localStorage.setItem('washek_user', JSON.stringify(finalProfile));
+          localStorage.setItem('washek_last_photo_owner', nextEmailLower);
         } catch {
           // ignore
         }
@@ -1253,22 +1303,18 @@ export const AuthProvider = ({ children }) => {
           }
         }
 
-        if (data.session?.access_token) {
-          try {
-            lastLoadedTokenRef.current = data.session.access_token;
-            localStorage.setItem('washek_auth_token', data.session.access_token);
-            if (data.session.refresh_token) {
-              localStorage.setItem('washek_refresh_token', data.session.refresh_token);
-              await syncClientSessionSafely({
-                ...data.session,
-                user: data.session.user || data.user,
-              });
-            } else if (data.isVaultSession) {
-              localStorage.removeItem('washek_refresh_token');
-            }
-          } catch (tokenErr) {
-            console.debug('[AUTH] Token store note:', tokenErr);
+        try {
+          lastLoadedTokenRef.current = data.session.access_token;
+          localStorage.setItem('washek_auth_token', data.session.access_token);
+          if (data.session.refresh_token) {
+            localStorage.setItem('washek_refresh_token', data.session.refresh_token);
+            await syncClientSessionSafely({
+              ...data.session,
+              user: data.session.user || data.user,
+            });
           }
+        } catch (tokenErr) {
+          console.debug('[AUTH] Token store note:', tokenErr);
         }
 
         setUser(finalProfile);
@@ -1279,6 +1325,8 @@ export const AuthProvider = ({ children }) => {
 
       const srvErr = new Error(data?.error || 'Registration failed.');
       srvErr.code = data?.code || 'auth/signup-failed';
+      srvErr.reason = data?.reason;
+      srvErr.targetEmail = data?.email || cleanEmail;
       throw srvErr;
     } catch (err) {
       setIsLoadingAuth(false);
@@ -1286,6 +1334,8 @@ export const AuthProvider = ({ children }) => {
         type: 'email_sign_up',
         message: err?.message || 'Failed to create athlete account.',
         code: err?.code,
+        reason: err?.reason,
+        targetEmail: err?.targetEmail || cleanEmail,
       });
       throw err;
     }

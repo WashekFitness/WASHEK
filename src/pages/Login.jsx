@@ -62,11 +62,18 @@ export default function Login() {
       return;
     }
 
-    if (!password || password.length < 6) {
+    if (!password) {
+      toast.error('Please enter your password.');
+      return;
+    }
+
+    if (mode === 'signup' && password.length < 6) {
       toast.error('Password must be at least 6 characters.');
       return;
     }
 
+    setDiagnosticNotice(null);
+    setExistingAccountNotice(null);
     setLoading(true);
 
     try {
@@ -102,17 +109,10 @@ export default function Login() {
             errText.toLowerCase().includes('already registered');
 
           if (isEmailInUse) {
-            // Attempt signing in immediately in case user entered existing password
-            try {
-              await signInWithEmail(cleanEmail, password);
-              navigate('/', { replace: true });
-              return;
-            } catch {
-              // Seamlessly switch to login tab with clear resolution guidance
-              setMode('login');
-              setExistingAccountNotice(cleanEmail);
-              return;
-            }
+            setMode('login');
+            setExistingAccountNotice(cleanEmail);
+            toast.error(`An account already exists for ${cleanEmail}. Sign in with your password or reset it.`);
+            return;
           }
           throw signupErr;
         }
@@ -123,7 +123,15 @@ export default function Login() {
     } catch (error) {
       console.debug('[Auth Note]', error?.message || error);
       const rawMsg = error?.message || '';
-      const reason = error?.reason || (error?.code === 'auth/wrong-password' ? 'incorrect_password' : error?.code === 'auth/user-not-found' ? 'user_not_found' : null);
+      const reason =
+        error?.reason ||
+        (error?.code === 'auth/wrong-password'
+          ? 'incorrect_password'
+          : error?.code === 'auth/invalid-credential'
+            ? 'invalid_credentials'
+            : error?.code === 'auth/user-not-found'
+              ? 'user_not_found'
+              : null);
       const targetEmail = error?.targetEmail || cleanEmail;
 
       if (reason === 'incorrect_password' || error?.code === 'auth/wrong-password' || rawMsg.toLowerCase().includes('password you entered does not match')) {
@@ -135,6 +143,20 @@ export default function Login() {
           suggestion: 'reset_password',
         });
         toast.error(`Incorrect password for ${targetEmail}. Please check your password or reset it below.`);
+      } else if (
+        reason === 'invalid_credentials' ||
+        error?.code === 'auth/invalid-credential' ||
+        rawMsg.toLowerCase().includes('invalid login credentials') ||
+        rawMsg.toLowerCase().includes('incorrect email or password')
+      ) {
+        setDiagnosticNotice({
+          type: 'invalid_credentials',
+          email: targetEmail,
+          title: 'Incorrect Email or Password',
+          message: `We couldn't verify that password for ${targetEmail}. Double-check your password, reset it via email, or create a new account if you haven't signed up yet.`,
+          suggestion: 'reset_or_signup',
+        });
+        toast.error(`Incorrect email or password for ${targetEmail}.`);
       } else if (reason === 'user_not_found' || error?.code === 'auth/user-not-found' || rawMsg.toLowerCase().includes('no athlete account found') || rawMsg.toLowerCase().includes('must create an account')) {
         setDiagnosticNotice({
           type: 'user_not_found',
@@ -230,7 +252,7 @@ export default function Login() {
           {diagnosticNotice && mode === 'login' && (
             <div
               className={`mb-5 p-4 rounded-2xl border shadow-[0_0_25px_rgba(37,99,235,0.22)] relative overflow-hidden ${
-                diagnosticNotice.type === 'incorrect_password'
+                diagnosticNotice.type === 'incorrect_password' || diagnosticNotice.type === 'invalid_credentials'
                   ? 'bg-amber-500/10 border-amber-500/40 text-amber-200'
                   : diagnosticNotice.type === 'user_not_found'
                     ? 'bg-blue-500/10 border-blue-500/40 text-blue-200'
@@ -240,7 +262,7 @@ export default function Login() {
               <div className="relative z-10 space-y-2">
                 <div className="flex items-start justify-between gap-2">
                   <div className="flex items-center gap-2">
-                    {diagnosticNotice.type === 'incorrect_password' ? (
+                    {diagnosticNotice.type === 'incorrect_password' || diagnosticNotice.type === 'invalid_credentials' ? (
                       <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
                     ) : diagnosticNotice.type === 'user_not_found' ? (
                       <UserX className="w-4 h-4 text-blue-400 shrink-0" />
@@ -265,10 +287,9 @@ export default function Login() {
                   {diagnosticNotice.message}
                 </p>
 
-                {diagnosticNotice.type === 'incorrect_password' && (
+                {(diagnosticNotice.type === 'incorrect_password' || diagnosticNotice.type === 'invalid_credentials') && (
                   <div className="pt-2 space-y-3">
                     <div className="flex flex-wrap items-center gap-2">
-
                       <Button
                         type="button"
                         size="sm"
@@ -302,6 +323,21 @@ export default function Login() {
                         <span>Reset Page</span>
                         <ArrowRight className="w-3 h-3 ml-1" />
                       </Button>
+
+                      {diagnosticNotice.type === 'invalid_credentials' && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => {
+                            setMode('signup');
+                            setDiagnosticNotice(null);
+                          }}
+                          className="h-8 px-2.5 text-xs font-medium text-muted-foreground hover:text-foreground"
+                        >
+                          <span>Create Account</span>
+                        </Button>
+                      )}
                     </div>
                   </div>
                 )}
@@ -410,7 +446,7 @@ export default function Login() {
               placeholder="••••••••"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              minLength={6}
+              minLength={mode === 'signup' ? 6 : undefined}
               className="rounded-xl h-11 bg-background/50 border-border/70 dark:border-white/10 text-sm focus:border-primary focus:shadow-[0_0_15px_rgba(37,99,235,0.25)] transition-all"
               required
             />
@@ -472,6 +508,7 @@ export default function Login() {
               className="w-full pt-2 text-xs text-muted-foreground hover:text-primary font-medium text-center transition-colors"
               onClick={() => {
                 setMode(mode === 'login' ? 'signup' : 'login');
+                setDiagnosticNotice(null);
                 setExistingAccountNotice(null);
                 setAcceptedLegal(false);
               }}

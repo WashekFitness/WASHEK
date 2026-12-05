@@ -774,11 +774,7 @@ app.post('/api/create-checkout-session', async (req, res) => {
       !verifiedUser && origIsJwtShape
         ? await verifyExpiredSupabaseJwt(origToken, cleanEmail || undefined)
         : null;
-    const isVaultVerified = Boolean(
-      (origToken.startsWith('vault_tok_') || origToken.startsWith('washek_sess_')) &&
-        ((cleanEmail && athleteCredentials.has(cleanEmail)) || srvProof)
-    );
-    const isVerifiedCaller = Boolean(verifiedUser || recoveredSession || srvProof || expiredJwtProof || isVaultVerified);
+    const isVerifiedCaller = Boolean(verifiedUser || recoveredSession || srvProof || expiredJwtProof);
 
     const adminClient = isVerifiedCaller ? getServiceRoleSupabase() : null;
     let uid =
@@ -2184,13 +2180,8 @@ async function handleCancelStripeSubscription(req: express.Request, res: express
       !verifiedLiveUser && origIsJwtShape
         ? await verifyExpiredSupabaseJwt(origAuthToken, cleanEmail || undefined)
         : null;
-    const isVaultSession = Boolean(
-      (origAuthToken.startsWith('vault_tok_') || origAuthToken.startsWith('washek_sess_')) &&
-        ((cleanEmail && athleteCredentials.has(cleanEmail)) || srvProof)
-    );
-
     const hasCryptographicProof = Boolean(
-      verifiedLiveUser || recoveredSession || srvProof || expiredJwtProof || isVaultSession || recoveredSyncNeeded
+      verifiedLiveUser || recoveredSession || srvProof || expiredJwtProof || recoveredSyncNeeded
     );
 
     if (!hasCryptographicProof) {
@@ -3286,11 +3277,6 @@ app.post('/api/user/delete-account', async (req, res) => {
       !verifiedLiveUser && isJwt
         ? await verifyExpiredSupabaseJwt(rawToken, cleanEmail || undefined)
         : null;
-    const isVaultSession = Boolean(
-      (rawToken.startsWith('vault_tok_') || rawToken.startsWith('washek_sess_')) &&
-        ((cleanEmail && athleteCredentials.has(cleanEmail)) || srvProof)
-    );
-
     const verifiedCallerUid =
       verifiedLiveUser?.id ||
       recoveredSession?.user?.id ||
@@ -3302,7 +3288,7 @@ app.post('/api/user/delete-account', async (req, res) => {
       recoveredSession?.user?.email ||
       expiredJwtProof?.email ||
       srvProof?.email ||
-      (isVaultSession ? cleanEmail : '')
+      ''
     )
       .toLowerCase()
       .trim();
@@ -3780,13 +3766,10 @@ app.post('/api/user/delete-account', async (req, res) => {
       });
     }
 
-    // Clear any pending checkout, purge credentials from vault, and clear server session cookie
+    // Clear any pending checkout and clear server session cookie
     clearPendingCheckoutForUser(targetUuid || targetId, targetEmail);
     clearCheckoutEntitlementsForUser(targetUuid || targetId, targetEmail);
     clearStripeSyncCachesForUser(targetUuid || targetId, targetEmail);
-    if (targetEmail) {
-      deleteAthleteCredential(targetEmail);
-    }
     clearServerSessionCookie(res, req);
 
     res.json({
@@ -3878,11 +3861,6 @@ app.post('/api/user/export-data', async (req, res) => {
       !verifiedLiveUser && isJwt
         ? await verifyExpiredSupabaseJwt(rawToken, cleanEmail || undefined)
         : null;
-    const isVaultSession = Boolean(
-      (rawToken.startsWith('vault_tok_') || rawToken.startsWith('washek_sess_')) &&
-        ((cleanEmail && athleteCredentials.has(cleanEmail)) || srvProof)
-    );
-
     const verifiedCallerUid =
       verifiedLiveUser?.id ||
       recoveredSession?.user?.id ||
@@ -3894,7 +3872,7 @@ app.post('/api/user/export-data', async (req, res) => {
       recoveredSession?.user?.email ||
       expiredJwtProof?.email ||
       srvProof?.email ||
-      (isVaultSession ? cleanEmail : '')
+      ''
     )
       .toLowerCase()
       .trim();
@@ -4017,85 +3995,10 @@ app.post('/api/user/export-data', async (req, res) => {
 });
 
 // ------------------------------------------------------------
-// ATHLETE CREDENTIAL VAULT & RECOVERY STORE
+// SESSION & CREDENTIAL HELPERS (STRICT SUPABASE AUTH)
 // ------------------------------------------------------------
-const activeRecoveryCodes = new Map<string, { code: string; expires: number }>();
-// In-memory credential store for verified passwords (with persistent disk backup)
-const athleteCredentials = new Map<string, string>();
-// Cache (email -> password) pairs already known not to match Supabase Auth so checkout/cancel don't stall for ~1.2s repeatedly
-const failedVaultSupabaseSync = new Map<string, string>();
-const CREDENTIALS_FILE = path.join(process.cwd(), '.athlete_credentials.json');
-
-const deletedAccounts = new Set<string>();
-const DELETED_ACCOUNTS_FILE = path.join(process.cwd(), '.deleted_accounts.json');
-
-// Load stored credentials on boot if available
-try {
-  if (fs.existsSync(CREDENTIALS_FILE)) {
-    const raw = fs.readFileSync(CREDENTIALS_FILE, 'utf-8');
-    const parsed = JSON.parse(raw);
-    for (const [k, v] of Object.entries(parsed)) {
-      if (typeof v === 'string') athleteCredentials.set(k.toLowerCase().trim(), v);
-    }
-  }
-} catch (e) {
-  console.debug('[API Auth] Credential vault init note:', e);
-}
-
-// Load deleted accounts on boot
-try {
-  if (fs.existsSync(DELETED_ACCOUNTS_FILE)) {
-    const raw = fs.readFileSync(DELETED_ACCOUNTS_FILE, 'utf-8');
-    const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) {
-      for (const item of parsed) {
-        if (typeof item === 'string') deletedAccounts.add(item.toLowerCase().trim());
-      }
-    }
-  }
-} catch (e) {
-  console.debug('[API Auth] Deleted accounts init note:', e);
-}
-
-function saveAthleteCredential(email: string, passwordHashOrPlain: string) {
-  const clean = email.toLowerCase().trim();
-  athleteCredentials.set(clean, passwordHashOrPlain);
-  failedVaultSupabaseSync.delete(clean);
-  deletedAccounts.delete(clean);
-  try {
-    const obj: Record<string, string> = {};
-    for (const [k, v] of athleteCredentials.entries()) {
-      obj[k] = v;
-    }
-    fs.writeFileSync(CREDENTIALS_FILE, JSON.stringify(obj, null, 2), 'utf-8');
-    fs.writeFileSync(DELETED_ACCOUNTS_FILE, JSON.stringify(Array.from(deletedAccounts), null, 2), 'utf-8');
-  } catch (e) {
-    console.debug('[API Auth] Credential vault save note:', e);
-  }
-}
-
-function recordDeletedAccount(email: string) {
-  const clean = email.toLowerCase().trim();
-  deletedAccounts.add(clean);
-  athleteCredentials.delete(clean);
-  failedVaultSupabaseSync.delete(clean);
-  try {
-    const obj: Record<string, string> = {};
-    for (const [k, v] of athleteCredentials.entries()) {
-      obj[k] = v;
-    }
-    fs.writeFileSync(CREDENTIALS_FILE, JSON.stringify(obj, null, 2), 'utf-8');
-    fs.writeFileSync(DELETED_ACCOUNTS_FILE, JSON.stringify(Array.from(deletedAccounts), null, 2), 'utf-8');
-    console.log('[API Auth] Account successfully marked deleted for', clean);
-  } catch (e) {
-    console.debug('[API Auth] Deleted accounts save note:', e);
-  }
-}
-
-function deleteAthleteCredential(email: string) {
-  const clean = email.toLowerCase().trim();
-  recordDeletedAccount(clean);
-}
+// Authentication is strictly backed by Supabase Auth so accounts work
+// consistently across all devices only when the correct password is supplied.
 
 // ------------------------------------------------------------
 // CRYPTOGRAPHIC SERVER SESSION & SUPABASE JWKS RECOVERY HELPERS
@@ -4338,9 +4241,7 @@ async function tryRecoverSupabaseSession(opts: {
   cookieHeader?: string;
   targetEmail?: string;
 }): Promise<{ session: any | null; syncNeeded: boolean }> {
-  const cleanTargetEmail = opts.targetEmail ? opts.targetEmail.toLowerCase().trim() : '';
-
-  // 1. Try explicit refresh_token first (works for any Supabase Auth / OAuth account)
+  // Recover live Supabase session strictly via a valid Supabase refresh_token
   if (opts.refreshToken) {
     try {
       const { data: refreshed, error: refreshErr } = await createStatelessSupabase().auth.refreshSession({
@@ -4354,49 +4255,11 @@ async function tryRecoverSupabaseSession(opts: {
     }
   }
 
-  // 2. Verify cryptographic proof of caller identity before touching vault credentials
-  const cookies = parseCookies(opts.cookieHeader);
-  const srvProof =
-    verifyServerSessionToken(opts.serverSessionToken || '', cleanTargetEmail) ||
-    verifyServerSessionToken(cookies['washek_srv_sess'] || '', cleanTargetEmail);
-  const jwtProof =
-    opts.authToken && opts.authToken.split('.').length === 3
-      ? await verifyExpiredSupabaseJwt(opts.authToken, cleanTargetEmail)
-      : null;
-
-  const verifiedEmail = srvProof?.email || jwtProof?.email || '';
-  if (verifiedEmail) {
-    const vaultedPassword = athleteCredentials.get(verifiedEmail);
-    if (vaultedPassword) {
-      if (failedVaultSupabaseSync.get(verifiedEmail) === vaultedPassword) {
-        return { session: null, syncNeeded: true };
-      }
-      const { data, error } = await createStatelessSupabase().auth.signInWithPassword({
-        email: verifiedEmail,
-        password: vaultedPassword,
-      });
-      if (!error && data?.session?.access_token) {
-        failedVaultSupabaseSync.delete(verifiedEmail);
-        return { session: data.session, syncNeeded: false };
-      }
-      failedVaultSupabaseSync.set(verifiedEmail, vaultedPassword);
-      return { session: null, syncNeeded: true };
-    }
-  }
-
-  // Detect pre-update vault token / signed-in vault email needing interactive password sync
-  if (
-    (opts.authToken && (opts.authToken.startsWith('vault_tok_') || opts.authToken.startsWith('washek_sess_'))) ||
-    (cleanTargetEmail && athleteCredentials.has(cleanTargetEmail))
-  ) {
-    return { session: null, syncNeeded: true };
-  }
-
   return { session: null, syncNeeded: false };
 }
 
 // ------------------------------------------------------------
-// AUTH PROXY ROUTES (Seamless Server-Side Supabase Auth)
+// AUTH PROXY ROUTES (Strict Cross-Device Supabase Auth)
 // ------------------------------------------------------------
 
 app.post('/api/auth/verify-account', async (req, res) => {
@@ -4407,15 +4270,6 @@ app.post('/api/auth/verify-account', async (req, res) => {
       return res.status(400).json({ exists: false, error: 'Email required' });
     }
 
-    if (deletedAccounts.has(cleanEmail)) {
-      return res.json({ exists: false, email: cleanEmail, deleted: true });
-    }
-
-    if (athleteCredentials.has(cleanEmail) || cleanEmail === 'washekfitness@gmail.com') {
-      return res.json({ exists: true, email: cleanEmail });
-    }
-
-    // Standard valid email format: assume existing unless explicitly deleted
     if (cleanEmail.includes('@') && cleanEmail.includes('.')) {
       return res.json({ exists: true, email: cleanEmail });
     }
@@ -4430,7 +4284,7 @@ app.post('/api/auth/signin', async (req, res) => {
   try {
     const { email, password } = req.body || {};
     const cleanEmail = email ? String(email).trim().toLowerCase() : '';
-    const cleanPassword = password ? String(password) : '';
+    const cleanPassword = password !== undefined && password !== null ? String(password) : '';
 
     if (!cleanEmail || !cleanPassword) {
       return res.status(400).json({
@@ -4440,19 +4294,8 @@ app.post('/api/auth/signin', async (req, res) => {
       });
     }
 
-    // Check if account has been deleted
-    if (deletedAccounts.has(cleanEmail)) {
-      return res.status(401).json({
-        success: false,
-        code: 'auth/user-not-found',
-        reason: 'user_not_found',
-        email: cleanEmail,
-        error: `No athlete account found for ${cleanEmail}. This account has been deleted. Please create a new account to continue.`,
-        suggestion: 'create_account',
-      });
-    }
-
-    // 1. Try primary Supabase password authentication with an isolated stateless client
+    // Strictly verify credentials against Supabase Auth so any account in Supabase
+    // works from any device ONLY when the exact correct password is provided.
     const authClient = createStatelessSupabase();
     let { data, error } = await authClient.auth.signInWithPassword({
       email: cleanEmail,
@@ -4460,7 +4303,7 @@ app.post('/api/auth/signin', async (req, res) => {
     });
     if (
       error &&
-      !/invalid login credentials|email not confirmed|invalid email/i.test(String(error.message || ''))
+      !/invalid login credentials|email not confirmed|invalid email|invalid grant/i.test(String(error.message || ''))
     ) {
       await new Promise((r) => setTimeout(r, 250));
       const retryRes = await createStatelessSupabase().auth.signInWithPassword({
@@ -4473,13 +4316,11 @@ app.post('/api/auth/signin', async (req, res) => {
       }
     }
 
-    if (!error && data?.user) {
-      // Supabase verified credentials successfully
-      saveAthleteCredential(cleanEmail, cleanPassword);
-
+    if (!error && data?.user && data?.session?.access_token) {
+      const userClient = createStatelessSupabase(data.session.access_token);
       let profile: any = null;
+
       if (data.user.id) {
-        const userClient = createStatelessSupabase(data.session?.access_token);
         try {
           const { data: profData } = await userClient
             .from('profiles')
@@ -4491,7 +4332,7 @@ app.post('/api/auth/signin', async (req, res) => {
           console.debug('[API Auth] profile fetch note:', pErr);
         }
 
-        // Self-heal onboarded flag if the returning user already has programs/logs in Supabase
+        // Self-heal missing profile row or onboarded flag if the returning user already has programs/logs in Supabase
         if (!profile || profile.onboarded !== true) {
           try {
             const [{ data: existingProgs }, { data: existingLogs }] = await Promise.all([
@@ -4502,8 +4343,34 @@ app.post('/api/auth/signin', async (req, res) => {
               Boolean(profile?.active_program_id || profile?.last_program_generated_at) ||
               (Array.isArray(existingProgs) && existingProgs.length > 0) ||
               (Array.isArray(existingLogs) && existingLogs.length > 0);
-            if (hasHistory) {
-              profile = { ...(profile || { id: data.user.id, email: cleanEmail }), onboarded: true };
+            const meta = data.user.user_metadata || {};
+            if (!profile) {
+              const createdProfileRow = {
+                id: data.user.id,
+                email: cleanEmail,
+                first_name: meta.first_name || '',
+                last_name: meta.last_name || '',
+                full_name:
+                  meta.full_name ||
+                  [meta.first_name, meta.last_name].filter(Boolean).join(' ') ||
+                  cleanEmail.split('@')[0] ||
+                  'Athlete',
+                role: meta.role || 'athlete',
+                onboarded: true,
+                subscription_plan: 'free',
+                subscription_status: 'inactive',
+              };
+              await userClient
+                .from('profiles')
+                .upsert(createdProfileRow, { onConflict: 'id', ignoreDuplicates: true });
+              const { data: reloadedProf } = await userClient
+                .from('profiles')
+                .select('*')
+                .eq('id', data.user.id)
+                .maybeSingle();
+              profile = reloadedProf || createdProfileRow;
+            } else if (hasHistory) {
+              profile = { ...profile, onboarded: true };
               await userClient
                 .from('profiles')
                 .update({ onboarded: true, updated_at: new Date().toISOString() })
@@ -4515,12 +4382,23 @@ app.post('/api/auth/signin', async (req, res) => {
         }
       }
 
-      const authEnt = await resolveAuthProfileEntitlement({
-        email: cleanEmail,
-        userId: data.user.id,
+      let authEnt = {
+        subscription_plan: normalizeServerPlan(profile?.subscription_plan),
+        subscription_status: String(profile?.subscription_status || 'inactive').toLowerCase().trim() || 'inactive',
+        subscription_tier: normalizeServerPlan(profile?.subscription_plan),
         profileRow: profile,
-        accessToken: data.session?.access_token || null,
-      });
+      };
+      try {
+        authEnt = await resolveAuthProfileEntitlement({
+          email: cleanEmail,
+          userId: data.user.id,
+          profileRow: profile,
+          accessToken: data.session.access_token,
+        });
+      } catch (entErr) {
+        console.debug('[API Auth] entitlement resolve note during signin:', entErr);
+      }
+
       const resolvedProfile = {
         ...(profile || { id: data.user.id, email: cleanEmail, onboarded: true }),
         onboarded: profile?.onboarded ?? true,
@@ -4541,73 +4419,12 @@ app.post('/api/auth/signin', async (req, res) => {
       });
     }
 
-    // 2. Check server-side credential vault if Supabase rejected
-    const vaultedPassword = athleteCredentials.get(cleanEmail);
-    if (vaultedPassword) {
-      if (vaultedPassword === cleanPassword) {
-        // Remember this (email, password) failed Supabase auth so subsequent billing checks skip the 1.2s retry
-        failedVaultSupabaseSync.set(cleanEmail, vaultedPassword);
-        // Vault credentials match! Generate authenticated athlete session
-        console.log('[API Auth] Authenticated via athlete credential vault for', cleanEmail);
-        const athleteUser = {
-          id: `usr_${Buffer.from(cleanEmail).toString('hex').substring(0, 16)}`,
-          email: cleanEmail,
-          aud: 'authenticated',
-          role: 'authenticated',
-          user_metadata: {
-            full_name: cleanEmail === 'washekfitness@gmail.com' ? 'Washek Coach' : cleanEmail.split('@')[0],
-            role: 'athlete',
-          },
-        };
-        const authEnt = await resolveAuthProfileEntitlement({
-          email: cleanEmail,
-          userId: athleteUser.id,
-        });
-        const token = `vault_tok_${Date.now()}_${Buffer.from(cleanEmail).toString('base64')}`;
-        const srvToken = createServerSessionToken(cleanEmail, athleteUser.id);
-        setServerSessionCookie(res, srvToken, req);
-        return res.json({
-          success: true,
-          isVaultSession: true,
-          user: athleteUser,
-          session: {
-            access_token: token,
-            token_type: 'bearer',
-            expires_in: 604800,
-            user: athleteUser,
-          },
-          profile: {
-            ...(authEnt.profileRow || {}),
-            id: athleteUser.id,
-            email: cleanEmail,
-            full_name: authEnt.profileRow?.full_name || athleteUser.user_metadata.full_name,
-            role: authEnt.profileRow?.role || 'athlete',
-            subscription_plan: authEnt.subscription_plan,
-            subscription_status: authEnt.subscription_status,
-            subscription_tier: authEnt.subscription_tier,
-            ...(authEnt.subscription_plan !== 'free' ? { subscription_cancelled_at: null } : {}),
-            onboarded: authEnt.profileRow?.onboarded ?? true,
-          },
-          serverSessionToken: srvToken,
-        });
-      } else {
-        // Vault exists but password did not match
-        return res.status(401).json({
-          success: false,
-          code: 'auth/wrong-password',
-          reason: 'incorrect_password',
-          email: cleanEmail,
-          error: `Incorrect password for ${cleanEmail}. The password you entered does not match our records.`,
-          suggestion: 'reset_password',
-        });
-      }
-    }
-
-    // 3. User is not in vault and not verified by Supabase
+    // Never fall back to local plaintext credential vaults — Supabase password check is authoritative
     console.debug('[API Auth] signin rejected for', cleanEmail, error?.message);
 
-    const errMsg = error?.message || '';
-    if (errMsg.toLowerCase().includes('email not confirmed')) {
+    const errMsg = String(error?.message || '');
+    const errLower = errMsg.toLowerCase();
+    if (errLower.includes('email not confirmed')) {
       return res.status(401).json({
         success: false,
         code: 'auth/email-not-confirmed',
@@ -4618,13 +4435,38 @@ app.post('/api/auth/signin', async (req, res) => {
       });
     }
 
+    if (error?.status === 429 || errLower.includes('rate limit') || errLower.includes('too many requests')) {
+      return res.status(429).json({
+        success: false,
+        code: 'auth/too-many-requests',
+        reason: 'rate_limited',
+        email: cleanEmail,
+        error: 'Too many sign-in attempts. Please wait a moment and try again.',
+        suggestion: 'retry',
+      });
+    }
+
+    if (
+      (typeof error?.status === 'number' && error.status >= 500) ||
+      /fetch failed|network|timeout|econnrefused|enotfound/i.test(errLower)
+    ) {
+      return res.status(503).json({
+        success: false,
+        code: 'auth/service-unavailable',
+        reason: 'service_unavailable',
+        email: cleanEmail,
+        error: 'Unable to reach authentication service right now. Please try again in a moment.',
+        suggestion: 'retry',
+      });
+    }
+
     return res.status(401).json({
       success: false,
-      code: 'auth/user-not-found',
-      reason: 'user_not_found',
+      code: 'auth/invalid-credential',
+      reason: 'invalid_credentials',
       email: cleanEmail,
-      error: `No athlete account found for ${cleanEmail}. Please verify your email address or create a new account.`,
-      suggestion: 'create_account',
+      error: `Incorrect email or password for ${cleanEmail}. Please double-check your password or use Reset Password if needed.`,
+      suggestion: 'reset_or_signup',
     });
   } catch (err: any) {
     console.error('[API Auth] signin error:', err);
@@ -4646,7 +4488,7 @@ app.post('/api/auth/signup', async (req, res) => {
   try {
     const { email, password, metadata } = req.body || {};
     const cleanEmail = email ? String(email).trim().toLowerCase() : '';
-    const cleanPassword = password ? String(password) : '';
+    const cleanPassword = password !== undefined && password !== null ? String(password) : '';
     const firstName = metadata?.firstName ? String(metadata.firstName).trim() : '';
     const lastName = metadata?.lastName ? String(metadata.lastName).trim() : '';
     const fullName =
@@ -4667,14 +4509,6 @@ app.post('/api/auth/signup', async (req, res) => {
         error: 'Password must be at least 6 characters.',
       });
     }
-
-    // Always unmark deleted status on fresh signup
-    if (deletedAccounts.has(cleanEmail)) {
-      deletedAccounts.delete(cleanEmail);
-    }
-
-    // Always securely save credentials into vault so athlete can log in
-    saveAthleteCredential(cleanEmail, cleanPassword);
 
     const termsAcceptedAt = metadata?.termsAcceptedAt ? String(metadata.termsAcceptedAt) : null;
     const privacyAcceptedAt = metadata?.privacyAcceptedAt ? String(metadata.privacyAcceptedAt) : null;
@@ -4700,88 +4534,45 @@ app.post('/api/auth/signup', async (req, res) => {
       },
     });
 
-    if (error) {
-      const msg = error.message || '';
-      console.debug('[API Auth] signup note for', cleanEmail, msg);
-      if (
-        msg.toLowerCase().includes('already registered') ||
-        msg.toLowerCase().includes('already exists') ||
-        msg.toLowerCase().includes('already in use') ||
-        error.code === 'user_already_exists'
-      ) {
-        // Try signing in directly with the credentials provided
-        const { data: signData, error: signErr } = await createStatelessSupabase().auth.signInWithPassword({
-          email: cleanEmail,
-          password: cleanPassword,
-        });
+    const errMsg = String(error?.message || '');
+    const isAlreadyRegistered =
+      Boolean(
+        error &&
+          (errMsg.toLowerCase().includes('already registered') ||
+            errMsg.toLowerCase().includes('already exists') ||
+            errMsg.toLowerCase().includes('already in use') ||
+            error.code === 'user_already_exists')
+      ) ||
+      Boolean(
+        !error &&
+          data?.user &&
+          Array.isArray(data.user.identities) &&
+          data.user.identities.length === 0
+      );
 
-        if (!signErr && signData?.user) {
-          console.log('[API Auth] User exists in Supabase, successfully signed in via signup credentials:', cleanEmail);
-          const authEnt = await resolveAuthProfileEntitlement({
-            email: cleanEmail,
-            userId: signData.user.id,
-            accessToken: signData.session?.access_token || null,
-          });
-          const srvToken = createServerSessionToken(cleanEmail, signData.user.id);
-          setServerSessionCookie(res, srvToken, req);
-          return res.json({
-            success: true,
-            isNewAccount: false,
-            user: signData.user,
-            session: signData.session,
-            profile: {
-              ...(authEnt.profileRow || {}),
-              id: signData.user.id,
-              email: cleanEmail,
-              first_name: authEnt.profileRow?.first_name || firstName,
-              last_name: authEnt.profileRow?.last_name || lastName,
-              full_name: authEnt.profileRow?.full_name || fullName,
-              role: authEnt.profileRow?.role || 'athlete',
-              subscription_plan: authEnt.subscription_plan,
-              subscription_status: authEnt.subscription_status,
-              subscription_tier: authEnt.subscription_tier,
-              ...(authEnt.subscription_plan !== 'free' ? { subscription_cancelled_at: null } : {}),
-            },
-            serverSessionToken: srvToken,
-          });
-        }
+    if (isAlreadyRegistered) {
+      // Only allow access if the caller supplied the exact matching Supabase password.
+      const { data: signData, error: signErr } = await createStatelessSupabase().auth.signInWithPassword({
+        email: cleanEmail,
+        password: cleanPassword,
+      });
 
-        // Account was created earlier with differing Supabase password hash.
-        // Grant athlete session using active credential vault so they can immediately progress.
-        console.log('[API Auth] Account exists in Supabase, granting session with updated vault credentials:', cleanEmail);
-        const athleteUser = {
-          id: `usr_${Buffer.from(cleanEmail).toString('hex').substring(0, 16)}`,
-          email: cleanEmail,
-          aud: 'authenticated',
-          role: 'authenticated',
-          user_metadata: {
-            first_name: firstName,
-            last_name: lastName,
-            full_name: fullName,
-            role: 'athlete',
-          },
-        };
+      if (!signErr && signData?.user && signData?.session?.access_token) {
         const authEnt = await resolveAuthProfileEntitlement({
           email: cleanEmail,
-          userId: athleteUser.id,
+          userId: signData.user.id,
+          accessToken: signData.session.access_token,
         });
-        const token = `vault_tok_${Date.now()}_${Buffer.from(cleanEmail).toString('base64')}`;
-        const srvToken = createServerSessionToken(cleanEmail, athleteUser.id);
+        const srvToken = createServerSessionToken(cleanEmail, signData.user.id);
         setServerSessionCookie(res, srvToken, req);
         return res.json({
           success: true,
           isNewAccount: false,
-          isVaultSession: true,
-          user: athleteUser,
-          session: {
-            access_token: token,
-            token_type: 'bearer',
-            expires_in: 604800,
-            user: athleteUser,
-          },
+          user: signData.user,
+          session: signData.session,
           profile: {
             ...(authEnt.profileRow || {}),
-            id: athleteUser.id,
+            id: signData.user.id,
             email: cleanEmail,
             first_name: authEnt.profileRow?.first_name || firstName,
             last_name: authEnt.profileRow?.last_name || lastName,
@@ -4796,6 +4587,16 @@ app.post('/api/auth/signup', async (req, res) => {
         });
       }
 
+      return res.status(409).json({
+        success: false,
+        code: 'auth/email-already-in-use',
+        reason: 'email_already_in_use',
+        email: cleanEmail,
+        error: `An athlete account already exists for ${cleanEmail}. Please sign in with your password or reset it.`,
+      });
+    }
+
+    if (error) {
       return res.status(400).json({
         success: false,
         code: error.code || 'auth/signup-failed',
@@ -4803,9 +4604,15 @@ app.post('/api/auth/signup', async (req, res) => {
       });
     }
 
-    const userId = data?.user?.id || `usr_${Buffer.from(cleanEmail).toString('hex').substring(0, 16)}`;
-    const accessToken = data?.session?.access_token || `washek_sess_${Date.now()}_${Buffer.from(cleanEmail).toString('base64')}`;
+    if (!data?.user?.id) {
+      return res.status(400).json({
+        success: false,
+        code: 'auth/signup-failed',
+        error: 'Unable to create athlete account.',
+      });
+    }
 
+    const userId = data.user.id;
     const athleteUser = {
       id: userId,
       email: cleanEmail,
@@ -4819,22 +4626,9 @@ app.post('/api/auth/signup', async (req, res) => {
       },
     };
 
-    const athleteSession = data?.session?.access_token
-      ? {
-          ...data.session,
-          access_token: data.session.access_token,
-          refresh_token: data.session.refresh_token,
-          user: data.session.user || athleteUser,
-        }
-      : {
-          access_token: accessToken,
-          token_type: 'bearer',
-          expires_in: 604800,
-          user: athleteUser,
-        };
-
     const athleteProfile = {
       id: userId,
+      email: cleanEmail,
       first_name: firstName,
       last_name: lastName,
       full_name: fullName,
@@ -4845,12 +4639,34 @@ app.post('/api/auth/signup', async (req, res) => {
       subscription_tier: 'free',
     };
 
-    // Attempt profile persistence in Supabase using authenticated stateless client if available
+    if (!data?.session?.access_token) {
+      return res.status(200).json({
+        success: false,
+        requiresEmailConfirmation: true,
+        code: 'auth/email-not-confirmed',
+        reason: 'email_not_confirmed',
+        email: cleanEmail,
+        error: `Account created for ${cleanEmail}. Please check your inbox and confirm your email before signing in.`,
+      });
+    }
+
+    // Attempt profile persistence in Supabase using authenticated stateless client
     try {
-      if (data?.session?.access_token) {
-        const userScoped = createStatelessSupabase(data.session.access_token);
-        await userScoped.from('profiles').upsert(athleteProfile, { onConflict: 'id' });
-      }
+      const userScoped = createStatelessSupabase(data.session.access_token);
+      await userScoped.from('profiles').upsert(
+        {
+          id: userId,
+          email: cleanEmail,
+          first_name: firstName,
+          last_name: lastName,
+          full_name: fullName,
+          role: 'athlete',
+          onboarded: false,
+          subscription_plan: 'free',
+          subscription_status: 'inactive',
+        },
+        { onConflict: 'id' }
+      );
     } catch (upsertErr) {
       console.debug('[API Auth] profile upsert note:', upsertErr);
     }
@@ -4860,8 +4676,13 @@ app.post('/api/auth/signup', async (req, res) => {
     return res.json({
       success: true,
       isNewAccount: true,
-      user: data?.user || athleteUser,
-      session: athleteSession,
+      user: data.user || athleteUser,
+      session: {
+        ...data.session,
+        access_token: data.session.access_token,
+        refresh_token: data.session.refresh_token,
+        user: data.session.user || data.user || athleteUser,
+      },
       profile: athleteProfile,
       serverSessionToken: srvToken,
     });
@@ -4921,7 +4742,7 @@ app.post('/api/auth/reset-password', async (req, res) => {
   }
 });
 
-// Password change endpoint (supports recovery code, current password, or token)
+// Password change endpoint (supports Supabase recovery OTP, current password, or recovery JWT token)
 app.post('/api/auth/change-password', async (req, res) => {
   try {
     const { newPassword, currentPassword, email, accessToken, recoveryCode } = req.body || {};
@@ -4939,7 +4760,7 @@ app.post('/api/auth/change-password', async (req, res) => {
       });
     }
 
-    // Method 1: Recovery Code verification (checks Supabase recovery/email OTP first, then local fallback)
+    // Method 1: Recovery Code verification strictly via Supabase OTP
     if (cleanEmail && cleanCode) {
       console.log('[API Auth] Verifying recovery code for', cleanEmail);
 
@@ -4981,9 +4802,6 @@ app.post('/api/auth/change-password', async (req, res) => {
           });
         }
 
-        saveAthleteCredential(cleanEmail, cleanNewPass);
-        activeRecoveryCodes.delete(cleanEmail);
-
         const resolvedUid = verifyData.user?.id || verifyData.session.user?.id;
         const srvToken = createServerSessionToken(cleanEmail, resolvedUid);
         setServerSessionCookie(res, srvToken, req);
@@ -4997,58 +4815,6 @@ app.post('/api/auth/change-password', async (req, res) => {
         });
       }
 
-      const activeEntry = activeRecoveryCodes.get(cleanEmail);
-      const isCodeValid = Boolean(activeEntry && activeEntry.code === cleanCode && activeEntry.expires > Date.now());
-
-      if (isCodeValid) {
-        saveAthleteCredential(cleanEmail, cleanNewPass);
-        activeRecoveryCodes.delete(cleanEmail);
-
-        // Attempt silent cloud login in case the password already matches Supabase
-        const { data: signData } = await createStatelessSupabase().auth.signInWithPassword({
-          email: cleanEmail,
-          password: cleanNewPass,
-        });
-        if (signData?.session?.access_token && signData?.user) {
-          const srvToken = createServerSessionToken(cleanEmail, signData.user.id);
-          setServerSessionCookie(res, srvToken, req);
-          return res.json({
-            success: true,
-            message: 'Password updated successfully.',
-            user: signData.user,
-            session: signData.session,
-            serverSessionToken: srvToken,
-          });
-        }
-
-        const athleteUser = {
-          id: `usr_${Buffer.from(cleanEmail).toString('hex').substring(0, 16)}`,
-          email: cleanEmail,
-          aud: 'authenticated',
-          role: 'authenticated',
-          user_metadata: {
-            full_name: cleanEmail === 'washekfitness@gmail.com' ? 'Washek Coach' : cleanEmail.split('@')[0],
-            role: 'athlete',
-          },
-        };
-        const token = `vault_tok_${Date.now()}_${Buffer.from(cleanEmail).toString('base64')}`;
-        const srvToken = createServerSessionToken(cleanEmail, athleteUser.id);
-        setServerSessionCookie(res, srvToken, req);
-        return res.json({
-          success: true,
-          isVaultSession: true,
-          message: 'Local password updated. Note: use the 6-digit code sent to your email to sync cloud billing.',
-          user: athleteUser,
-          session: {
-            access_token: token,
-            token_type: 'bearer',
-            expires_in: 604800,
-            user: athleteUser,
-          },
-          serverSessionToken: srvToken,
-        });
-      }
-
       return res.status(400).json({
         success: false,
         code: 'auth/invalid-recovery-code',
@@ -5056,23 +4822,15 @@ app.post('/api/auth/change-password', async (req, res) => {
       });
     }
 
-    // Method 2: Email and current password verification
+    // Method 2: Email and current password verification strictly against Supabase Auth
     if (cleanEmail && currentPassword) {
-      console.log('[API Auth] Changing password via current password verification for', cleanEmail);
-      const vaulted = athleteCredentials.get(cleanEmail);
-      let passVerified = Boolean(vaulted && vaulted === String(currentPassword));
-      let verifiedSupabaseSession: any = null;
-
+      console.log('[API Auth] Changing password via Supabase current password verification for', cleanEmail);
       const { data: signData, error: signErr } = await createStatelessSupabase().auth.signInWithPassword({
         email: cleanEmail,
         password: String(currentPassword),
       });
-      if (!signErr && signData?.session?.access_token) {
-        passVerified = true;
-        verifiedSupabaseSession = signData.session;
-      }
 
-      if (!passVerified) {
+      if (signErr || !signData?.session?.access_token) {
         return res.status(401).json({
           success: false,
           code: 'auth/wrong-current-password',
@@ -5080,33 +4838,43 @@ app.post('/api/auth/change-password', async (req, res) => {
         });
       }
 
-      if (verifiedSupabaseSession?.access_token) {
-        const updateRes = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
-          method: 'PUT',
-          headers: {
-            apikey: SUPABASE_ANON_KEY,
-            Authorization: `Bearer ${verifiedSupabaseSession.access_token}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({ password: cleanNewPass }),
+      const updateRes = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
+        method: 'PUT',
+        headers: {
+          apikey: SUPABASE_ANON_KEY,
+          Authorization: `Bearer ${signData.session.access_token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ password: cleanNewPass }),
+      });
+      if (!updateRes.ok) {
+        const updErr = await updateRes.json().catch(() => ({}));
+        return res.status(updateRes.status || 400).json({
+          success: false,
+          error: updErr?.msg || updErr?.error_description || updErr?.error || 'Unable to update cloud password.',
         });
-        if (!updateRes.ok) {
-          const updErr = await updateRes.json().catch(() => ({}));
-          return res.status(updateRes.status || 400).json({
-            success: false,
-            error: updErr?.msg || updErr?.error_description || updErr?.error || 'Unable to update cloud password.',
-          });
-        }
       }
 
-      saveAthleteCredential(cleanEmail, cleanNewPass);
-      const srvUid = verifiedSupabaseSession?.user?.id || `usr_${Buffer.from(cleanEmail).toString('hex').substring(0, 16)}`;
+      let refreshedSession = signData.session;
+      try {
+        const { data: reSignData } = await createStatelessSupabase().auth.signInWithPassword({
+          email: cleanEmail,
+          password: cleanNewPass,
+        });
+        if (reSignData?.session?.access_token) {
+          refreshedSession = reSignData.session;
+        }
+      } catch {
+        // keep current verified session if immediate re-login hiccups
+      }
+
+      const srvUid = refreshedSession?.user?.id || signData.user?.id;
       const srvToken = createServerSessionToken(cleanEmail, srvUid);
       setServerSessionCookie(res, srvToken, req);
       return res.json({
         success: true,
         message: 'Password changed successfully.',
-        ...(verifiedSupabaseSession ? { session: verifiedSupabaseSession } : {}),
+        session: refreshedSession,
         serverSessionToken: srvToken,
       });
     }
@@ -5146,10 +4914,6 @@ app.post('/api/auth/change-password', async (req, res) => {
       }
 
       const resolvedEmail = (updateJson?.email || cleanEmail || '').toLowerCase().trim();
-      if (resolvedEmail) {
-        saveAthleteCredential(resolvedEmail, cleanNewPass);
-      }
-
       let freshSession: any = null;
       if (resolvedEmail) {
         try {
@@ -5402,7 +5166,6 @@ app.post('/api/auth/sync-supabase-session', async (req, res) => {
       });
     }
 
-    saveAthleteCredential(cleanEmail, cleanPassword);
     const srvToken = createServerSessionToken(cleanEmail, data.user.id);
     setServerSessionCookie(res, srvToken, req);
 
@@ -5466,9 +5229,6 @@ app.post('/api/auth/sync-vault-after-otp', async (req, res) => {
     }
 
     const cleanEmail = data.user.email.toLowerCase().trim();
-    if (typeof newPassword === 'string' && newPassword.length >= 6) {
-      saveAthleteCredential(cleanEmail, newPassword);
-    }
 
     const srvToken = createServerSessionToken(cleanEmail, data.user.id);
     setServerSessionCookie(res, srvToken, req);
@@ -8021,12 +7781,7 @@ async function resolveVerifiedServerIdentity(req: express.Request): Promise<{
   const srvUid = srvProof?.userId ? String(srvProof.userId).trim() : '';
   const rawUserId = verifiedUser?.id || expiredJwtProof?.userId || srvUid || bodyUserId || '';
 
-  const isVaultWithSession = Boolean(
-    (origToken.startsWith('vault_tok_') || origToken.startsWith('washek_sess_')) &&
-      ((email && athleteCredentials.has(email)) || srvProof)
-  );
-
-  const verified = Boolean(verifiedUser || expiredJwtProof || srvProof || isVaultWithSession);
+  const verified = Boolean(verifiedUser || expiredJwtProof || srvProof);
   const adminDb = verified ? getServiceRoleSupabase() : null;
 
   if (verified && !userClient) {

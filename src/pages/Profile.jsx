@@ -298,20 +298,8 @@ export default function Profile() {
   useEffect(() => {
     let active = true;
 
-    const storedTok = (() => {
-      try {
-        return localStorage.getItem('washek_auth_token') || '';
-      } catch {
-        return '';
-      }
-    })();
-    const isVaultOnly =
-      storedTok.startsWith('vault_tok_') ||
-      storedTok.startsWith('washek_sess_') ||
-      String(authUser?.id || '').startsWith('usr_');
-
     supabaseApi.auth
-      .me(!isVaultOnly)
+      .me(true)
       .then((currentUser) => {
         if (active && currentUser) {
           if (isLogo(currentUser.avatar_url) || isLogo(currentUser.photo_url)) {

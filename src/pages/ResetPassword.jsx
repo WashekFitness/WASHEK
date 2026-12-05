@@ -130,6 +130,7 @@ export default function ResetPassword() {
       if (!res.ok || !data?.success) {
         throw new Error(data?.error || 'Unable to send password reset email.');
       }
+      toast.success(`Reset instructions sent to ${cleanEmail}. Check your inbox and spam folder.`);
     } catch (err) {
       toast.error(err?.message || 'Failed to send password reset instructions.');
     } finally {
