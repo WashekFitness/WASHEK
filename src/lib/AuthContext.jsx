@@ -15,6 +15,7 @@ import {
 } from '@/lib/supabase';
 import {
   supabaseApi,
+  flushPendingEntitySync,
   invalidateCurrentUserCache,
   resetClientAccountState,
   isUserMarkedOnboarded,
@@ -771,7 +772,7 @@ export const AuthProvider = ({ children }) => {
                   lastLoadedTokenRef.current = d.session.access_token;
                   syncClientSessionSafely(d.session).then(() => {
                     try {
-                      queryClientInstance.invalidateQueries({ queryKey: ['progress-photos'] });
+                      queryClientInstance.invalidateQueries();
                       if (typeof window !== 'undefined') {
                         window.dispatchEvent(new CustomEvent('washek_session_recovered'));
                       }
@@ -1039,8 +1040,8 @@ export const AuthProvider = ({ children }) => {
             if (data.session.refresh_token) {
               localStorage.setItem('washek_refresh_token', data.session.refresh_token);
               await syncClientSessionSafely({
-                access_token: data.session.access_token,
-                refresh_token: data.session.refresh_token,
+                ...data.session,
+                user: data.session.user || data.user,
               });
             } else if (data.isVaultSession) {
               // Server /api/auth/signin already verified against Supabase and fell back to vault;
@@ -1099,9 +1100,18 @@ export const AuthProvider = ({ children }) => {
     }
 
     if (authSucceeded && finalProfile) {
+      invalidateCurrentUserCache();
       setUser(finalProfile);
       setIsAuthenticated(true);
       setIsLoadingAuth(false);
+      try {
+        queryClientInstance.invalidateQueries();
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('washek_session_recovered'));
+        }
+      } catch {
+        // ignore query invalidation errors
+      }
       return finalProfile;
     }
 
@@ -1250,8 +1260,8 @@ export const AuthProvider = ({ children }) => {
             if (data.session.refresh_token) {
               localStorage.setItem('washek_refresh_token', data.session.refresh_token);
               await syncClientSessionSafely({
-                access_token: data.session.access_token,
-                refresh_token: data.session.refresh_token,
+                ...data.session,
+                user: data.session.user || data.user,
               });
             } else if (data.isVaultSession) {
               localStorage.removeItem('washek_refresh_token');
@@ -1628,9 +1638,20 @@ export const AuthProvider = ({ children }) => {
     } catch {
       // ignore
     }
+    try {
+      await Promise.race([
+        flushPendingEntitySync().catch(() => {}),
+        new Promise((resolve) => setTimeout(resolve, 2500)),
+      ]);
+    } catch {
+      // non-blocking sync flush prior to clearing local caches
+    }
     resetClientAccountState({ preservePhotos: true });
     try {
-      await supabase.auth.signOut().catch(() => {});
+      await Promise.allSettled([
+        supabase.auth.signOut().catch(() => {}),
+        fetch('/api/auth/logout', { method: 'POST', credentials: 'include' }).catch(() => {}),
+      ]);
     } catch (err) {
       console.warn('[AUTH] Sign out error:', err);
     } finally {
@@ -1656,7 +1677,7 @@ export const AuthProvider = ({ children }) => {
         localStorage.setItem('washek_srv_session', serverSessionToken);
       }
       await syncClientSessionSafely({
-        access_token: session.access_token,
+        ...session,
         refresh_token: session.refresh_token || localStorage.getItem('washek_refresh_token') || '',
       });
     } catch {

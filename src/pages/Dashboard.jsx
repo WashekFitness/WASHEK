@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 
 import { supabaseApi, isUserMarkedOnboarded, markUserOnboarded } from '@/lib/supabaseApi';
 import { useAuth } from '@/lib/AuthContext';
@@ -38,6 +38,7 @@ import {
 
 export default function Dashboard() {
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const { user: authUser } = useAuth();
 
   const [user, setUser] = useState(() => {
@@ -88,13 +89,21 @@ export default function Dashboard() {
         );
       }
     };
+    const handleSessionRecovered = () => {
+      queryClient.invalidateQueries({ queryKey: ['programs'] });
+      queryClient.invalidateQueries({ queryKey: ['logs'] });
+      queryClient.invalidateQueries({ queryKey: ['nutrition'] });
+      queryClient.invalidateQueries({ queryKey: ['progress-photos'] });
+    };
     window.addEventListener('washek_subscription_updated', handleSubUpdated);
     window.addEventListener('washek_user_changed', handleSubUpdated);
+    window.addEventListener('washek_session_recovered', handleSessionRecovered);
     return () => {
       window.removeEventListener('washek_subscription_updated', handleSubUpdated);
       window.removeEventListener('washek_user_changed', handleSubUpdated);
+      window.removeEventListener('washek_session_recovered', handleSessionRecovered);
     };
-  }, []);
+  }, [queryClient]);
 
   useEffect(() => {
     let mounted = true;

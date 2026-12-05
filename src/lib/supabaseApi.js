@@ -20,7 +20,11 @@ import {
   clearRedirectUpgradeReceipt,
   syncSubscriptionStorageKeys,
 } from '@/lib/subscription';
-import { fetchServerEntitlement } from '@/lib/stripeCheckout';
+import {
+  fetchServerEntitlement,
+  resolveValidSupabaseSession,
+  syncStripeSubscription,
+} from '@/lib/stripeCheckout';
 import {
   getCachedProgramsList,
   setCachedLogs,
@@ -308,20 +312,30 @@ async function requireUser() {
  * ------------------------------------------------------------
  */
 
-async function getProfile(userId) {
+async function getProfile(userId, preferredToken = '') {
   try {
-    const {
-      data,
-      error
-    } =
-      await supabase
-        .from('profiles')
-        .select('*')
-        .eq('id', userId)
-        .maybeSingle();
+    const activeSession = await ensureSupabaseSessionReady();
+    if (activeSession?.user?.id && !activeSession?._sdkNotSynced) {
+      const {
+        data,
+        error
+      } =
+        await supabase
+          .from('profiles')
+          .select('*')
+          .eq('id', activeSession.user.id || userId)
+          .maybeSingle();
 
-    if (!error && data) {
-      return data;
+      if (!error && data) {
+        return data;
+      }
+    }
+    const synced = await callServerEntitySync('profiles', 'list', {
+      limit: 1,
+      preferredToken: preferredToken || activeSession?.access_token || '',
+    });
+    if (synced?.success && Array.isArray(synced.data) && synced.data[0]) {
+      return synced.data[0];
     }
   } catch (err) {
     console.warn('[supabaseApi] getProfile network or query warning:', err);
@@ -848,13 +862,25 @@ async function currentUser(forceFresh = false) {
         localProgramsForUser.length > 0 ||
         cachedProgramsForUser.length > 0;
 
-      if (!hasExistingHistory && user.id && !isLocalVault) {
+      if (!hasExistingHistory && user.id) {
         try {
-          const [{ data: progRows }, { data: logRows }] = await Promise.all([
-            supabase.from('workout_programs').select('id').eq('user_id', user.id).limit(1),
-            supabase.from('workout_logs').select('id').eq('user_id', user.id).limit(1),
-          ]);
-          if ((Array.isArray(progRows) && progRows.length > 0) || (Array.isArray(logRows) && logRows.length > 0)) {
+          let foundHistory = false;
+          if (!isLocalVault) {
+            const [{ data: progRows }, { data: logRows }] = await Promise.all([
+              supabase.from('workout_programs').select('id').eq('user_id', user.id).limit(1),
+              supabase.from('workout_logs').select('id').eq('user_id', user.id).limit(1),
+            ]);
+            if ((Array.isArray(progRows) && progRows.length > 0) || (Array.isArray(logRows) && logRows.length > 0)) {
+              foundHistory = true;
+            }
+          }
+          if (!foundHistory) {
+            const syncedProg = await callServerEntitySync('workout_programs', 'list', { limit: 1 });
+            if (syncedProg?.success && Array.isArray(syncedProg.data) && syncedProg.data.length > 0) {
+              foundHistory = true;
+            }
+          }
+          if (foundHistory) {
             hasExistingHistory = true;
           }
         } catch {
@@ -1191,6 +1217,7 @@ const KNOWN_TABLE_COLUMNS = {
     'macrocycle',
     'mesocycles',
     'microcycles',
+    'adaptation_history',
     'training_type',
     'fitness_level',
     'goal',
@@ -1287,6 +1314,7 @@ function sanitizeForSupabase(table, payload) {
     delete copy._pendingRemoteSync;
     delete copy._remoteSyncError;
     delete copy._remoteSyncCode;
+    delete copy._synced;
     return copy;
   }
   const clean = {};
@@ -1446,6 +1474,12 @@ async function ensureSupabaseSessionReady() {
     }
 
     const nativeSession = readNativeSupabaseStorageSession();
+    let parsedUser = null;
+    try {
+      parsedUser = JSON.parse(typeof localStorage !== 'undefined' ? localStorage.getItem('washek_user') || 'null' : 'null');
+    } catch {
+      parsedUser = null;
+    }
     const refreshTok =
       sessionData?.session?.refresh_token ||
       nativeSession?.refresh_token ||
@@ -1454,11 +1488,20 @@ async function ensureSupabaseSessionReady() {
       typeof localStorage !== 'undefined' ? localStorage.getItem('washek_auth_token') || '' : '';
 
     if (storedTok && !isVaultTokenString(storedTok) && storedTok.split('.').length === 3 && !isJwtExpiredSoon(storedTok)) {
+      const fallbackUser =
+        nativeSession?.user?.id
+          ? nativeSession.user
+          : parsedUser?.id
+            ? { id: ensureValidUuid(parsedUser.id), email: parsedUser.email || '' }
+            : undefined;
       const synced = await syncClientSessionSafely({
         access_token: storedTok,
         refresh_token: refreshTok,
+        ...(fallbackUser ? { user: fallbackUser } : {}),
       });
-      if (isFreshSupabaseSession(synced)) return synced;
+      if (synced?.access_token && (synced?._sdkNotSynced || isFreshSupabaseSession(synced))) {
+        return synced;
+      }
     }
 
     if (refreshTok) {
@@ -1475,12 +1518,6 @@ async function ensureSupabaseSessionReady() {
       typeof localStorage !== 'undefined' ? localStorage.getItem('washek_srv_session') || '' : '';
     if (srvTok || (storedTok && !isVaultTokenString(storedTok) && storedTok.split('.').length === 3)) {
       try {
-        let parsedUser = null;
-        try {
-          parsedUser = JSON.parse(localStorage.getItem('washek_user') || 'null');
-        } catch {
-          parsedUser = null;
-        }
         const res = await fetch('/api/auth/refresh-supabase-session', {
           method: 'POST',
           credentials: 'include',
@@ -1523,7 +1560,18 @@ async function ensureSupabaseSessionReady() {
   return null;
 }
 
-const SERVER_SYNC_TABLES = new Set(['progress_photos', 'form_analyses', 'saved_meals', 'profiles']);
+const SERVER_SYNC_TABLES = new Set([
+  'progress_photos',
+  'form_analyses',
+  'saved_meals',
+  'profiles',
+  'workout_programs',
+  'workout_logs',
+  'nutrition_entries',
+  'movement_baselines',
+  'kael_messages',
+  'weight_history',
+]);
 
 async function getAuthenticatedServerHeaders(extra = {}, preferredToken = '') {
   let token = '';
@@ -1651,7 +1699,7 @@ async function deleteProgressPhotoFromRemote(id, { user = null, validUserId = nu
   }
 
   // Query Supabase DB before deleting the row so we never miss a remote photo_url that wasn't cached locally
-  if (isUuidId && activeSession?.user?.id) {
+  if (isUuidId && activeSession?.user?.id && !activeSession?._sdkNotSynced) {
     try {
       const { data: existingRow } = await supabase
         .from('progress_photos')
@@ -1675,7 +1723,7 @@ async function deleteProgressPhotoFromRemote(id, { user = null, validUserId = nu
   }
 
   let remoteRowDeleted = false;
-  if (!user?._isLocalVault && activeSession?.user?.id) {
+  if (!user?._isLocalVault && activeSession?.user?.id && !activeSession?._sdkNotSynced) {
     const queryUserId = activeSession.user.id || validUserId;
     try {
       let q = supabase.from('progress_photos').delete().eq('id', idStr);
@@ -1714,6 +1762,7 @@ async function deleteProgressPhotoFromRemote(id, { user = null, validUserId = nu
     const synced = await callServerEntitySync('progress_photos', 'delete', {
       id: idStr,
       payload: { storagePaths: allPaths },
+      preferredToken: activeSession?.access_token || '',
     });
     if (synced?.success) {
       remoteRowDeleted = true;
@@ -1799,11 +1848,17 @@ function entity(table) {
 
       let remoteRecords = [];
       let directRemoteFetched = false;
+      let activeSession = null;
 
       if (!user?._isLocalVault) {
         try {
-          const activeSession = await ensureSupabaseSessionReady();
-          if (activeSession?.user?.id && activeSession?.access_token && !isJwtExpiredSoon(activeSession.access_token)) {
+          activeSession = await ensureSupabaseSessionReady();
+          if (
+            activeSession?.user?.id &&
+            activeSession?.access_token &&
+            !activeSession?._sdkNotSynced &&
+            !isJwtExpiredSoon(activeSession.access_token)
+          ) {
             const queryUserId = activeSession.user.id;
             const rawColumn = sort.replace(/^-/, '');
             const column = ORDER_ALIASES[rawColumn] || rawColumn;
@@ -1820,9 +1875,13 @@ function entity(table) {
                 : data;
               directRemoteFetched = true;
               remoteRecords.forEach((item) => {
-                saveLocalEntityRecord(table, validUserId, item);
+                const cleanItem = { ...item };
+                delete cleanItem._pendingRemoteSync;
+                delete cleanItem._remoteSyncError;
+                delete cleanItem._remoteSyncCode;
+                saveLocalEntityRecord(table, validUserId, cleanItem);
                 if (queryUserId && queryUserId !== validUserId) {
-                  saveLocalEntityRecord(table, queryUserId, item);
+                  saveLocalEntityRecord(table, queryUserId, cleanItem);
                 }
               });
             }
@@ -1833,7 +1892,10 @@ function entity(table) {
       }
 
       if (!directRemoteFetched && SERVER_SYNC_TABLES.has(table)) {
-        const synced = await callServerEntitySync(table, 'list', { limit });
+        const synced = await callServerEntitySync(table, 'list', {
+          limit,
+          preferredToken: activeSession?.access_token || '',
+        });
         if (synced?.success && Array.isArray(synced.data)) {
           remoteRecords = deletedPhotoIds
             ? synced.data.filter((item) => item?.id && !deletedPhotoIds.has(String(item.id)))
@@ -1983,10 +2045,16 @@ function entity(table) {
 
       let remoteRecords = [];
       let directRemoteFetched = false;
+      let activeSession = null;
       if (!user?._isLocalVault) {
         try {
-          const activeSession = await ensureSupabaseSessionReady();
-          if (activeSession?.user?.id && activeSession?.access_token && !isJwtExpiredSoon(activeSession.access_token)) {
+          activeSession = await ensureSupabaseSessionReady();
+          if (
+            activeSession?.user?.id &&
+            activeSession?.access_token &&
+            !activeSession?._sdkNotSynced &&
+            !isJwtExpiredSoon(activeSession.access_token)
+          ) {
             const queryUserId = activeSession.user.id;
             const rawColumn = sort.replace(/^-/, '');
             const column = ORDER_ALIASES[rawColumn] || rawColumn;
@@ -2002,9 +2070,13 @@ function entity(table) {
                 : data;
               directRemoteFetched = true;
               remoteRecords.forEach((item) => {
-                saveLocalEntityRecord(table, validUserId, item);
+                const cleanItem = { ...item };
+                delete cleanItem._pendingRemoteSync;
+                delete cleanItem._remoteSyncError;
+                delete cleanItem._remoteSyncCode;
+                saveLocalEntityRecord(table, validUserId, cleanItem);
                 if (queryUserId && queryUserId !== validUserId) {
-                  saveLocalEntityRecord(table, queryUserId, item);
+                  saveLocalEntityRecord(table, queryUserId, cleanItem);
                 }
               });
             }
@@ -2015,7 +2087,10 @@ function entity(table) {
       }
 
       if (!directRemoteFetched && SERVER_SYNC_TABLES.has(table)) {
-        const synced = await callServerEntitySync(table, 'list', { limit });
+        const synced = await callServerEntitySync(table, 'list', {
+          limit,
+          preferredToken: activeSession?.access_token || '',
+        });
         if (synced?.success && Array.isArray(synced.data)) {
           remoteRecords = synced.data.filter((item) => {
             if (deletedPhotoIds?.has(String(item?.id))) return false;
@@ -2224,7 +2299,7 @@ function entity(table) {
 
       if (!user?._isLocalVault && activeSession?.user?.id && !activeSession?._sdkNotSynced) {
         try {
-          for (let attempt = 0; attempt < 6; attempt++) {
+          for (let attempt = 0; attempt < 24; attempt++) {
             const { data, error } = await supabase
               .from(table)
               .insert(candidatePayload)
@@ -2260,6 +2335,11 @@ function entity(table) {
                   }
                   saveLocalEntityRecord(table, validUserId, merged);
                   return merged;
+                }
+                const upUnknownCol = upErr ? extractUnknownColumnName(upErr) : null;
+                if (upUnknownCol && upUnknownCol in candidatePayload) {
+                  delete candidatePayload[upUnknownCol];
+                  continue;
                 }
               }
               const unknownCol = extractUnknownColumnName(error);
@@ -2410,7 +2490,7 @@ function entity(table) {
       if (!user?._isLocalVault && activeSession?.user?.id && !activeSession?._sdkNotSynced) {
         try {
           const queryUserId = activeSession.user.id || validUserId;
-          for (let attempt = 0; attempt < 6; attempt++) {
+          for (let attempt = 0; attempt < 24; attempt++) {
             let q = supabase.from(table).update(cleanForDb).eq('id', id);
             if (queryUserId) {
               q = q.eq('user_id', queryUserId);
@@ -2488,6 +2568,16 @@ function entity(table) {
           }
           saveLocalEntityRecord(table, validUserId, merged);
           return merged;
+        }
+        if (synced && !synced.success) {
+          const pendingRow = {
+            ...row,
+            _pendingRemoteSync: true,
+            _remoteSyncError: synced.error || 'Cloud sync failed.',
+            _remoteSyncCode: synced.code || 'REMOTE_UPDATE_FAILED',
+          };
+          saveLocalEntityRecord(table, validUserId, pendingRow);
+          return pendingRow;
         }
       }
 
@@ -2589,11 +2679,12 @@ function entity(table) {
         return true;
       }
 
+      let activeSession = null;
       if (!user?._isLocalVault) {
         try {
-          const activeSession = await ensureSupabaseSessionReady();
+          activeSession = await ensureSupabaseSessionReady();
           const queryUserId = activeSession?.user?.id || validUserId;
-          if (activeSession?.user?.id) {
+          if (activeSession?.user?.id && !activeSession?._sdkNotSynced) {
             let q = supabase.from(table).delete().eq('id', idStr);
             if (queryUserId) {
               q = q.eq('user_id', queryUserId);
@@ -2618,7 +2709,11 @@ function entity(table) {
       }
 
       if (!directDeleted && SERVER_SYNC_TABLES.has(table)) {
-        await callServerEntitySync(table, 'delete', { id: idStr, payload: { storagePaths: otherPaths } });
+        await callServerEntitySync(table, 'delete', {
+          id: idStr,
+          payload: { storagePaths: otherPaths },
+          preferredToken: activeSession?.access_token || '',
+        });
       }
 
       return true;
@@ -3071,12 +3166,13 @@ async function purgeUserFiles(extraPrefixes = []) {
  * ------------------------------------------------------------
  */
 
-async function resolveFastAiSession({ plan = 'free', user_id = null, email = null } = {}) {
+async function resolveFastAiSession({ plan = 'free', user_id = null, email = null, forceRefresh = false } = {}) {
   let currentUserId = user_id || lastMeResult?.id || null;
   let currentUserEmail = email || lastMeResult?.email || null;
   const tz = getUserTimeZone(lastMeResult);
   let currentUsed = getCachedMessageStats(lastMeResult, lastMeResult?.subscription_plan || plan, tz).used;
   let storedToken = null;
+  let refreshToken = null;
 
   try {
     const rawUser = typeof localStorage !== 'undefined' ? localStorage.getItem('washek_user') : null;
@@ -3090,6 +3186,7 @@ async function resolveFastAiSession({ plan = 'free', user_id = null, email = nul
       );
     }
     storedToken = typeof localStorage !== 'undefined' ? localStorage.getItem('washek_auth_token') || null : null;
+    refreshToken = typeof localStorage !== 'undefined' ? localStorage.getItem('washek_refresh_token') || null : null;
     if (!currentUserEmail && storedToken && isVaultTokenString(storedToken)) {
       const parts = storedToken.split('_');
       const b64Part =
@@ -3110,50 +3207,63 @@ async function resolveFastAiSession({ plan = 'free', user_id = null, email = nul
   const isStoredVaultToken = Boolean(storedToken && isVaultTokenString(storedToken));
 
   if (!isStoredVaultToken) {
-    // Fast synchronous read of native Supabase storage token before falling back to async getSession
-    try {
-      const nativeSess = typeof readNativeSupabaseStorageSession === 'function'
-        ? readNativeSupabaseStorageSession()
-        : null;
-      const nUser = nativeSess?.user || null;
-      const nEmail = nUser?.email ? String(nUser.email).toLowerCase().trim() : '';
-      const targetEmail = currentUserEmail ? String(currentUserEmail).toLowerCase().trim() : '';
-      const expiresAtMs = Number(nativeSess?.expires_at || 0) * 1000;
-      const isFresh = !expiresAtMs || expiresAtMs - Date.now() > 30000;
-      if (nativeSess?.access_token && isFresh && (!targetEmail || !nEmail || nEmail === targetEmail)) {
-        authToken = nativeSess.access_token;
-        sessionUser = nUser;
+    if (!forceRefresh) {
+      // Fast synchronous read of native Supabase storage token only when genuinely fresh (>45s remaining)
+      try {
+        const nativeSess = typeof readNativeSupabaseStorageSession === 'function'
+          ? readNativeSupabaseStorageSession()
+          : null;
+        if (!refreshToken && nativeSess?.refresh_token) {
+          refreshToken = nativeSess.refresh_token;
+        }
+        const nUser = nativeSess?.user || null;
+        const nEmail = nUser?.email ? String(nUser.email).toLowerCase().trim() : '';
+        const targetEmail = currentUserEmail ? String(currentUserEmail).toLowerCase().trim() : '';
+        if (
+          nativeSess?.access_token &&
+          !isJwtExpiredSoon(nativeSess.access_token) &&
+          isFreshSupabaseSession(nativeSess) &&
+          (!targetEmail || !nEmail || nEmail === targetEmail)
+        ) {
+          authToken = nativeSess.access_token;
+          sessionUser = nUser;
+        }
+      } catch {
+        // Ignore native session parse error
       }
-    } catch {
-      // Ignore native session parse error
     }
 
     if (!authToken) {
       try {
         await Promise.race([
           (async () => {
+            if (forceRefresh) {
+              const forced = await resolveValidSupabaseSession(true).catch(() => null);
+              if (forced?.access_token && !isJwtExpiredSoon(forced.access_token)) {
+                authToken = forced.access_token;
+                sessionUser = forced.user || sessionUser;
+                refreshToken = forced.refresh_token || refreshToken;
+                return;
+              }
+            }
             if (!storedToken && !currentUserEmail) {
               await requireUser().catch(() => null);
             }
-            const { data: sessionData } = await supabase.auth.getSession();
-            const sUser = sessionData?.session?.user || null;
-            const sEmail = sUser?.email ? String(sUser.email).toLowerCase().trim() : '';
+            const ready = await ensureSupabaseSessionReady();
+            const rUser = ready?.user || null;
+            const rEmail = rUser?.email ? String(rUser.email).toLowerCase().trim() : '';
             const targetEmail = currentUserEmail ? String(currentUserEmail).toLowerCase().trim() : '';
-            if (!targetEmail || !sEmail || sEmail === targetEmail) {
-              authToken = sessionData?.session?.access_token || null;
-              sessionUser = sUser;
-              if (!authToken) {
-                const { data: refreshed } = await supabase.auth.refreshSession();
-                const rUser = refreshed?.session?.user || null;
-                const rEmail = rUser?.email ? String(rUser.email).toLowerCase().trim() : '';
-                if (!targetEmail || !rEmail || rEmail === targetEmail) {
-                  authToken = refreshed?.session?.access_token || null;
-                  sessionUser = rUser || sessionUser;
-                }
-              }
+            if (
+              ready?.access_token &&
+              !isJwtExpiredSoon(ready.access_token) &&
+              (!targetEmail || !rEmail || rEmail === targetEmail)
+            ) {
+              authToken = ready.access_token;
+              sessionUser = rUser;
+              refreshToken = ready.refresh_token || refreshToken;
             }
           })(),
-          new Promise((resolve) => setTimeout(resolve, 2500)),
+          new Promise((resolve) => setTimeout(resolve, 4000)),
         ]);
       } catch {
         // Ignore
@@ -3168,7 +3278,126 @@ async function resolveFastAiSession({ plan = 'free', user_id = null, email = nul
   currentUserId = currentUserId || sessionUser?.id || null;
   currentUserEmail = currentUserEmail || sessionUser?.email || null;
 
-  return { authToken, currentUserId, currentUserEmail, currentUsed };
+  return { authToken, refreshToken, currentUserId, currentUserEmail, currentUsed };
+}
+
+function resolveClientLocalPlanHint(planProp = 'free') {
+  let resolvedPlan = normalizePlan(planProp);
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const storedPlan = localStorage.getItem('washek_subscription_plan');
+      const storedStatus = localStorage.getItem('washek_subscription_status');
+      const storedGrace = localStorage.getItem('washek_subscription_grace_until');
+      if (
+        storedPlan &&
+        normalizePlan(storedPlan) !== 'free' &&
+        isActiveSubscriptionStatus(storedStatus, storedGrace)
+      ) {
+        const normStored = normalizePlan(storedPlan);
+        if (getPlanRank(normStored) >= getPlanRank(resolvedPlan)) {
+          resolvedPlan = normStored;
+        }
+      } else {
+        const rawUser = localStorage.getItem('washek_user');
+        if (rawUser) {
+          const pu = JSON.parse(rawUser);
+          const puPlan = normalizePlan(pu?.subscription_plan || pu?.plan || pu?.tier || pu?.subscription_tier);
+          if (
+            puPlan !== 'free' &&
+            isActiveSubscriptionStatus(pu?.subscription_status, pu?.subscription_grace_until)
+          ) {
+            if (getPlanRank(puPlan) >= getPlanRank(resolvedPlan)) {
+              resolvedPlan = puPlan;
+            }
+          }
+        }
+      }
+      const receipt = getRedirectUpgradeReceipt();
+      if (receipt?.plan && getPlanRank(receipt.plan) > getPlanRank(resolvedPlan)) {
+        resolvedPlan = normalizePlan(receipt.plan);
+      }
+    }
+  } catch {
+    // ignore storage read error
+  }
+  return resolvedPlan;
+}
+
+function buildAiRequestHeaders({ authToken, refreshToken, userTz }) {
+  const headers = {
+    'Content-Type': 'application/json',
+    'x-timezone': userTz,
+  };
+  if (authToken) {
+    headers['Authorization'] = `Bearer ${authToken}`;
+  }
+  if (refreshToken) {
+    headers['x-washek-refresh-token'] = refreshToken;
+  }
+  try {
+    const srvTok = typeof localStorage !== 'undefined' ? localStorage.getItem('washek_srv_session') : '';
+    if (srvTok) headers['x-washek-server-session'] = srvTok;
+  } catch {
+    // ignore
+  }
+  return headers;
+}
+
+async function tryRecoverAiAuthAndEntitlement({ previousToken, resolvedPlanHint, userId, email, type }) {
+  try {
+    const refreshedSession = await resolveValidSupabaseSession(true).catch(() => null);
+    const nextToken =
+      refreshedSession?.access_token && !isJwtExpiredSoon(refreshedSession.access_token)
+        ? refreshedSession.access_token
+        : (() => {
+            try {
+              const tok = localStorage.getItem('washek_auth_token') || '';
+              return tok && !isJwtExpiredSoon(tok) ? tok : '';
+            } catch {
+              return '';
+            }
+          })();
+
+    let entitlementVerified = false;
+    if (resolvedPlanHint !== 'free' || getRedirectUpgradeReceipt()) {
+      const ent = await fetchServerEntitlement({
+        userId: userId || refreshedSession?.user?.id || '',
+        email: email || refreshedSession?.user?.email || '',
+      }).catch(() => null);
+      if (ent?.active && ent.plan && ent.plan !== 'free') {
+        entitlementVerified = true;
+      } else if (type !== 'kael') {
+        const synced = await syncStripeSubscription({
+          planKey: resolvedPlanHint !== 'free' ? resolvedPlanHint : '',
+        }).catch(() => null);
+        if (synced?.verified && synced.plan && synced.plan !== 'free') {
+          entitlementVerified = true;
+        }
+      }
+    }
+
+    const tokenChanged = Boolean(nextToken && nextToken !== previousToken);
+    if (!tokenChanged && !entitlementVerified) {
+      return null;
+    }
+
+    const latestRefresh =
+      refreshedSession?.refresh_token ||
+      (() => {
+        try {
+          return localStorage.getItem('washek_refresh_token') || '';
+        } catch {
+          return '';
+        }
+      })();
+
+    return {
+      authToken: nextToken || previousToken,
+      refreshToken: latestRefresh,
+    };
+  } catch {
+    return null;
+  }
 }
 
 async function streamAI({
@@ -3190,47 +3419,15 @@ async function streamAI({
 
   const {
     authToken,
+    refreshToken,
     currentUserId,
     currentUserEmail,
     currentUsed,
   } = await resolveFastAiSession({ plan });
 
   const userTz = getUserTimeZone();
-  const headers = {
-    'Content-Type': 'application/json',
-    'x-timezone': userTz,
-  };
-  if (authToken) {
-    headers['Authorization'] = `Bearer ${authToken}`;
-  }
-  try {
-    const srvTok = typeof localStorage !== 'undefined' ? localStorage.getItem('washek_srv_session') : '';
-    if (srvTok) headers['x-washek-server-session'] = srvTok;
-  } catch {
-    // ignore
-  }
-
-  let resolvedPlan = plan && plan !== 'free' ? plan : 'free';
-  try {
-    if (typeof localStorage !== 'undefined') {
-      const storedPlan = localStorage.getItem('washek_subscription_plan');
-      const storedStatus = localStorage.getItem('washek_subscription_status');
-      if (storedPlan && storedPlan !== 'free' && (!storedStatus || ['active', 'trialing', 'past_due'].includes(storedStatus.toLowerCase()))) {
-        resolvedPlan = storedPlan.toLowerCase();
-      } else if (resolvedPlan === 'free') {
-        const rawUser = localStorage.getItem('washek_user');
-        if (rawUser) {
-          const pu = JSON.parse(rawUser);
-          const puPlan = normalizePlan(pu?.subscription_plan || pu?.plan);
-          if (puPlan !== 'free' && isActiveSubscriptionStatus(pu?.subscription_status)) {
-            resolvedPlan = puPlan;
-          }
-        }
-      }
-    }
-  } catch {
-    // ignore
-  }
+  let headers = buildAiRequestHeaders({ authToken, refreshToken, userTz });
+  const resolvedPlan = resolveClientLocalPlanHint(plan);
 
   const getActiveAppLanguage = () => {
     try {
@@ -3290,16 +3487,29 @@ async function streamAI({
       signal: streamController.signal,
     });
 
-    if (res.status === 401 && headers['Authorization']) {
-      delete headers['Authorization'];
-      resetStallTimer();
-      res = await fetch('/api/ai-stream', {
-        method: 'POST',
-        credentials: 'include',
-        headers,
-        body: requestBody,
-        signal: streamController.signal,
+    if (res.status === 401 || (res.status === 403 && resolvedPlan !== 'free')) {
+      const recovered = await tryRecoverAiAuthAndEntitlement({
+        previousToken: authToken,
+        resolvedPlanHint: resolvedPlan,
+        userId: currentUserId,
+        email: currentUserEmail,
+        type,
       });
+      if (recovered?.authToken) {
+        headers = buildAiRequestHeaders({
+          authToken: recovered.authToken,
+          refreshToken: recovered.refreshToken || refreshToken,
+          userTz,
+        });
+        resetStallTimer();
+        res = await fetch('/api/ai-stream', {
+          method: 'POST',
+          credentials: 'include',
+          headers,
+          body: requestBody,
+          signal: streamController.signal,
+        });
+      }
     }
 
     if (res.status === 403) {
@@ -3484,6 +3694,7 @@ async function invokeAI({
 
   const {
     authToken,
+    refreshToken,
     currentUserId,
     currentUserEmail,
     currentUsed,
@@ -3491,43 +3702,9 @@ async function invokeAI({
 
   // Primary: Google Gemini Server Backend
   try {
-
     const userTz = getUserTimeZone();
-    const headers = {
-      'Content-Type': 'application/json',
-      'x-timezone': userTz,
-    };
-    if (authToken) {
-      headers['Authorization'] = `Bearer ${authToken}`;
-    }
-    try {
-      const srvTok = typeof localStorage !== 'undefined' ? localStorage.getItem('washek_srv_session') : '';
-      if (srvTok) headers['x-washek-server-session'] = srvTok;
-    } catch {
-      // ignore
-    }
-
-    let resolvedPlan = plan && plan !== 'free' ? plan : 'free';
-    try {
-      if (typeof localStorage !== 'undefined') {
-        const storedPlan = localStorage.getItem('washek_subscription_plan');
-        const storedStatus = localStorage.getItem('washek_subscription_status');
-        if (storedPlan && storedPlan !== 'free' && (!storedStatus || ['active', 'trialing', 'past_due'].includes(storedStatus.toLowerCase()))) {
-          resolvedPlan = storedPlan.toLowerCase();
-        } else if (resolvedPlan === 'free') {
-          const rawUser = localStorage.getItem('washek_user');
-          if (rawUser) {
-            const pu = JSON.parse(rawUser);
-            const puPlan = normalizePlan(pu?.subscription_plan || pu?.plan);
-            if (puPlan !== 'free' && isActiveSubscriptionStatus(pu?.subscription_status)) {
-              resolvedPlan = puPlan;
-            }
-          }
-        }
-      }
-    } catch {
-      // ignore
-    }
+    let headers = buildAiRequestHeaders({ authToken, refreshToken, userTz });
+    const resolvedPlan = resolveClientLocalPlanHint(plan);
 
     const activeAppLanguage = (() => {
       try {
@@ -3553,6 +3730,21 @@ async function invokeAI({
       return 'English';
     })();
 
+    const requestBody = JSON.stringify({
+      type,
+      prompt,
+      file_urls: normalizedFileUrls,
+      model: model || 'gemini-3.1-flash-lite',
+      schema: schema || response_json_schema || null,
+      response_json_schema: response_json_schema || schema || null,
+      plan: resolvedPlan,
+      timezone: userTz,
+      language: activeAppLanguage,
+      user_id: currentUserId,
+      email: currentUserEmail,
+      current_used: currentUsed,
+    });
+
     const invokeController = new AbortController();
     const invokeTimer = setTimeout(() => invokeController.abort(), 55000);
     let res;
@@ -3562,45 +3754,31 @@ async function invokeAI({
         credentials: 'include',
         headers,
         signal: invokeController.signal,
-        body: JSON.stringify({
-          type,
-          prompt,
-          file_urls: normalizedFileUrls,
-          model: model || 'gemini-3.1-flash-lite',
-          schema: schema || response_json_schema || null,
-          response_json_schema: response_json_schema || schema || null,
-          plan: resolvedPlan,
-          timezone: userTz,
-          language: activeAppLanguage,
-          user_id: currentUserId,
-          email: currentUserEmail,
-          current_used: currentUsed,
-        }),
+        body: requestBody,
       });
 
-      // If a stale or invalid token returned 401, retry once without Authorization header
-      if (res.status === 401 && headers['Authorization']) {
-        delete headers['Authorization'];
-        res = await fetch('/api/ai-generate', {
-          method: 'POST',
-          credentials: 'include',
-          headers,
-          signal: invokeController.signal,
-          body: JSON.stringify({
-            type,
-            prompt,
-            file_urls: normalizedFileUrls,
-            model: model || 'gemini-3.1-flash-lite',
-            schema: schema || response_json_schema || null,
-            response_json_schema: response_json_schema || schema || null,
-            plan: resolvedPlan,
-            timezone: userTz,
-            language: activeAppLanguage,
-            user_id: currentUserId,
-            email: currentUserEmail,
-            current_used: currentUsed,
-          }),
+      if (res.status === 401 || (res.status === 403 && resolvedPlan !== 'free')) {
+        const recovered = await tryRecoverAiAuthAndEntitlement({
+          previousToken: authToken,
+          resolvedPlanHint: resolvedPlan,
+          userId: currentUserId,
+          email: currentUserEmail,
+          type,
         });
+        if (recovered?.authToken) {
+          headers = buildAiRequestHeaders({
+            authToken: recovered.authToken,
+            refreshToken: recovered.refreshToken || refreshToken,
+            userTz,
+          });
+          res = await fetch('/api/ai-generate', {
+            method: 'POST',
+            credentials: 'include',
+            headers,
+            signal: invokeController.signal,
+            body: requestBody,
+          });
+        }
       }
     } finally {
       clearTimeout(invokeTimer);
@@ -3931,11 +4109,12 @@ export const supabaseApi = {
 
       let data = null;
       let directErr = null;
+      let activeSession = null;
       if (!user?._isLocalVault) {
-        const activeSession = await ensureSupabaseSessionReady();
-        if (activeSession?.user?.id) {
+        activeSession = await ensureSupabaseSessionReady();
+        if (activeSession?.user?.id && !activeSession?._sdkNotSynced) {
           let attemptPatch = { ...safePatch };
-          for (let attempt = 0; attempt < 6; attempt++) {
+          for (let attempt = 0; attempt < 24; attempt++) {
             const res = await supabase
               .from('profiles')
               .update(attemptPatch)
@@ -3962,6 +4141,7 @@ export const supabaseApi = {
         const synced = await callServerEntitySync('profiles', 'update', {
           id: user.id,
           payload: safePatch,
+          preferredToken: activeSession?.access_token || '',
         });
         if (synced?.data) {
           data = synced.data;
@@ -4041,7 +4221,7 @@ export const supabaseApi = {
 
         // 3. Fetch from Supabase with explicit user_id filter (or verified server fallback)
         let directFetched = false;
-        if (!user?._isLocalVault && activeSession?.user?.id) {
+        if (!user?._isLocalVault && activeSession?.user?.id && !activeSession?._sdkNotSynced) {
           try {
             let q = supabase.from('saved_meals').select('*');
             if (queryUserId) {
@@ -4058,7 +4238,10 @@ export const supabaseApi = {
         }
 
         if (!directFetched) {
-          const synced = await callServerEntitySync('saved_meals', 'list', { limit });
+          const synced = await callServerEntitySync('saved_meals', 'list', {
+            limit,
+            preferredToken: activeSession?.access_token || '',
+          });
           if (synced && Array.isArray(synced.data)) {
             remote = [...remote, ...synced.data];
           }
@@ -4152,7 +4335,7 @@ export const supabaseApi = {
         // 3. Sync to Supabase (with verified backend fallback)
         let directSaved = false;
         const clean = sanitizeForSupabase('saved_meals', row);
-        if (!user?._isLocalVault && activeSession?.user?.id) {
+        if (!user?._isLocalVault && activeSession?.user?.id && !activeSession?._sdkNotSynced) {
           try {
             const { error } = await supabase.from('saved_meals').insert(clean);
             if (!error) directSaved = true;
@@ -4161,7 +4344,15 @@ export const supabaseApi = {
           }
         }
         if (!directSaved) {
-          await callServerEntitySync('saved_meals', 'insert', { payload: clean });
+          const synced = await callServerEntitySync('saved_meals', 'insert', {
+            payload: clean,
+            preferredToken: activeSession?.access_token || '',
+          });
+          if (!synced?.success) {
+            const pendingRow = { ...row, _pendingRemoteSync: true };
+            setCachedSavedMeals([pendingRow, ...currentMeals.filter((m) => String(m.id) !== String(row.id))], userKey);
+            return pendingRow;
+          }
         }
 
         return row;
@@ -4218,7 +4409,7 @@ export const supabaseApi = {
         // 3. Sync to Supabase with user_id enforcement
         let directUpdated = false;
         const clean = sanitizeForSupabase('saved_meals', updatedRow);
-        if (!user?._isLocalVault && activeSession?.user?.id) {
+        if (!user?._isLocalVault && activeSession?.user?.id && !activeSession?._sdkNotSynced) {
           try {
             let q = supabase.from('saved_meals').update(clean).eq('id', id);
             if (queryUserId) {
@@ -4231,7 +4422,11 @@ export const supabaseApi = {
           }
         }
         if (!directUpdated) {
-          await callServerEntitySync('saved_meals', 'update', { id, payload: clean });
+          await callServerEntitySync('saved_meals', 'update', {
+            id,
+            payload: clean,
+            preferredToken: activeSession?.access_token || '',
+          });
         }
 
         return updatedRow;
@@ -4266,7 +4461,7 @@ export const supabaseApi = {
 
         // 3. Delete from Supabase with user_id enforcement (and server sync fallback)
         let directDeleted = false;
-        if (!user?._isLocalVault && activeSession?.user?.id) {
+        if (!user?._isLocalVault && activeSession?.user?.id && !activeSession?._sdkNotSynced) {
           try {
             let q = supabase.from('saved_meals').delete().eq('id', id);
             if (queryUserId) {
@@ -4279,7 +4474,10 @@ export const supabaseApi = {
           }
         }
         if (!directDeleted) {
-          await callServerEntitySync('saved_meals', 'delete', { id });
+          await callServerEntitySync('saved_meals', 'delete', {
+            id,
+            preferredToken: activeSession?.access_token || '',
+          });
         }
 
         return true;
@@ -4368,15 +4566,22 @@ export const supabaseApi = {
         // Sync to Firestore in background
         syncToFirestore('kael_messages', row, 'set').catch(() => {});
 
-        // Attempt Supabase upsert if a valid Supabase auth session exists
+        // Attempt Supabase upsert if a valid Supabase auth session exists (or verified backend fallback)
+        let directSaved = false;
+        let activeSession = null;
+        let user = null;
         try {
-          const { data: sessionData } = await supabase.auth.getSession();
-          const authUid = ensureValidUuid(sessionData?.session?.user?.id) || validUserId;
-          if (sessionData?.session?.user && authUid) {
-            const dbRow = sanitizeForSupabase('kael_messages', {
-              ...row,
-              user_id: authUid,
-            });
+          user = await requireUser().catch(() => null);
+          if (!user?._isLocalVault) {
+            activeSession = await ensureSupabaseSessionReady();
+          }
+          const authUid = ensureValidUuid(activeSession?.user?.id) || validUserId;
+          const dbRow = sanitizeForSupabase('kael_messages', {
+            ...row,
+            ...(authUid ? { user_id: authUid } : {}),
+          });
+
+          if (!user?._isLocalVault && activeSession?.user?.id && !activeSession?._sdkNotSynced && authUid) {
             const { data, error } = await supabase
               .from('kael_messages')
               .upsert(dbRow, { onConflict: 'id' })
@@ -4384,26 +4589,42 @@ export const supabaseApi = {
               .maybeSingle();
 
             if (!error && data) {
+              directSaved = true;
               return { ...data, _synced: true };
+            }
+          }
+
+          if (!directSaved) {
+            const synced = await callServerEntitySync('kael_messages', 'insert', {
+              payload: dbRow,
+              preferredToken: activeSession?.access_token || '',
+            });
+            if (synced?.success && synced?.data) {
+              return { ...row, ...synced.data, _synced: true };
             }
           }
         } catch (_dbErr) {
           // If RLS policy or network blocks insert, locally cached row is returned
         }
 
-        return { ...row, _synced: false };
+        return { ...row, _synced: false, _pendingRemoteSync: true };
       },
 
       async filter(filters = {}, sort = 'created_at', limit = 1000) {
         let dbMessages = [];
         let validUserId = null;
+        let user = null;
+        let activeSession = null;
+        let directFetched = false;
 
         try {
-          const user = await requireUser();
+          user = await requireUser();
           validUserId = ensureValidUuid(user.id);
-          const { data: sessionData } = await supabase.auth.getSession();
-          const authUid = ensureValidUuid(sessionData?.session?.user?.id) || validUserId;
-          if (sessionData?.session?.user && authUid) {
+          if (!user?._isLocalVault) {
+            activeSession = await ensureSupabaseSessionReady();
+          }
+          const authUid = ensureValidUuid(activeSession?.user?.id) || validUserId;
+          if (!user?._isLocalVault && activeSession?.user?.id && !activeSession?._sdkNotSynced && authUid) {
             const rawColumn = sort.replace(/^-/, '');
             const column = ORDER_ALIASES[rawColumn] || rawColumn;
             const ascending = !sort.startsWith('-');
@@ -4413,11 +4634,34 @@ export const supabaseApi = {
 
             const { data, error } = await q;
             if (!error && Array.isArray(data)) {
+              directFetched = true;
               dbMessages = data.map((m) => ({ ...m, _synced: true }));
             }
           }
         } catch (_err) {
-          // Ignore remote query errors and fallback to local cache
+          // Ignore remote query errors and fallback to server sync or local cache
+        }
+
+        if (!directFetched) {
+          try {
+            const synced = await callServerEntitySync('kael_messages', 'list', {
+              limit,
+              preferredToken: activeSession?.access_token || '',
+            });
+            if (synced?.success && Array.isArray(synced.data)) {
+              dbMessages = synced.data
+                .filter((item) => {
+                  for (const [key, value] of Object.entries(filters || {})) {
+                    if (value === undefined || value === null) continue;
+                    if (item[key] !== value) return false;
+                  }
+                  return true;
+                })
+                .map((m) => ({ ...m, _synced: true }));
+            }
+          } catch {
+            // fallback to local cache below
+          }
         }
 
         // Fetch from Firestore
@@ -4506,14 +4750,16 @@ export const supabaseApi = {
       async deleteChat(chatId) {
         if (!chatId || typeof chatId !== 'string') return true;
         let validUserId = null;
+        let user = null;
         try {
-          const user = await requireUser();
+          user = await requireUser();
           validUserId = ensureValidUuid(user.id);
         } catch (_userErr) {
           // Guest session
         }
 
         // Clean all localStorage keys containing messages
+        const matchingIds = [];
         try {
           const keysToClean = new Set([
             `washek_kael_messages_${validUserId || 'guest'}`,
@@ -4535,7 +4781,9 @@ export const supabaseApi = {
               const existing = JSON.parse(localStorage.getItem(storageKey) || '[]');
               const filtered = existing.filter((m) => {
                 const mChat = m.created_by || 'chat_initial';
-                return chatId === 'chat_initial' ? (mChat !== 'chat_initial' && mChat !== null) : mChat !== chatId;
+                const matches = chatId === 'chat_initial' ? (mChat === 'chat_initial' || mChat === null) : mChat === chatId;
+                if (matches && m?.id) matchingIds.push(m.id);
+                return !matches;
               });
               localStorage.setItem(storageKey, JSON.stringify(filtered));
             } catch (_err) {
@@ -4547,22 +4795,37 @@ export const supabaseApi = {
         }
 
         try {
-          const { data: sessionData } = await supabase.auth.getSession();
-          const authUid = ensureValidUuid(sessionData?.session?.user?.id) || validUserId;
-          if (sessionData?.session?.user && authUid) {
+          const activeSession = user?._isLocalVault ? null : await ensureSupabaseSessionReady();
+          const authUid = ensureValidUuid(activeSession?.user?.id) || validUserId;
+          let directDeleted = false;
+          if (!user?._isLocalVault && activeSession?.user && !activeSession?._sdkNotSynced && authUid) {
             if (chatId === 'chat_initial') {
-              await supabase
+              const { error } = await supabase
                 .from('kael_messages')
                 .delete()
                 .eq('user_id', authUid)
                 .or('created_by.eq.chat_initial,created_by.is.null');
+              if (!error) directDeleted = true;
             } else {
-              await supabase
+              const { error } = await supabase
                 .from('kael_messages')
                 .delete()
                 .eq('user_id', authUid)
                 .eq('created_by', chatId);
+              if (!error) directDeleted = true;
             }
+          }
+          if (!directDeleted && matchingIds.length > 0) {
+            await Promise.all(
+              Array.from(new Set(matchingIds))
+                .slice(0, 100)
+                .map((mid) =>
+                  callServerEntitySync('kael_messages', 'delete', {
+                    id: mid,
+                    preferredToken: activeSession?.access_token || '',
+                  }).catch(() => null)
+                )
+            );
           }
         } catch (_dbErr) {
           // Ignore remote delete errors
@@ -4574,14 +4837,26 @@ export const supabaseApi = {
       async deleteDuplicateIds(ids = []) {
         if (!Array.isArray(ids) || ids.length === 0) return true;
         try {
-          const { data: sessionData } = await supabase.auth.getSession();
-          const authUid = ensureValidUuid(sessionData?.session?.user?.id);
-          if (sessionData?.session?.user && authUid) {
-            await supabase
+          const activeSession = await ensureSupabaseSessionReady();
+          const authUid = ensureValidUuid(activeSession?.user?.id);
+          let directDeleted = false;
+          if (activeSession?.user && !activeSession?._sdkNotSynced && authUid) {
+            const { error } = await supabase
               .from('kael_messages')
               .delete()
               .eq('user_id', authUid)
               .in('id', ids.slice(0, 100));
+            if (!error) directDeleted = true;
+          }
+          if (!directDeleted) {
+            await Promise.all(
+              ids.slice(0, 100).map((mid) =>
+                callServerEntitySync('kael_messages', 'delete', {
+                  id: mid,
+                  preferredToken: activeSession?.access_token || '',
+                }).catch(() => null)
+              )
+            );
           }
         } catch (_dbErr) {
           // Ignore duplicate prune error
@@ -4610,6 +4885,140 @@ export const supabaseApi = {
     send: sendEmail,
   },
 };
+
+let inFlightEntityFlushPromise = null;
+
+export async function flushPendingEntitySync() {
+  if (typeof localStorage === 'undefined') return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+  if (inFlightEntityFlushPromise) return inFlightEntityFlushPromise;
+
+  inFlightEntityFlushPromise = (async () => {
+    let validUserId = null;
+    try {
+      const u = await requireUser();
+      validUserId = ensureValidUuid(u?.id);
+    } catch {
+      return;
+    }
+
+    const tablesToSync = [
+      'workout_programs',
+      'workout_logs',
+      'nutrition_entries',
+      'movement_baselines',
+      'saved_meals',
+      'progress_photos',
+    ];
+    const seen = new Set();
+    const pendingItems = [];
+
+    for (const table of tablesToSync) {
+      const records = getLocalEntityRecords(table, validUserId);
+      for (const rec of records) {
+        if (rec?.id && rec._pendingRemoteSync === true && !seen.has(`${table}:${rec.id}`)) {
+          seen.add(`${table}:${rec.id}`);
+          pendingItems.push({ table, record: rec });
+        }
+      }
+    }
+
+    // Check active program fallback cache in case it never synced remotely or used a non-UUID wp- id
+    try {
+      const rawActive = localStorage.getItem('washek_active_program');
+      if (rawActive) {
+        const activeProg = JSON.parse(rawActive);
+        if (activeProg?.id) {
+          const isLegacyWpId = String(activeProg.id).startsWith('wp-');
+          if ((activeProg._pendingRemoteSync === true || isLegacyWpId) && !seen.has(`workout_programs:${activeProg.id}`)) {
+            seen.add(`workout_programs:${activeProg.id}`);
+            pendingItems.push({ table: 'workout_programs', record: activeProg, fromActiveProg: true });
+          }
+        }
+      }
+    } catch {
+      // ignore active program cache parse note
+    }
+
+    if (pendingItems.length === 0) return;
+
+    const activeSession = await ensureSupabaseSessionReady().catch(() => null);
+    const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+    for (const { table, record, fromActiveProg } of pendingItems.slice(0, 25)) {
+      try {
+        const targetId =
+          uuidRegex.test(String(record.id))
+            ? String(record.id)
+            : typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+              ? crypto.randomUUID()
+              : ensureValidUuid(String(record.id));
+        const cleanPayload = sanitizeForSupabase(table, {
+          ...record,
+          id: targetId,
+          user_id: activeSession?.user?.id || validUserId || record.user_id,
+        });
+
+        let syncedRow = null;
+        if (activeSession?.user?.id && !activeSession?._sdkNotSynced) {
+          try {
+            const { data, error } = await supabase
+              .from(table)
+              .upsert(cleanPayload, { onConflict: 'id' })
+              .select()
+              .maybeSingle();
+            if (!error && data) syncedRow = data;
+          } catch {
+            // fallback to server sync below
+          }
+        }
+
+        if (!syncedRow && SERVER_SYNC_TABLES.has(table)) {
+          const synced = await callServerEntitySync(table, 'insert', {
+            payload: cleanPayload,
+            preferredToken: activeSession?.access_token || '',
+          });
+          if (synced?.success && synced?.data) {
+            syncedRow = synced.data;
+          }
+        }
+
+        if (syncedRow) {
+          const cleanedMerged = { ...record, ...syncedRow };
+          delete cleanedMerged._pendingRemoteSync;
+          delete cleanedMerged._remoteSyncError;
+          delete cleanedMerged._remoteSyncCode;
+          if (String(record.id) !== String(cleanedMerged.id)) {
+            removeLocalEntityRecord(table, validUserId, record.id);
+          }
+          if (table === 'progress_photos') {
+            await storePhotoRecord(cleanedMerged);
+          }
+          saveLocalEntityRecord(table, validUserId, cleanedMerged);
+          if (fromActiveProg) {
+            try {
+              localStorage.setItem('washek_active_program', JSON.stringify(cleanedMerged));
+            } catch {
+              // ignore
+            }
+          }
+        }
+      } catch {
+        // retry on next recovery/logout
+      }
+    }
+  })().finally(() => {
+    inFlightEntityFlushPromise = null;
+  });
+
+  return inFlightEntityFlushPromise;
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('washek_session_recovered', () => {
+    flushPendingEntitySync().catch(() => {});
+  });
+}
 
 export {
   requireUser,

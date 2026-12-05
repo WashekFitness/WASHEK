@@ -78,7 +78,11 @@ import {
 } from '@/lib/supabaseApi';
 
 import { useAuth } from '@/lib/AuthContext';
-import { fetchServerEntitlement, syncStripeSubscription } from '@/lib/stripeCheckout';
+import {
+  fetchServerEntitlement,
+  resolveValidSupabaseSession,
+  syncStripeSubscription,
+} from '@/lib/stripeCheckout';
 
 import {
   applySubscriptionUpgrade,
@@ -2068,6 +2072,7 @@ insights must contain personalized coaching analysis.
               subscription_tier: verifiedPlan,
               subscription_cancelled_at: null,
             }));
+            await resolveValidSupabaseSession(true).catch(() => null);
             rawResult = await supabaseApi.ai.invoke({
               type: 'progress_photo',
               prompt,

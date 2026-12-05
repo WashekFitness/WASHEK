@@ -318,6 +318,8 @@ export async function fetchKaelAppContext({ user, settings, timeZone, queryHint 
   const canNutritionInsights = canAccess(effectiveUser || plan, 'nutrition_insights');
   const canLiveAdj = canAccess(effectiveUser || plan, 'live_workout_adjustments');
   const canFormAnalysis = canAccess(effectiveUser || plan, 'form_analysis');
+  const canProgressGraph = canAccess(effectiveUser || plan, 'progress_graph');
+  const canDeepRecovery = canAccess(effectiveUser || plan, 'deep_recovery_insights');
 
   const cachedPrograms = getCachedProgramsList(userKey);
   const cachedActiveProg = getCachedActiveProgram(userKey);
@@ -517,6 +519,8 @@ export async function fetchKaelAppContext({ user, settings, timeZone, queryHint 
       canBodyAnalysis ? 'AI Body Analysis' : null,
       canLiveAdj ? 'Live In-Workout AI Exercise Adjustments' : null,
       canFormAnalysis ? 'Form Lab Video Analysis' : null,
+      canProgressGraph ? 'Progress Graph Trajectory' : null,
+      canDeepRecovery ? 'Deep Recovery & Deload Protocols' : null,
     ]
       .filter(Boolean)
       .join(', ')}`
@@ -697,7 +701,7 @@ export async function fetchKaelAppContext({ user, settings, timeZone, queryHint 
     if (!canNutritionInsights) lockedItems.push('AI weekly nutrition insights & optimization reports (requires Performance)');
     if (!canLiveAdj) lockedItems.push('Live in-workout real-time exercise adjustments (requires Elite)');
     if (!canFormAnalysis) lockedItems.push('Form Lab video technique analysis & opening/navigating to /formlab (requires Elite)');
-    if (plan !== 'elite') lockedItems.push('Progress Graph predictive trajectory & Elite deep recovery/insider coaching secrets (requires Elite)');
+    if (!canProgressGraph || !canDeepRecovery) lockedItems.push('Progress Graph predictive trajectory & Elite deep recovery/insider coaching secrets (requires Elite)');
 
     lines.push(
       `HARD ENFORCEMENT RULE: Do NOT perform, simulate, or navigate to ANY locked feature for this ${plan.toUpperCase()} user.`

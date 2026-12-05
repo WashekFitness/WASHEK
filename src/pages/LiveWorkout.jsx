@@ -11,7 +11,7 @@ import {
   normalizePlan,
   resolveEffectivePlan,
 } from '@/lib/subscription';
-import { fetchServerEntitlement } from '@/lib/stripeCheckout';
+import { fetchServerEntitlement, resolveValidSupabaseSession } from '@/lib/stripeCheckout';
 import {
   applyPostWorkoutAdaptation,
   applyLivePerformanceAdaptation,
@@ -779,6 +779,7 @@ Return ONLY JSON:
               timestamp: ent.timestamp,
               syncServer: false,
             });
+            await resolveValidSupabaseSession(true).catch(() => null);
             result = await supabaseApi.ai.invoke({
               ...adjustmentPayload,
               plan: ent.plan,

@@ -33,7 +33,11 @@ import {
 } from 'lucide-react';
 
 import { useAuth } from '@/lib/AuthContext';
-import { fetchServerEntitlement, syncStripeSubscription } from '@/lib/stripeCheckout';
+import {
+  fetchServerEntitlement,
+  resolveValidSupabaseSession,
+  syncStripeSubscription,
+} from '@/lib/stripeCheckout';
 import VideoInput from '@/components/formlab/VideoInput';
 
 import AnalysisResults from '@/components/formlab/AnalysisResults';
@@ -1700,6 +1704,7 @@ export default function FormLab() {
               timestamp: verifiedTs,
               syncServer: false,
             });
+            await resolveValidSupabaseSession(true).catch(() => null);
             rawResult = await supabaseApi.ai.invoke({
               prompt,
               file_urls: uploadedFrames.map(frame => frame.url),

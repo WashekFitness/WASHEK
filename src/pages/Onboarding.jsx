@@ -782,11 +782,18 @@ export default function Onboarding() {
 
       // Deactivate any existing active programs for this user
       try {
-        await supabase
-          .from('workout_programs')
-          .update({ status: 'completed' })
-          .eq('user_id', validUserId)
-          .eq('status', 'active');
+        const existingActive = await supabaseApi.entities.WorkoutProgram.filter(
+          { status: 'active' },
+          '-created_at',
+          10
+        );
+        if (Array.isArray(existingActive) && existingActive.length > 0) {
+          await Promise.allSettled(
+            existingActive
+              .filter((p) => p?.id)
+              .map((p) => supabaseApi.entities.WorkoutProgram.update(p.id, { status: 'completed' }))
+          );
+        }
       } catch (deactErr) {
         console.debug('[Onboarding] Prior program deactivation note:', deactErr);
       }
@@ -849,9 +856,20 @@ export default function Onboarding() {
         status: 'active',
       };
 
+      const makeFallbackUuid = () =>
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+              const r = (Math.random() * 16) | 0;
+              return (c === 'x' ? r : (r & 0x3) | 0x8).toString(16);
+            });
+
       let savedProgram = null;
       try {
-        savedProgram = await supabaseApi.entities.WorkoutProgram.create(programPayload);
+        savedProgram = await supabaseApi.entities.WorkoutProgram.create({
+          id: makeFallbackUuid(),
+          ...programPayload,
+        });
       } catch (entityErr) {
         console.warn('[ONBOARDING] entity create fallback:', entityErr);
         try {
@@ -860,7 +878,7 @@ export default function Onboarding() {
             error: programError,
           } = await supabase
             .from('workout_programs')
-            .insert(programPayload)
+            .insert({ id: makeFallbackUuid(), ...programPayload })
             .select()
             .single();
 
@@ -869,8 +887,9 @@ export default function Onboarding() {
         } catch (insertErr) {
           console.warn('[ONBOARDING] direct insert fallback:', insertErr);
           savedProgram = {
-            id: 'wp-' + Date.now(),
+            id: makeFallbackUuid(),
             created_at: nowIso,
+            _pendingRemoteSync: true,
             ...programPayload,
           };
         }
@@ -878,8 +897,9 @@ export default function Onboarding() {
 
       if (!savedProgram) {
         savedProgram = {
-          id: 'wp-' + Date.now(),
+          id: makeFallbackUuid(),
           created_at: nowIso,
+          _pendingRemoteSync: true,
           ...programPayload,
         };
       }
@@ -925,20 +945,23 @@ export default function Onboarding() {
         id: validUserId,
         email: athleteEmail,
       });
-      supabaseApi.auth
-        .updateMe({
-          ...profileData,
-          training_days: resolvedWorkoutDays,
-          session_minutes: effectiveSessionMinutes,
-          active_program_id: savedProgram.id,
-          last_program_generated_at: nowIso,
-          calorie_target: personalizedNutrition.calories,
-          protein_target: personalizedNutrition.protein,
-          carbs_target: personalizedNutrition.carbs,
-          fat_target: personalizedNutrition.fat,
-          onboarded: true,
-        })
-        .catch(() => {});
+      await Promise.race([
+        supabaseApi.auth
+          .updateMe({
+            ...profileData,
+            training_days: resolvedWorkoutDays,
+            session_minutes: effectiveSessionMinutes,
+            active_program_id: savedProgram.id,
+            last_program_generated_at: nowIso,
+            calorie_target: personalizedNutrition.calories,
+            protein_target: personalizedNutrition.protein,
+            carbs_target: personalizedNutrition.carbs,
+            fat_target: personalizedNutrition.fat,
+            onboarded: true,
+          })
+          .catch(() => {}),
+        new Promise((resolve) => setTimeout(resolve, 1500)),
+      ]);
 
       // Sync active program to localStorage for instant hydration on dashboard and profile
       try {
@@ -997,6 +1020,9 @@ export default function Onboarding() {
       void Promise.allSettled([
         queryClientInstance.invalidateQueries({ queryKey: ['active_program'] }),
         queryClientInstance.invalidateQueries({ queryKey: ['programs'] }),
+        queryClientInstance.invalidateQueries({ queryKey: ['progress-programs'] }),
+        queryClientInstance.invalidateQueries({ queryKey: ['logs'] }),
+        queryClientInstance.invalidateQueries({ queryKey: ['nutrition'] }),
         queryClientInstance.invalidateQueries({ queryKey: ['workout-program-cooldown'] }),
         queryClientInstance.invalidateQueries({ queryKey: ['user_profile'] }),
         queryClientInstance.invalidateQueries({ queryKey: ['profile'] }),

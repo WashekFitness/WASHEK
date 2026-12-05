@@ -114,6 +114,9 @@ export async function refreshSupabaseSessionLocked(explicitRefreshToken = '') {
   return await inFlightRefreshPromise;
 }
 
+let inFlightSyncPromise = null;
+let inFlightSyncToken = '';
+
 /**
  * Persists Supabase session tokens and synchronizes the client SDK without risking lock deadlocks.
  */
@@ -142,22 +145,36 @@ export async function syncClientSessionSafely(session, timeoutMs = 4000) {
     return { ...session, _sdkNotSynced: true };
   }
 
-  try {
-    const result = await Promise.race([
-      supabase.auth.setSession({
-        access_token: session.access_token,
-        refresh_token: refreshTok,
-      }),
-      new Promise((resolve) =>
-        setTimeout(() => resolve({ data: { session }, error: null, timedOut: true }), timeoutMs)
-      ),
-    ]);
-    if (result?.timedOut || result?.error || !result?.data?.session?.access_token) {
-      return { ...session, _sdkNotSynced: true };
-    }
-    return result.data.session;
-  } catch {
-    return { ...session, _sdkNotSynced: true };
+  if (inFlightSyncPromise && inFlightSyncToken === session.access_token) {
+    return await inFlightSyncPromise;
   }
+
+  inFlightSyncToken = session.access_token;
+  inFlightSyncPromise = (async () => {
+    try {
+      const result = await Promise.race([
+        supabase.auth.setSession({
+          access_token: session.access_token,
+          refresh_token: refreshTok,
+        }),
+        new Promise((resolve) =>
+          setTimeout(() => resolve({ data: { session }, error: null, timedOut: true }), timeoutMs)
+        ),
+      ]);
+      if (result?.timedOut || result?.error || !result?.data?.session?.access_token) {
+        return { ...session, _sdkNotSynced: true };
+      }
+      return result.data.session;
+    } catch {
+      return { ...session, _sdkNotSynced: true };
+    } finally {
+      if (inFlightSyncToken === session.access_token) {
+        inFlightSyncPromise = null;
+        inFlightSyncToken = '';
+      }
+    }
+  })();
+
+  return await inFlightSyncPromise;
 }
 

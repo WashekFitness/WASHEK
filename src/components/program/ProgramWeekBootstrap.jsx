@@ -56,36 +56,47 @@ export default function ProgramWeekBootstrap() {
          * Find the user's active program directly by user ID.
          */
 
-        const {
-          data: programs,
-          error,
-        } =
-          await supabase
-            .from('workout_programs')
-            .select('*')
-            .eq(
-              'user_id',
-              user.id
-            )
-            .eq(
-              'status',
-              'active'
-            )
-            .order(
-              'created_at',
-              {
-                ascending:
-                  false,
-              }
-            )
-            .limit(1);
+        let program = null;
+        try {
+          const {
+            data: programs,
+            error,
+          } =
+            await supabase
+              .from('workout_programs')
+              .select('*')
+              .eq(
+                'user_id',
+                user.id
+              )
+              .eq(
+                'status',
+                'active'
+              )
+              .order(
+                'created_at',
+                {
+                  ascending:
+                    false,
+                }
+              )
+              .limit(1);
 
-        if (error) {
-          throw error;
+          if (!error && Array.isArray(programs) && programs[0]) {
+            program = programs[0];
+          }
+        } catch {
+          // fallback below
         }
 
-        const program =
-          programs?.[0];
+        if (!program) {
+          const fallbackPrograms = await supabaseApi.entities.WorkoutProgram.filter(
+            { status: 'active' },
+            '-created_at',
+            1
+          ).catch(() => []);
+          program = fallbackPrograms?.[0] || null;
+        }
 
         if (
           !program

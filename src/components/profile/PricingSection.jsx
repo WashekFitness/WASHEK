@@ -26,6 +26,7 @@ import {
   clearRecentUpgradeGrace,
   getRedirectUpgradeReceipt,
   clearRedirectUpgradeReceipt,
+  isActiveSubscriptionStatus,
 } from '@/lib/subscription';
 import {
   STRIPE_TIERS,
@@ -151,10 +152,8 @@ function normalizePlan(value) {
     : 'free';
 }
 
-function isActiveStatus(status) {
-  return ACTIVE_STATUSES.includes(
-    String(status || '').toLowerCase()
-  );
+function isActiveStatus(status, graceUntil = undefined) {
+  return isActiveSubscriptionStatus(status, graceUntil);
 }
 
 export default function PricingSection({ onPlanChange, currentPlanProp }) {
@@ -178,7 +177,8 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
   const [currentPlan, setCurrentPlan] = useState(() => {
     try {
       const storedStatus = String(localStorage.getItem('washek_subscription_status') || '').toLowerCase().trim();
-      const isActive = isActiveStatus(storedStatus);
+      const storedGrace = localStorage.getItem('washek_subscription_grace_until') || null;
+      const isActive = isActiveStatus(storedStatus, storedGrace);
       if (!isActive) {
         return 'free';
       }
@@ -190,7 +190,7 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
       const userObj = JSON.parse(localStorage.getItem('washek_user') || '{}');
       const userStatus = String(userObj?.subscription_status || '').toLowerCase().trim();
       if (
-        isActiveStatus(userStatus) &&
+        isActiveStatus(userStatus, userObj?.subscription_grace_until) &&
         userObj?.subscription_plan &&
         userObj.subscription_plan !== 'free'
       ) {
@@ -236,10 +236,17 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
 
   useEffect(() => {
     if (!hasLoadedOnceRef.current && currentPlanProp) {
-      const safe = normalizePlan(currentPlanProp);
-      setCurrentPlan(safe);
+      try {
+        const storedStatus = String(localStorage.getItem('washek_subscription_status') || '').toLowerCase().trim();
+        const storedGrace = localStorage.getItem('washek_subscription_grace_until') || null;
+        const uStatus = String(user?.subscription_status || storedStatus || '').toLowerCase().trim();
+        const uGrace = user?.subscription_grace_until ?? storedGrace;
+        setCurrentPlan(isActiveStatus(uStatus, uGrace) ? normalizePlan(currentPlanProp) : 'free');
+      } catch {
+        setCurrentPlan('free');
+      }
     }
-  }, [currentPlanProp]);
+  }, [currentPlanProp, user?.subscription_status, user?.subscription_grace_until]);
 
   const [subscription, setSubscription] = useState(null);
   const [error, setError] = useState('');
@@ -315,8 +322,15 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
           return '';
         }
       })();
+      const storedGraceRaw = (() => {
+        try {
+          return localStorage.getItem('washek_subscription_grace_until') || null;
+        } catch {
+          return null;
+        }
+      })();
       const isLocallyInactive =
-        !isActiveStatus(storedStatusRaw);
+        !isActiveStatus(storedStatusRaw, storedGraceRaw);
 
       const localPlanRaw = (() => {
         if (isLocallyInactive) return null;
@@ -332,6 +346,7 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
       let hasRemoteProfile = false;
       let profilePlan = 'free';
       let profileStatus = '';
+      let profileGraceUntil = null;
       let profileSubId = null;
       let profilePriceId = null;
       let profileCancelledAt = null;
@@ -369,7 +384,7 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
           if (authUid && !isNonJwtToken(sessionToken)) {
             const { data: profile, error: profErr } = await supabase
               .from('profiles')
-              .select('subscription_plan, subscription_status, stripe_subscription_id, stripe_price_id, subscription_cancelled_at')
+              .select('subscription_plan, subscription_status, subscription_grace_until, stripe_subscription_id, stripe_price_id, subscription_cancelled_at')
               .eq('id', authUid)
               .maybeSingle();
 
@@ -408,6 +423,7 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
           hasRemoteProfile = true;
           profilePlan = normalizePlan(dbProf.subscription_plan);
           profileStatus = String(dbProf.subscription_status || '').toLowerCase().trim();
+          profileGraceUntil = dbProf.subscription_grace_until || null;
           profileSubId = dbProf.stripe_subscription_id || null;
           profilePriceId = dbProf.stripe_price_id || null;
           profileCancelledAt = dbProf.subscription_cancelled_at || null;
@@ -423,7 +439,7 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
         try {
           const u = JSON.parse(localStorage.getItem('washek_user') || '{}');
           const uStatus = String(u?.subscription_status || '').toLowerCase().trim();
-          if (isActiveStatus(uStatus) && u?.subscription_plan) {
+          if (isActiveStatus(uStatus, u?.subscription_grace_until) && u?.subscription_plan) {
             userObjPlan = normalizePlan(u.subscription_plan);
             userObjStatus = uStatus;
           }
@@ -437,6 +453,7 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
           ? {
               subscription_plan: profilePlan,
               subscription_status: profileStatus,
+              subscription_grace_until: profileGraceUntil,
               subscription_cancelled_at: profileCancelledAt,
             }
           : null
@@ -445,7 +462,7 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
       let resolvedPlan = 'free';
       let resolvedStatus = 'inactive';
 
-      const dbActive = hasRemoteProfile && profilePlan !== 'free' && isActiveStatus(profileStatus);
+      const dbActive = hasRemoteProfile && profilePlan !== 'free' && isActiveStatus(profileStatus, profileGraceUntil);
 
       if (!redirectReceipt || (TIER_LEVELS[normalizePlan(redirectReceipt.plan)] || 0) < TIER_LEVELS.elite) {
         try {

@@ -2493,7 +2493,6 @@ async function syncStripeEntitlementViaSupabaseEdge(params: {
       if (fnRes.ok && data?.downgraded) {
         const ts = Date.now();
         edgeStripeSyncCache.set(cacheKey, { plan: 'free', status: status || 'canceled', timestamp: ts, checkedAt: ts, downgraded: true });
-        clearCheckoutEntitlementsForUser(userId || null, cleanEmail || null);
         return { active: false, plan: 'free', status: status || 'canceled', timestamp: ts, downgraded: true };
       }
       if (fnRes.ok && data?.verified && plan !== 'free' && SERVER_ACTIVE_SUBSCRIPTION_STATUSES.has(status)) {
@@ -2561,7 +2560,7 @@ async function syncStripeEntitlementByEmail(
 
   try {
     const customersRes = await stripeApiRequest(
-      `customers?email=${encodeURIComponent(cleanEmail)}&limit=3`,
+      `customers?email=${encodeURIComponent(cleanEmail)}&limit=10`,
       cfg.secretKey
     );
     const customers = Array.isArray(customersRes?.data) ? customersRes.data : [];
@@ -2701,6 +2700,7 @@ async function resolveAuthProfileEntitlement(params: {
           : redirectRec?.status || 'active')
       : String(profileRow?.subscription_status || 'inactive').toLowerCase().trim() || 'inactive';
 
+  let edgeDowngraded = false;
   if (params.accessToken) {
     const syncedEdge = await syncStripeEntitlementViaSupabaseEdge({
       rawToken: params.accessToken,
@@ -2709,8 +2709,7 @@ async function resolveAuthProfileEntitlement(params: {
       cancelledAtIso: profileRow?.subscription_cancelled_at || null,
     });
     if (syncedEdge?.downgraded) {
-      effectivePlan = 'free';
-      effectiveStatus = syncedEdge.status || 'canceled';
+      edgeDowngraded = true;
     } else if (
       syncedEdge?.active &&
       syncedEdge.plan !== 'free' &&
@@ -2722,14 +2721,28 @@ async function resolveAuthProfileEntitlement(params: {
     }
   }
 
-  if (cleanEmail && effectiveStatus !== 'canceled') {
+  const shouldCheckEmailStripe =
+    Boolean(cleanEmail) &&
+    (edgeDowngraded || effectiveStatus !== 'canceled');
+
+  if (shouldCheckEmailStripe) {
     const syncedStripe = await syncStripeEntitlementByEmail(
       cleanEmail,
       profileRow?.subscription_cancelled_at || null
     );
-    if (syncedStripe?.customerFound && !syncedStripe.active && effectivePlan !== 'free') {
+    if (syncedStripe?.active && syncedStripe.plan !== 'free') {
+      edgeDowngraded = false;
+      if (hasRequiredServerPlan(syncedStripe.plan, effectivePlan) && syncedStripe.plan !== effectivePlan) {
+        effectivePlan = syncedStripe.plan;
+        effectiveStatus = syncedStripe.status || 'active';
+      }
+      if (!SERVER_ACTIVE_SUBSCRIPTION_STATUSES.has(effectiveStatus)) {
+        effectiveStatus = syncedStripe.status || 'active';
+      }
+    } else if (syncedStripe?.customerFound && !syncedStripe.active && effectivePlan !== 'free') {
       effectivePlan = 'free';
       effectiveStatus = syncedStripe.status || 'canceled';
+      clearCheckoutEntitlementsForUser(profileRow?.id || cleanUid || null, cleanEmail || null);
       const targetUid = profileRow?.id || (isValidUUID(cleanUid) ? cleanUid : '');
       if (adminDb && targetUid) {
         updateProfileSubscriptionSafely(adminDb, targetUid, {
@@ -2742,15 +2755,15 @@ async function resolveAuthProfileEntitlement(params: {
           stripe_subscription_id: null,
         }).catch(() => {});
       }
-    } else if (
-      syncedStripe?.active &&
-      syncedStripe.plan !== 'free' &&
-      hasRequiredServerPlan(syncedStripe.plan, effectivePlan) &&
-      syncedStripe.plan !== effectivePlan
-    ) {
-      effectivePlan = syncedStripe.plan;
-      effectiveStatus = syncedStripe.status || 'active';
+    } else if (edgeDowngraded && !syncedStripe && !getServerStripeConfig().configured) {
+      effectivePlan = 'free';
+      effectiveStatus = 'canceled';
+      clearCheckoutEntitlementsForUser(profileRow?.id || cleanUid || null, cleanEmail || null);
     }
+  } else if (edgeDowngraded && !getServerStripeConfig().configured) {
+    effectivePlan = 'free';
+    effectiveStatus = 'canceled';
+    clearCheckoutEntitlementsForUser(profileRow?.id || cleanUid || null, cleanEmail || null);
   }
 
   return {
@@ -2768,9 +2781,17 @@ app.get('/api/stripe/entitlement', async (req, res) => {
     const srvProof = verifyServerSessionFromRequest(req, queryEmail || undefined);
 
     const authHeader = req.headers.authorization;
-    const rawToken =
+    let rawToken =
       authHeader && authHeader.startsWith('Bearer ')
         ? authHeader.replace(/^Bearer\s+/i, '').trim()
+        : '';
+    const headerRefresh =
+      typeof req.headers['x-washek-refresh-token'] === 'string'
+        ? req.headers['x-washek-refresh-token'].trim()
+        : '';
+    const headerSrvSess =
+      typeof req.headers['x-washek-server-session'] === 'string'
+        ? req.headers['x-washek-server-session'].trim()
         : '';
     const hasJwt =
       Boolean(rawToken) &&
@@ -2786,7 +2807,10 @@ app.get('/api/stripe/entitlement', async (req, res) => {
     if (hasJwt) {
       try {
         userClient = createStatelessSupabase(rawToken);
-        const { data: authData } = await userClient.auth.getUser(rawToken);
+        const { data: authData } = await Promise.race([
+          userClient.auth.getUser(rawToken),
+          new Promise<{ data: null }>((resolve) => setTimeout(() => resolve({ data: null }), 3000)),
+        ]);
         if (authData?.user?.id) {
           verifiedJwtUid = authData.user.id;
           verifiedJwtEmail = authData.user.email ? String(authData.user.email).toLowerCase().trim() : '';
@@ -2801,6 +2825,29 @@ app.get('/api/stripe/entitlement', async (req, res) => {
           verifiedJwtUid = expId.userId;
           verifiedJwtEmail = expId.email || '';
         }
+      }
+    }
+
+    if (!isValidLiveJwt && (headerRefresh || srvProof || verifiedJwtEmail)) {
+      try {
+        const rec = await tryRecoverSupabaseSession({
+          authToken: hasJwt ? rawToken : '',
+          refreshToken: headerRefresh,
+          serverSessionToken: headerSrvSess,
+          cookieHeader: req.headers.cookie,
+          targetEmail: verifiedJwtEmail || srvProof?.email || queryEmail || '',
+        });
+        if (rec?.session?.access_token) {
+          rawToken = rec.session.access_token;
+          userClient = createStatelessSupabase(rawToken);
+          isValidLiveJwt = true;
+          if (rec.session.user?.id) verifiedJwtUid = rec.session.user.id;
+          if (rec.session.user?.email) {
+            verifiedJwtEmail = String(rec.session.user.email).toLowerCase().trim();
+          }
+        }
+      } catch {
+        // ignore recovery note
       }
     }
 
@@ -2824,8 +2871,8 @@ app.get('/api/stripe/entitlement', async (req, res) => {
             .maybeSingle();
           profRow = data;
         }
-        if (!profRow && effectiveEmail && adminDb) {
-          const { data } = await adminDb
+        if (!profRow && effectiveEmail) {
+          const { data } = await lookupDb
             .from('profiles')
             .select('id, email, subscription_plan, subscription_status, subscription_grace_until, subscription_cancelled_at, subscription_updated_at')
             .ilike('email', effectiveEmail)
@@ -2855,6 +2902,8 @@ app.get('/api/stripe/entitlement', async (req, res) => {
     let bestTimestamp = rec?.timestamp || Date.now();
     let bestVerifiedBy = rec?.verifiedBy || (bestPlan !== 'free' ? 'postgres_profile' : 'none');
 
+    let edgeDowngraded = false;
+    let edgeStatus = 'canceled';
     if (isValidLiveJwt) {
       const synced = await syncStripeEntitlementViaSupabaseEdge({
         rawToken,
@@ -2863,9 +2912,8 @@ app.get('/api/stripe/entitlement', async (req, res) => {
         cancelledAtIso: cancelledAt,
       });
       if (synced?.downgraded) {
-        bestPlan = 'free';
-        bestStatus = synced.status || 'canceled';
-        bestVerifiedBy = 'stripe_edge_sync';
+        edgeDowngraded = true;
+        edgeStatus = synced.status || 'canceled';
       } else if (
         synced?.active &&
         synced.plan !== 'free' &&
@@ -2879,12 +2927,36 @@ app.get('/api/stripe/entitlement', async (req, res) => {
       }
     }
 
-    if (effectiveEmail && bestStatus !== 'canceled') {
+    if (effectiveEmail && (edgeDowngraded || bestStatus !== 'canceled')) {
       const emailSynced = await syncStripeEntitlementByEmail(effectiveEmail, cancelledAt);
-      if (emailSynced?.customerFound && !emailSynced.active) {
+      if (emailSynced?.active && emailSynced.plan !== 'free') {
+        edgeDowngraded = false;
+        if (hasRequiredServerPlan(emailSynced.plan, bestPlan) && emailSynced.plan !== bestPlan) {
+          bestPlan = emailSynced.plan;
+          bestStatus = emailSynced.status || 'active';
+          bestTimestamp = emailSynced.timestamp;
+          bestVerifiedBy = 'stripe_email_sync';
+        } else if (!isServerStatusWithinGrace(bestStatus, profRow?.subscription_grace_until)) {
+          bestStatus = emailSynced.status || 'active';
+          bestTimestamp = emailSynced.timestamp;
+          bestVerifiedBy = 'stripe_email_sync';
+        }
+        const targetUid = profRow?.id || (isValidUUID(effectiveUid) ? effectiveUid : '');
+        const writeDb = adminDb || (isValidLiveJwt ? userClient : null);
+        if (writeDb && targetUid && (!profRow || normalizeServerPlan(profRow.subscription_plan) !== bestPlan)) {
+          updateProfileSubscriptionSafely(writeDb, targetUid, {
+            subscription_plan: bestPlan,
+            subscription_status: bestStatus,
+            subscription_grace_until: null,
+            subscription_cancelled_at: null,
+            subscription_updated_at: new Date().toISOString(),
+          }, {}).catch(() => {});
+        }
+      } else if (emailSynced?.customerFound && !emailSynced.active) {
         bestPlan = 'free';
         bestStatus = emailSynced.status || 'canceled';
         bestVerifiedBy = 'stripe_email_sync';
+        clearCheckoutEntitlementsForUser(profRow?.id || effectiveUid || null, effectiveEmail || null);
         const targetUid = profRow?.id || (isValidUUID(effectiveUid) ? effectiveUid : '');
         if (adminDb && targetUid) {
           updateProfileSubscriptionSafely(adminDb, targetUid, {
@@ -2897,27 +2969,17 @@ app.get('/api/stripe/entitlement', async (req, res) => {
             stripe_subscription_id: null,
           }).catch(() => {});
         }
-      } else if (
-        emailSynced?.active &&
-        emailSynced.plan !== 'free' &&
-        hasRequiredServerPlan(emailSynced.plan, bestPlan) &&
-        emailSynced.plan !== bestPlan
-      ) {
-        bestPlan = emailSynced.plan;
-        bestStatus = emailSynced.status || 'active';
-        bestTimestamp = emailSynced.timestamp;
-        bestVerifiedBy = 'stripe_email_sync';
-        const targetUid = profRow?.id || (isValidUUID(effectiveUid) ? effectiveUid : '');
-        if (adminDb && targetUid) {
-          updateProfileSubscriptionSafely(adminDb, targetUid, {
-            subscription_plan: bestPlan,
-            subscription_status: bestStatus,
-            subscription_grace_until: null,
-            subscription_cancelled_at: null,
-            subscription_updated_at: new Date().toISOString(),
-          }, {}).catch(() => {});
-        }
+      } else if (edgeDowngraded && !emailSynced && !getServerStripeConfig().configured) {
+        bestPlan = 'free';
+        bestStatus = edgeStatus;
+        bestVerifiedBy = 'stripe_edge_sync';
+        clearCheckoutEntitlementsForUser(profRow?.id || effectiveUid || null, effectiveEmail || null);
       }
+    } else if (edgeDowngraded && !getServerStripeConfig().configured) {
+      bestPlan = 'free';
+      bestStatus = edgeStatus;
+      bestVerifiedBy = 'stripe_edge_sync';
+      clearCheckoutEntitlementsForUser(profRow?.id || effectiveUid || null, effectiveEmail || null);
     }
 
     if (bestPlan !== 'free' && isServerStatusWithinGrace(bestStatus, profRow?.subscription_grace_until)) {
@@ -4204,8 +4266,12 @@ async function getSupabasePublicJwks(): Promise<any[]> {
   if (cachedJwks && Date.now() - cachedJwks.fetchedAt < 1000 * 60 * 60) {
     return cachedJwks.keys;
   }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3500);
   try {
-    const r = await fetch(`${SUPABASE_URL}/auth/v1/.well-known/jwks.json`);
+    const r = await fetch(`${SUPABASE_URL}/auth/v1/.well-known/jwks.json`, {
+      signal: controller.signal,
+    });
     if (r.ok) {
       const json = await r.json();
       if (Array.isArray(json?.keys)) {
@@ -4215,6 +4281,8 @@ async function getSupabasePublicJwks(): Promise<any[]> {
     }
   } catch {
     // ignore JWKS fetch error
+  } finally {
+    clearTimeout(timer);
   }
   return cachedJwks?.keys || [];
 }
@@ -4386,10 +4454,24 @@ app.post('/api/auth/signin', async (req, res) => {
 
     // 1. Try primary Supabase password authentication with an isolated stateless client
     const authClient = createStatelessSupabase();
-    const { data, error } = await authClient.auth.signInWithPassword({
+    let { data, error } = await authClient.auth.signInWithPassword({
       email: cleanEmail,
       password: cleanPassword,
     });
+    if (
+      error &&
+      !/invalid login credentials|email not confirmed|invalid email/i.test(String(error.message || ''))
+    ) {
+      await new Promise((r) => setTimeout(r, 250));
+      const retryRes = await createStatelessSupabase().auth.signInWithPassword({
+        email: cleanEmail,
+        password: cleanPassword,
+      });
+      if (!retryRes.error || retryRes.data?.user) {
+        data = retryRes.data;
+        error = retryRes.error;
+      }
+    }
 
     if (!error && data?.user) {
       // Supabase verified credentials successfully
@@ -4552,6 +4634,11 @@ app.post('/api/auth/signin', async (req, res) => {
       error: err?.message || 'Authentication service error.',
     });
   }
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  clearServerSessionCookie(res, req);
+  return res.json({ success: true });
 });
 
 
@@ -5584,23 +5671,137 @@ async function resolveAuthoritativeAiUser(
   const isJwt =
     Boolean(rawToken) &&
     !rawToken.startsWith('vault_tok_') &&
-    !rawToken.startsWith('washek_sess_');
+    !rawToken.startsWith('washek_sess_') &&
+    rawToken.split('.').length === 3;
+  const headerRefreshToken =
+    typeof req.headers['x-washek-refresh-token'] === 'string'
+      ? req.headers['x-washek-refresh-token'].trim()
+      : '';
+  const headerServerSession =
+    typeof req.headers['x-washek-server-session'] === 'string'
+      ? req.headers['x-washek-server-session'].trim()
+      : '';
 
   const adminDb = getServiceRoleSupabase() || supabase;
+  const hasServiceRole = Boolean(getServiceRoleSupabase());
+
+  const reconcileVerifiedUserPlan = async (params: {
+    userId: string;
+    email: string | null;
+    profileRow: any | null;
+    liveJwt: string | null;
+    userClient: any;
+  }): Promise<string> => {
+    const { userId, email, profileRow, liveJwt, userClient } = params;
+    let effectivePlan = resolveEffectivePlanFromServerRecords({
+      profileRow,
+      userId: profileRow?.id || userId,
+      email,
+    });
+
+    let edgeDowngraded = false;
+    if (liveJwt) {
+      const syncedPromise = syncStripeEntitlementViaSupabaseEdge({
+        rawToken: liveJwt,
+        userId: profileRow?.id || userId,
+        email,
+        cancelledAtIso: profileRow?.subscription_cancelled_at || null,
+      });
+      const synced = opts.skipSlowEmailStripeSync && effectivePlan !== 'free'
+        ? await Promise.race([
+            syncedPromise,
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 1200)),
+          ])
+        : await syncedPromise;
+
+      if (synced?.downgraded) {
+        edgeDowngraded = true;
+      } else if (
+        synced?.active &&
+        synced.plan !== 'free' &&
+        hasRequiredServerPlan(synced.plan, effectivePlan) &&
+        synced.plan !== effectivePlan
+      ) {
+        effectivePlan = synced.plan;
+        const writeDb = getServiceRoleSupabase() || userClient;
+        if (writeDb && isValidUUID(profileRow?.id || userId)) {
+          updateProfileSubscriptionSafely(writeDb, profileRow?.id || userId, {
+            subscription_plan: synced.plan,
+            subscription_status: synced.status || 'active',
+            subscription_grace_until: null,
+            subscription_cancelled_at: null,
+            subscription_updated_at: new Date().toISOString(),
+          }, {}).catch(() => {});
+        }
+      }
+    }
+
+    if (email && (edgeDowngraded || effectivePlan === 'free' || !opts.skipSlowEmailStripeSync)) {
+      const shouldSkipBlockingStripeEmail = Boolean(
+        opts.skipSlowEmailStripeSync && !edgeDowngraded && effectivePlan !== 'free'
+      );
+      if (shouldSkipBlockingStripeEmail) {
+        syncStripeEntitlementByEmail(
+          email,
+          profileRow?.subscription_cancelled_at || null
+        ).catch(() => null);
+      } else {
+        const emailSyncPromise = syncStripeEntitlementByEmail(
+          email,
+          profileRow?.subscription_cancelled_at || null
+        );
+        const syncedByEmail = opts.skipSlowEmailStripeSync && !edgeDowngraded && effectivePlan !== 'free'
+          ? await Promise.race([
+              emailSyncPromise,
+              new Promise<null>((resolve) => setTimeout(() => resolve(null), 1200)),
+            ])
+          : await emailSyncPromise;
+
+        if (syncedByEmail?.active && syncedByEmail.plan !== 'free') {
+          edgeDowngraded = false;
+          if (hasRequiredServerPlan(syncedByEmail.plan, effectivePlan) && syncedByEmail.plan !== effectivePlan) {
+            effectivePlan = syncedByEmail.plan;
+            const writeDb = getServiceRoleSupabase() || (liveJwt ? userClient : null);
+            if (writeDb && isValidUUID(profileRow?.id || userId)) {
+              updateProfileSubscriptionSafely(writeDb, profileRow?.id || userId, {
+                subscription_plan: syncedByEmail.plan,
+                subscription_status: syncedByEmail.status || 'active',
+                subscription_grace_until: null,
+                subscription_cancelled_at: null,
+                subscription_updated_at: new Date().toISOString(),
+              }, {}).catch(() => {});
+            }
+          }
+        } else if (syncedByEmail?.customerFound && !syncedByEmail.active) {
+          effectivePlan = 'free';
+          clearCheckoutEntitlementsForUser(profileRow?.id || userId || null, email || null);
+          if (hasServiceRole && isValidUUID(profileRow?.id || userId)) {
+            updateProfileSubscriptionSafely(adminDb, profileRow?.id || userId, {
+              subscription_plan: 'free',
+              subscription_status: syncedByEmail.status || 'canceled',
+              subscription_grace_until: null,
+              subscription_cancelled_at: new Date().toISOString(),
+              subscription_updated_at: new Date().toISOString(),
+            }, {
+              stripe_subscription_id: null,
+            }).catch(() => {});
+          }
+        } else if (edgeDowngraded && !syncedByEmail && !getServerStripeConfig().configured) {
+          effectivePlan = 'free';
+          clearCheckoutEntitlementsForUser(profileRow?.id || userId || null, email || null);
+        }
+      }
+    } else if (edgeDowngraded && !getServerStripeConfig().configured) {
+      effectivePlan = 'free';
+      clearCheckoutEntitlementsForUser(profileRow?.id || userId || null, email || null);
+    }
+
+    return effectivePlan;
+  };
 
   if (isJwt) {
     try {
-      const supabaseUser = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
-        global: {
-          headers: {
-            Authorization: `Bearer ${rawToken}`,
-          },
-        },
-        auth: {
-          persistSession: false,
-          autoRefreshToken: false,
-        },
-      });
+      const supabaseUser = createStatelessSupabase(rawToken);
       const { data: userData, error: userError } = await Promise.race([
         supabaseUser.auth.getUser(rawToken),
         new Promise<{ data: null; error: { message: string } }>((resolve) =>
@@ -5617,109 +5818,29 @@ async function resolveAuthoritativeAiUser(
             .select('id, email, subscription_plan, subscription_status, subscription_cancelled_at, subscription_grace_until, subscription_updated_at, kael_msg_count, kael_msg_month, timezone')
             .eq('id', userId)
             .maybeSingle(),
-          new Promise<{ data: null }>((resolve) => setTimeout(() => resolve({ data: null }), 2000)),
+          new Promise<{ data: null }>((resolve) => setTimeout(() => resolve({ data: null }), 2500)),
         ]);
 
-        if (!profileRow && jwtEmail && getServiceRoleSupabase()) {
+        if (!profileRow && jwtEmail) {
           const { data: emailProfileRow } = await Promise.race([
-            adminDb
+            profileLookupDb
               .from('profiles')
               .select('id, email, subscription_plan, subscription_status, subscription_cancelled_at, subscription_grace_until, subscription_updated_at, kael_msg_count, kael_msg_month, timezone')
               .ilike('email', jwtEmail)
               .maybeSingle(),
-            new Promise<{ data: null }>((resolve) => setTimeout(() => resolve({ data: null }), 2000)),
+            new Promise<{ data: null }>((resolve) => setTimeout(() => resolve({ data: null }), 2500)),
           ]);
           if (emailProfileRow) profileRow = emailProfileRow;
         }
 
         const email = jwtEmail || (profileRow?.email ? String(profileRow.email).toLowerCase().trim() : null);
-
-        let effectivePlan = resolveEffectivePlanFromServerRecords({
-          profileRow,
-          userId: profileRow?.id || userId,
+        const effectivePlan = await reconcileVerifiedUserPlan({
+          userId,
           email,
+          profileRow: profileRow || null,
+          liveJwt: rawToken,
+          userClient: supabaseUser,
         });
-
-        const syncedPromise = syncStripeEntitlementViaSupabaseEdge({
-          rawToken,
-          userId: profileRow?.id || userId,
-          email,
-          cancelledAtIso: profileRow?.subscription_cancelled_at || null,
-        });
-        const synced = opts.skipSlowEmailStripeSync
-          ? await Promise.race([
-              syncedPromise,
-              new Promise<null>((resolve) => setTimeout(() => resolve(null), 1200)),
-            ])
-          : await syncedPromise;
-        if (synced?.downgraded) {
-          effectivePlan = 'free';
-        } else if (
-          synced?.active &&
-          synced.plan !== 'free' &&
-          hasRequiredServerPlan(synced.plan, effectivePlan) &&
-          synced.plan !== effectivePlan
-        ) {
-          effectivePlan = synced.plan;
-          if (getServiceRoleSupabase()) {
-            updateProfileSubscriptionSafely(adminDb, profileRow?.id || userId, {
-              subscription_plan: synced.plan,
-              subscription_status: synced.status || 'active',
-              subscription_grace_until: null,
-              subscription_cancelled_at: null,
-              subscription_updated_at: new Date().toISOString(),
-            }, {}).catch(() => {});
-          }
-        } else if (email && !synced?.downgraded) {
-          const shouldSkipBlockingStripeEmail = Boolean(opts.skipSlowEmailStripeSync && effectivePlan !== 'free');
-          if (shouldSkipBlockingStripeEmail) {
-            syncStripeEntitlementByEmail(
-              email,
-              profileRow?.subscription_cancelled_at || null
-            ).catch(() => null);
-          } else {
-            const emailSyncPromise = syncStripeEntitlementByEmail(
-              email,
-              profileRow?.subscription_cancelled_at || null
-            );
-            const syncedByEmail = opts.skipSlowEmailStripeSync
-              ? await Promise.race([
-                  emailSyncPromise,
-                  new Promise<null>((resolve) => setTimeout(() => resolve(null), 1200)),
-                ])
-              : await emailSyncPromise;
-            if (syncedByEmail?.customerFound && !syncedByEmail.active) {
-              effectivePlan = 'free';
-              if (getServiceRoleSupabase()) {
-                updateProfileSubscriptionSafely(adminDb, profileRow?.id || userId, {
-                  subscription_plan: 'free',
-                  subscription_status: syncedByEmail.status || 'canceled',
-                  subscription_grace_until: null,
-                  subscription_cancelled_at: new Date().toISOString(),
-                  subscription_updated_at: new Date().toISOString(),
-                }, {
-                  stripe_subscription_id: null,
-                }).catch(() => {});
-              }
-            } else if (
-              syncedByEmail?.active &&
-              syncedByEmail.plan !== 'free' &&
-              hasRequiredServerPlan(syncedByEmail.plan, effectivePlan) &&
-              syncedByEmail.plan !== effectivePlan
-            ) {
-              effectivePlan = syncedByEmail.plan;
-              if (getServiceRoleSupabase()) {
-                updateProfileSubscriptionSafely(adminDb, profileRow?.id || userId, {
-                  subscription_plan: syncedByEmail.plan,
-                  subscription_status: syncedByEmail.status || 'active',
-                  subscription_grace_until: null,
-                  subscription_cancelled_at: null,
-                  subscription_updated_at: new Date().toISOString(),
-                }, {}).catch(() => {});
-              }
-            }
-          }
-        }
 
         return {
           client: supabaseUser,
@@ -5731,7 +5852,7 @@ async function resolveAuthoritativeAiUser(
         };
       }
     } catch (authErr) {
-      console.warn('[server.ts] JWT verification note, checking server session fallback:', authErr);
+      console.warn('[server.ts] JWT verification note, attempting recovery:', authErr);
     }
   }
 
@@ -5745,13 +5866,70 @@ async function resolveAuthoritativeAiUser(
   const jwtUid = expiredJwtIdentity?.userId && isValidUUID(expiredJwtIdentity.userId) ? expiredJwtIdentity.userId : null;
   const resolvedUid = srvUid || jwtUid || (resolvedEmail ? 'usr_' + Buffer.from(resolvedEmail.slice(0, 8)).toString('hex') : null);
 
+  // Attempt live Supabase session recovery via refresh token or vault when JWT was expired/missing
+  if (headerRefreshToken || srvSession || expiredJwtIdentity) {
+    try {
+      const recovery = await tryRecoverSupabaseSession({
+        authToken: isJwt ? rawToken : '',
+        refreshToken: headerRefreshToken,
+        serverSessionToken: headerServerSession,
+        cookieHeader: req.headers.cookie,
+        targetEmail: resolvedEmail || undefined,
+      });
+      if (recovery?.session?.access_token && recovery?.session?.user?.id) {
+        const recJwt = recovery.session.access_token;
+        const recUser = recovery.session.user;
+        const recUid = recUser.id;
+        const recEmail = recUser.email ? String(recUser.email).toLowerCase().trim() : resolvedEmail;
+        const recClient = createStatelessSupabase(recJwt);
+        const recLookupDb = getServiceRoleSupabase() || recClient;
+        let { data: recProfile } = await Promise.race([
+          recLookupDb
+            .from('profiles')
+            .select('id, email, subscription_plan, subscription_status, subscription_cancelled_at, subscription_grace_until, subscription_updated_at, kael_msg_count, kael_msg_month, timezone')
+            .eq('id', recUid)
+            .maybeSingle(),
+          new Promise<{ data: null }>((resolve) => setTimeout(() => resolve({ data: null }), 2500)),
+        ]);
+        if (!recProfile && recEmail) {
+          const { data: emailProfileRow } = await Promise.race([
+            recLookupDb
+              .from('profiles')
+              .select('id, email, subscription_plan, subscription_status, subscription_cancelled_at, subscription_grace_until, subscription_updated_at, kael_msg_count, kael_msg_month, timezone')
+              .ilike('email', recEmail)
+              .maybeSingle(),
+            new Promise<{ data: null }>((resolve) => setTimeout(() => resolve({ data: null }), 2500)),
+          ]);
+          if (emailProfileRow) recProfile = emailProfileRow;
+        }
+        const effectivePlan = await reconcileVerifiedUserPlan({
+          userId: recUid,
+          email: recEmail,
+          profileRow: recProfile || null,
+          liveJwt: recJwt,
+          userClient: recClient,
+        });
+        return {
+          client: recClient,
+          userId: recProfile?.id || recUid,
+          email: recEmail,
+          effectivePlan,
+          profileRow: recProfile || null,
+          isVerifiedJwt: true,
+        };
+      }
+    } catch (recErr) {
+      console.warn('[server.ts] AI session recovery fallback note:', recErr);
+    }
+  }
+
   if (srvSession || expiredJwtIdentity) {
     let profileRow: any = null;
     if (resolvedUid && isValidUUID(resolvedUid)) {
       try {
         const { data } = await adminDb
           .from('profiles')
-          .select('id, subscription_plan, subscription_status, subscription_cancelled_at, subscription_grace_until, subscription_updated_at, kael_msg_count, kael_msg_month, timezone')
+          .select('id, email, subscription_plan, subscription_status, subscription_cancelled_at, subscription_grace_until, subscription_updated_at, kael_msg_count, kael_msg_month, timezone')
           .eq('id', resolvedUid)
           .maybeSingle();
         profileRow = data;
@@ -5763,7 +5941,7 @@ async function resolveAuthoritativeAiUser(
       try {
         const { data } = await adminDb
           .from('profiles')
-          .select('id, subscription_plan, subscription_status, subscription_cancelled_at, subscription_grace_until, subscription_updated_at, kael_msg_count, kael_msg_month, timezone')
+          .select('id, email, subscription_plan, subscription_status, subscription_cancelled_at, subscription_grace_until, subscription_updated_at, kael_msg_count, kael_msg_month, timezone')
           .ilike('email', resolvedEmail)
           .maybeSingle();
         profileRow = data;
@@ -5772,51 +5950,13 @@ async function resolveAuthoritativeAiUser(
       }
     }
 
-    let effectivePlan = resolveEffectivePlanFromServerRecords({
-      profileRow,
-      userId: profileRow?.id || resolvedUid,
+    const effectivePlan = await reconcileVerifiedUserPlan({
+      userId: profileRow?.id || resolvedUid || '',
       email: resolvedEmail,
+      profileRow,
+      liveJwt: null,
+      userClient: supabase,
     });
-
-    if (resolvedEmail) {
-      if (opts.skipSlowEmailStripeSync && effectivePlan !== 'free') {
-        syncStripeEntitlementByEmail(
-          resolvedEmail,
-          profileRow?.subscription_cancelled_at || null
-        ).catch(() => null);
-      } else {
-        const emailSyncPromise = syncStripeEntitlementByEmail(
-          resolvedEmail,
-          profileRow?.subscription_cancelled_at || null
-        );
-        const syncedByEmail = opts.skipSlowEmailStripeSync
-          ? await Promise.race([
-              emailSyncPromise,
-              new Promise<null>((resolve) => setTimeout(() => resolve(null), 1200)),
-            ])
-          : await emailSyncPromise;
-        if (syncedByEmail?.customerFound && !syncedByEmail.active) {
-          effectivePlan = 'free';
-        } else if (
-          syncedByEmail?.active &&
-          syncedByEmail.plan !== 'free' &&
-          hasRequiredServerPlan(syncedByEmail.plan, effectivePlan) &&
-          syncedByEmail.plan !== effectivePlan
-        ) {
-        effectivePlan = syncedByEmail.plan;
-        const targetUid = profileRow?.id || (isValidUUID(resolvedUid) ? resolvedUid : null);
-          if (getServiceRoleSupabase() && targetUid) {
-            updateProfileSubscriptionSafely(adminDb, targetUid, {
-              subscription_plan: syncedByEmail.plan,
-              subscription_status: syncedByEmail.status || 'active',
-              subscription_grace_until: null,
-              subscription_cancelled_at: null,
-              subscription_updated_at: new Date().toISOString(),
-            }, {}).catch(() => {});
-          }
-        }
-      }
-    }
 
     return {
       client: supabase,
@@ -6341,8 +6481,7 @@ app.post('/api/ai-generate', async (req, res) => {
     if (type === 'live_workout_adjustment') {
       const isPostWorkoutAdaptation =
         Boolean(response_json_schema?.properties?.adjusted_exercises) ||
-        Boolean(schema?.properties?.adjusted_exercises) ||
-        (typeof prompt === 'string' && prompt.includes('POST-WORKOUT FEEDBACK'));
+        Boolean(schema?.properties?.adjusted_exercises);
       requiredTier = isPostWorkoutAdaptation ? 'progress' : 'elite';
     }
 
@@ -6898,8 +7037,7 @@ app.post('/api/ai-stream', async (req, res) => {
     if (type === 'live_workout_adjustment') {
       const isPostWorkoutAdaptation =
         Boolean(response_json_schema?.properties?.adjusted_exercises) ||
-        Boolean(schema?.properties?.adjusted_exercises) ||
-        (typeof prompt === 'string' && prompt.includes('POST-WORKOUT FEEDBACK'));
+        Boolean(schema?.properties?.adjusted_exercises);
       requiredTier = isPostWorkoutAdaptation ? 'progress' : 'elite';
     }
     if (requiredTier && !hasRequiredServerPlan(effectivePlan, requiredTier)) {
@@ -7216,7 +7354,22 @@ app.post('/api/ai-stream', async (req, res) => {
 
     let fullOutput = '';
     let streamRawBuffer = '';
+    const isWeeklyUpdateStream = type === 'weekly_update';
     const needsKaelActionSanitize = isKael && !hasRequiredServerPlan(effectivePlan, 'elite');
+    const redactWeeklyUpdateOutput = (rawJsonText: string): string => {
+      const parsed = extractJsonFromAiOutput(rawJsonText);
+      if (parsed && typeof parsed === 'object') {
+        if (!hasRequiredServerPlan(effectivePlan, 'performance')) {
+          parsed.nutrition_insight = '';
+          parsed.nutrition_suggestions = [];
+        }
+        if (!hasRequiredServerPlan(effectivePlan, 'progress')) {
+          parsed.adjusted_microcycle = null;
+        }
+        return JSON.stringify(parsed);
+      }
+      return rawJsonText;
+    };
     const flushSanitizedStream = (flushTail: boolean) => {
       if (!needsKaelActionSanitize) return;
       let releaseSource = streamRawBuffer;
@@ -7257,7 +7410,9 @@ app.post('/api/ai-stream', async (req, res) => {
             resetIdle();
             const text = chunk.text;
             if (text) {
-              if (needsKaelActionSanitize) {
+              if (isWeeklyUpdateStream) {
+                streamRawBuffer += text;
+              } else if (needsKaelActionSanitize) {
                 streamRawBuffer += text;
                 flushSanitizedStream(false);
               } else {
@@ -7266,7 +7421,10 @@ app.post('/api/ai-stream', async (req, res) => {
               }
             }
           }
-          if (needsKaelActionSanitize && streamRawBuffer && !clientClosed) {
+          if (isWeeklyUpdateStream && streamRawBuffer && !clientClosed) {
+            fullOutput = redactWeeklyUpdateOutput(streamRawBuffer);
+            res.write(`data: ${JSON.stringify({ chunk: fullOutput, full: fullOutput })}\n\n`);
+          } else if (needsKaelActionSanitize && streamRawBuffer && !clientClosed) {
             flushSanitizedStream(true);
           }
           if (fullOutput) return true;
@@ -7338,9 +7496,12 @@ app.post('/api/ai-stream', async (req, res) => {
               config: callConfig,
             });
             clear();
-            const text = isKael
-              ? sanitizeKaelResponseActionsForPlan(unaryRes.text || '', effectivePlan)
-              : (unaryRes.text || '');
+            const rawText = unaryRes.text || '';
+            const text = isWeeklyUpdateStream
+              ? redactWeeklyUpdateOutput(rawText)
+              : isKael
+                ? sanitizeKaelResponseActionsForPlan(rawText, effectivePlan)
+                : rawText;
             if (text) {
               fullOutput = text;
               res.write(`data: ${JSON.stringify({ chunk: text, full: fullOutput })}\n\n`);
@@ -8242,7 +8403,18 @@ app.post('/api/storage/delete', async (req, res) => {
   }
 });
 
-const SYNC_ALLOWED_TABLES = new Set(['progress_photos', 'form_analyses', 'saved_meals', 'profiles']);
+const SYNC_ALLOWED_TABLES = new Set([
+  'progress_photos',
+  'form_analyses',
+  'saved_meals',
+  'profiles',
+  'workout_programs',
+  'workout_logs',
+  'nutrition_entries',
+  'movement_baselines',
+  'kael_messages',
+  'weight_history',
+]);
 const PROTECTED_PROFILE_FIELDS = new Set([
   'id',
   'user_id',
@@ -8329,7 +8501,7 @@ app.post('/api/entity/sync', async (req, res) => {
       // preventing an overly strict client-side UUID guess from hiding valid user rows.
 
       if (table !== 'profiles') {
-        listQuery = listQuery.order('created_at', { ascending: false });
+        listQuery = listQuery.order('created_at', { ascending: table === 'kael_messages' });
       }
 
       const { data, error } = await listQuery.limit(maxRows);
@@ -8484,6 +8656,10 @@ app.post('/api/entity/sync', async (req, res) => {
 
     const rawObj = payload && typeof payload === 'object' ? { ...payload } : {};
     delete rawObj.resolved_photo_url;
+    delete rawObj._pendingRemoteSync;
+    delete rawObj._remoteSyncError;
+    delete rawObj._remoteSyncCode;
+    delete rawObj._synced;
     if (table === 'profiles') {
       for (const pf of PROTECTED_PROFILE_FIELDS) {
         delete rawObj[pf];
@@ -8504,7 +8680,7 @@ app.post('/api/entity/sync', async (req, res) => {
       }
       const candidate = { ...rawObj, id: table === 'profiles' ? ownerUid : rowId };
 
-      for (let attempt = 0; attempt < 8; attempt++) {
+      for (let attempt = 0; attempt < 24; attempt++) {
         const { data, error } = await db.from(table).insert(candidate).select().single();
         if (!error && data) {
           return res.json({
@@ -8535,6 +8711,11 @@ app.post('/api/entity/sync', async (req, res) => {
                 ...(identity.recoveredSession ? { recoveredSession: identity.recoveredSession } : {}),
               });
             }
+            const upUnknownCol = upErr ? extractServerUnknownColumn(upErr) : null;
+            if (upUnknownCol && upUnknownCol in candidate) {
+              delete candidate[upUnknownCol];
+              continue;
+            }
           }
           const unknownCol = extractServerUnknownColumn(error);
           if (unknownCol && unknownCol in candidate) {
@@ -8564,7 +8745,7 @@ app.post('/api/entity/sync', async (req, res) => {
       updatePatch.photo_url = `idb://${targetId}`;
     }
 
-    for (let attempt = 0; attempt < 8; attempt++) {
+    for (let attempt = 0; attempt < 24; attempt++) {
       let query = db.from(table).update(updatePatch).eq('id', targetId);
       if (table !== 'profiles') {
         query = query.eq('user_id', ownerUid);
@@ -8581,6 +8762,25 @@ app.post('/api/entity/sync', async (req, res) => {
           };
           const { data: upData, error: upErr } = await db
             .from('progress_photos')
+            .upsert(upsertPayload, { onConflict: 'id' })
+            .select()
+            .maybeSingle();
+          if (!upErr && upData) {
+            return res.json({
+              success: true,
+              data: upData,
+              ...(identity.recoveredSession ? { recoveredSession: identity.recoveredSession } : {}),
+            });
+          }
+        }
+        if (!data && table === 'workout_programs' && isValidUUID(targetId) && updatePatch.program_name) {
+          const upsertPayload = {
+            ...updatePatch,
+            id: targetId,
+            user_id: ownerUid,
+          };
+          const { data: upData, error: upErr } = await db
+            .from('workout_programs')
             .upsert(upsertPayload, { onConflict: 'id' })
             .select()
             .maybeSingle();

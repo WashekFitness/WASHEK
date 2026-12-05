@@ -966,6 +966,13 @@ export async function fetchServerEntitlement({ userId = '', email = '', cancelle
           // ignore
         }
       }
+      const refreshTok = (() => {
+        try {
+          return localStorage.getItem('washek_refresh_token') || readNativeSupabaseStorageSession()?.refresh_token || '';
+        } catch {
+          return '';
+        }
+      })();
       const params = new URLSearchParams();
       if (uid) params.set('userId', uid);
       if (cleanEmail) params.set('email', cleanEmail);
@@ -979,6 +986,7 @@ export async function fetchServerEntitlement({ userId = '', email = '', cancelle
         headers: {
           ...(srvTok ? { 'x-washek-server-session': srvTok } : {}),
           ...(bearerTok ? { Authorization: `Bearer ${bearerTok}` } : {}),
+          ...(refreshTok ? { 'x-washek-refresh-token': refreshTok } : {}),
         },
         ...(controller ? { signal: controller.signal } : {}),
       });

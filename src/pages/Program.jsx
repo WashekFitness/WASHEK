@@ -57,10 +57,17 @@ export default function Program() {
         console.debug('[Program] User sync note:', error?.message || error);
       });
 
+    const handleSessionRecovered = () => {
+      queryClient.invalidateQueries({ queryKey: ['programs'] });
+      queryClient.invalidateQueries({ queryKey: ['logs'] });
+    };
+    window.addEventListener('washek_session_recovered', handleSessionRecovered);
+
     return () => {
       mounted = false;
+      window.removeEventListener('washek_session_recovered', handleSessionRecovered);
     };
-  }, []);
+  }, [queryClient]);
 
   const effectiveUser = user || authUser;
   const userKey = effectiveUser?.email || effectiveUser?.id || 'athlete';

@@ -16,7 +16,11 @@ import {
   supabaseApi,
 } from '@/lib/supabaseApi';
 
-import { fetchServerEntitlement, syncStripeSubscription } from '@/lib/stripeCheckout';
+import {
+  fetchServerEntitlement,
+  resolveValidSupabaseSession,
+  syncStripeSubscription,
+} from '@/lib/stripeCheckout';
 import {
   applySubscriptionUpgrade,
   canAccess,
@@ -966,6 +970,7 @@ export default function FoodScanner({
               timestamp: verifiedTs,
               syncServer: false,
             });
+            await resolveValidSupabaseSession(true).catch(() => null);
             rawResult = await supabaseApi.ai.invoke({
               type: 'food_scan',
               prompt: buildFoodPrompt(),
@@ -1216,6 +1221,7 @@ export default function FoodScanner({
               timestamp: verifiedTs,
               syncServer: false,
             });
+            await resolveValidSupabaseSession(true).catch(() => null);
             rawResult = await supabaseApi.ai.invoke({
               type: 'food_barcode',
               prompt: buildBarcodePrompt(),

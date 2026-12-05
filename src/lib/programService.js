@@ -500,16 +500,27 @@ export async function generateNewProgram(options = {}) {
     console.debug('[ProgramService] Old program archive note:', archErr);
   }
 
+  const makeFallbackUuid = () =>
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+          const r = (Math.random() * 16) | 0;
+          return (c === 'x' ? r : (r & 0x3) | 0x8).toString(16);
+        });
+
   // 7. Save new 12-week program
   let savedProgram = null;
   try {
-    savedProgram = await supabaseApi.entities.WorkoutProgram.create(programPayload);
+    savedProgram = await supabaseApi.entities.WorkoutProgram.create({
+      id: makeFallbackUuid(),
+      ...programPayload,
+    });
   } catch (entityErr) {
     console.warn('[ProgramService] Entity create fallback:', entityErr);
     try {
       const { data, error: programError } = await supabase
         .from('workout_programs')
-        .insert(programPayload)
+        .insert({ id: makeFallbackUuid(), ...programPayload })
         .select()
         .single();
 
@@ -518,8 +529,9 @@ export async function generateNewProgram(options = {}) {
     } catch (insertErr) {
       console.warn('[ProgramService] direct insert fallback:', insertErr);
       savedProgram = {
-        id: 'wp-' + Date.now(),
+        id: makeFallbackUuid(),
         created_at: new Date().toISOString(),
+        _pendingRemoteSync: true,
         ...programPayload,
       };
     }
@@ -527,8 +539,9 @@ export async function generateNewProgram(options = {}) {
 
   if (!savedProgram) {
     savedProgram = {
-      id: 'wp-' + Date.now(),
+      id: makeFallbackUuid(),
       created_at: new Date().toISOString(),
+      _pendingRemoteSync: true,
       ...programPayload,
     };
   }
@@ -563,22 +576,19 @@ export async function generateNewProgram(options = {}) {
   // Stamp 7-day cooldown immediately with user ID to sync DB and local
   recordProgramGenerated(validUserId);
 
-  // Sync profile active program and personalized nutrition targets
+  // Sync profile active program and personalized nutrition targets via supabaseApi (includes /api/entity/sync fallback)
   try {
-    await supabase
-      .from('profiles')
-      .update({
-        active_program_id: savedProgram.id,
-        training_type: trainingType,
-        fitness_level: fitnessLevel,
-        last_program_generated_at: nowIso,
-        calorie_target: personalizedNutrition.calories,
-        protein_target: personalizedNutrition.protein,
-        carbs_target: personalizedNutrition.carbs,
-        fat_target: personalizedNutrition.fat,
-        updated_at: nowIso,
-      })
-      .eq('id', validUserId);
+    await supabaseApi.auth.updateMe({
+      active_program_id: savedProgram.id,
+      training_type: trainingType,
+      fitness_level: fitnessLevel,
+      last_program_generated_at: nowIso,
+      calorie_target: personalizedNutrition.calories,
+      protein_target: personalizedNutrition.protein,
+      carbs_target: personalizedNutrition.carbs,
+      fat_target: personalizedNutrition.fat,
+      onboarded: true,
+    });
   } catch (profErr) {
     console.debug('[ProgramService] Profile sync note:', profErr);
   }
