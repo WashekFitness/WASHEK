@@ -1,9 +1,15 @@
 import { supabase } from '@/lib/supabase';
 import { supabaseApi } from '@/lib/supabaseApi';
 import { buildWeekPrompt } from '@/lib/trainingTypes';
-import { build12WeekMicrocycles } from '@/lib/periodizationEngine';
+import {
+  build12WeekMicrocycles,
+  calibrateMicrocycleToSessionDuration,
+} from '@/lib/periodizationEngine';
 import { sanitizeMicrocycleExclusions } from '@/lib/programExclusions';
-import { resolveWorkoutDays } from '@/lib/workoutSchedule';
+import {
+  parseSessionMinutesFromText,
+  resolveWorkoutDays,
+} from '@/lib/workoutSchedule';
 import { hasPlan } from '@/lib/subscription';
 
 /*
@@ -218,7 +224,8 @@ function buildPromptData(
   profile,
   freshProgram,
   previousMicrocycle,
-  recentLogs
+  recentLogs,
+  movementBaseline = null
 ) {
   const fitnessGoals = asArray(profile?.fitness_goals);
   const weightGoals = asArray(profile?.weight_goals);
@@ -269,6 +276,12 @@ function buildPromptData(
     goalDescription,
   });
 
+  const sessionMinutes =
+    Number(macrocycle?.athlete_profile?.session_minutes) ||
+    Number(profile?.session_minutes) ||
+    parseSessionMinutesFromText(`${requirements} ${goalDescription}`) ||
+    60;
+
   return {
     firstName: profile?.first_name || 'Athlete',
     language: profile?.language || 'English',
@@ -291,6 +304,9 @@ function buildPromptData(
     fitnessGoals,
     weightGoals,
     workoutDays,
+    sessionMinutes,
+    movementBaseline,
+    recentLogs: Array.isArray(recentLogs) ? recentLogs : [],
     previousWeekSummary,
     workoutLogSummary,
   };
@@ -797,6 +813,22 @@ async function generateOneWeek(
    */
 
   let recentLogs = [];
+  let movementBaseline = null;
+
+  try {
+    const { data: baselines } = await supabase
+      .from('movement_baselines')
+      .select('*')
+      .eq('user_id', user.id)
+      .order('recorded_date', { ascending: false })
+      .limit(1);
+    movementBaseline = Array.isArray(baselines) ? baselines[0] || null : null;
+  } catch (baselineErr) {
+    console.warn(
+      '[ProgramWeekGeneration] Could not load movement baseline. Continuing without it:',
+      baselineErr
+    );
+  }
 
   if (
     weekNumber > 1
@@ -836,6 +868,22 @@ async function generateOneWeek(
     }
   }
 
+  if (!recentLogs.length) {
+    try {
+      const { data: fallbackLogs } = await supabase
+        .from('workout_logs')
+        .select('*')
+        .eq('user_id', user.id)
+        .order('date', { ascending: false })
+        .limit(10);
+      if (Array.isArray(fallbackLogs) && fallbackLogs.length) {
+        recentLogs = fallbackLogs;
+      }
+    } catch {
+      // ignore fallback log read error
+    }
+  }
+
   /*
    * Adaptation history is already part of the existing program
    * architecture.
@@ -862,7 +910,8 @@ async function generateOneWeek(
       profile,
       freshProgram,
       previousMicrocycle,
-      recentLogs
+      recentLogs,
+      movementBaseline
     );
 
   /*
@@ -935,7 +984,26 @@ async function generateOneWeek(
    * Never trust the model to choose the correct week number.
    */
 
-  const safeMicrocycle = sanitizeMicrocycleExclusions(
+  const calibrationOptions = {
+    trainingType,
+    level: promptData.level,
+    fitnessGoals: promptData.fitnessGoals,
+    weightGoals: promptData.weightGoals,
+    goalDescription: promptData.goalDescription,
+    timeframe: promptData.timeframe,
+    requirements: profile?.training_requirements || '',
+    currentSkills: promptData.currentSkills,
+    equipment: promptData.equipment,
+    age: promptData.age,
+    gender: promptData.gender,
+    workoutDays: promptData.workoutDays,
+    sessionMinutes: promptData.sessionMinutes,
+    movementBaseline,
+    recentLogs,
+    weekNumber,
+  };
+
+  const sanitizedMicrocycle = sanitizeMicrocycleExclusions(
     {
       ...microcycle,
 
@@ -949,22 +1017,14 @@ async function generateOneWeek(
 
       week_type:
         microcycle.week_type ||
-        'Progression',
+        (weekNumber % 4 === 0 ? 'Deload' : 'Progression'),
     },
-    {
-      trainingType,
-      level: promptData.level,
-      fitnessGoals: promptData.fitnessGoals,
-      weightGoals: promptData.weightGoals,
-      goalDescription: promptData.goalDescription,
-      timeframe: promptData.timeframe,
-      requirements: profile?.training_requirements || '',
-      currentSkills: promptData.currentSkills,
-      equipment: promptData.equipment,
-      age: promptData.age,
-      gender: promptData.gender,
-      workoutDays: promptData.workoutDays,
-    }
+    calibrationOptions
+  );
+
+  const safeMicrocycle = calibrateMicrocycleToSessionDuration(
+    sanitizedMicrocycle,
+    calibrationOptions
   );
 
   try {
@@ -1066,18 +1126,32 @@ export async function ensureCurrentProgramWeek(
    * so the entire periodized macrocycle is available immediately.
    */
   const existingWeeks = asArray(program.microcycles);
-  const weekOne = existingWeeks.find(w => Number(w.week_number) === 1);
+  const baseWeekSource = existingWeeks.find(w => Number(w.week_number) === 1) || existingWeeks[0];
 
-  if (weekOne && existingWeeks.length < 12) {
+  if (existingWeeks.length < 12) {
     try {
       const programMacrocycle = asObject(program.macrocycle);
       const expansionWorkoutDays = resolveWorkoutDays({
         trainingDays: programMacrocycle?.training_days || user?.training_days,
-        existingDays: weekOne.days,
+        existingDays: baseWeekSource?.days,
         requirements: user?.training_requirements || '',
         goalDescription: program.goal || user?.primary_goal || '',
       });
-      const full12 = build12WeekMicrocycles(weekOne, {
+      const dummyBase = baseWeekSource || {
+        week_number: 1,
+        week_type: 'Foundation',
+        days: expansionWorkoutDays.map((dName, dIdx) => ({
+          day_index: dIdx,
+          day_name: dName,
+          workout_type: 'Strength & Hypertrophy',
+          exercises: [
+            { name: 'Incline Push-ups', sets: 3, reps: '10-12', rest_seconds: 75, notes: 'Controlled eccentric.' },
+            { name: 'Inverted Rows', sets: 3, reps: '10-12', rest_seconds: 75, notes: 'Scapular retraction.' }
+          ]
+        }))
+      };
+
+      const full12 = build12WeekMicrocycles(dummyBase, {
         trainingType: program.training_type || 'calisthenics',
         fitnessLevel: program.fitness_level || user?.fitness_level || 'intermediate',
         fitnessGoals: user?.fitness_goals,

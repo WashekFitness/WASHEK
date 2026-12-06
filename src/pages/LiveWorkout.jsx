@@ -615,6 +615,8 @@ function LiveAdjustmentPanel({
   setIndex,
   totalSets,
   repsAchieved,
+  weightAchieved,
+  effort,
   completedSets,
   trainingType,
   user,
@@ -688,6 +690,8 @@ CURRENT POSITION:
 - Current set: ${setIndex + 1} of ${totalSets}
 - Sets already completed for this exercise: ${completedCount}
 - Actual reps recorded so far: ${repsAchieved || 'not entered'}
+- Actual weight / added load recorded: ${weightAchieved || 'not entered'}
+- Effort rating: ${effort || 'not rated'}
 - Workout time elapsed: ${Math.floor(seconds / 60)} minutes
 - Athlete feedback: "${feedback.trim() || 'No written feedback. Assess the current programmed exercise and provide the most appropriate next-step adjustment.'}"
 
@@ -982,10 +986,16 @@ function PostWorkoutCheckin({
       const exerciseSummary = (
         log?.exercises_completed || []
       )
-        .map(
-          e =>
-            `${e.name}: ${e.sets_completed} sets, ${e.reps_achieved} reps`
-        )
+        .map(e => {
+          const details = [`${e.sets_completed} sets`, `${e.reps_achieved} reps`];
+          if (e.weight_achieved !== undefined && e.weight_achieved !== null && e.weight_achieved !== '') {
+            details.push(`@ ${e.weight_achieved}`);
+          }
+          if (e.effort) {
+            details.push(`${e.effort} effort`);
+          }
+          return `${e.name}: ${details.join(', ')}`;
+        })
         .join('\n');
 
       const trainingType =
@@ -1229,6 +1239,10 @@ Respond in JSON:
                 equipment: user?.available_equipment || '',
                 currentSkills: user?.current_skills || '',
                 workoutDays: resolvedWorkoutDays,
+                sessionMinutes:
+                  Number(program?.macrocycle?.athlete_profile?.session_minutes) ||
+                  Number(user?.session_minutes) ||
+                  undefined,
               });
 
               if (onProgramUpdated) {
@@ -1428,6 +1442,12 @@ export default function LiveWorkout() {
     useState({});
 
   const [repsAchieved, setRepsAchieved] =
+    useState({});
+
+  const [weightAchieved, setWeightAchieved] =
+    useState({});
+
+  const [effortByExercise, setEffortByExercise] =
     useState({});
 
   const [started, setStarted] = useState(false);
@@ -1772,6 +1792,8 @@ export default function LiveWorkout() {
     setResting(false);
     setAdjustedExerciseIndexes({});
     setAutoAdaptationResult(null);
+    setWeightAchieved({});
+    setEffortByExercise({});
   }, [
     currentWeekNum,
     dayIndex,
@@ -1905,24 +1927,40 @@ export default function LiveWorkout() {
     setWorkoutDone(true);
 
     const exercisesCompleted =
-      exercises.map((ex, ei) => ({
-        name: ex.name,
+      exercises.map((ex, ei) => {
+        const parsedWeight = parseFloat(weightAchieved[ei]);
+        const weightVal =
+          Number.isFinite(parsedWeight) && parsedWeight > 0
+            ? parsedWeight
+            : null;
+        const effortVal = effortByExercise[ei] || '';
+        return {
+          name: ex.name,
 
-        sets_completed: Array.from({
-          length: ex.sets || 1,
-        }).filter(
-          (_, si) =>
-            completedSets[
-              `${ei}-${si}`
-            ]
-        ).length,
+          sets_completed: Array.from({
+            length: ex.sets || 1,
+          }).filter(
+            (_, si) =>
+              completedSets[
+                `${ei}-${si}`
+              ]
+          ).length,
 
-        reps_achieved:
-          repsAchieved[ei] ||
-          ex.reps,
+          reps_achieved:
+            repsAchieved[ei] ||
+            ex.reps,
 
-        notes: '',
-      }));
+          ...(weightVal !== null
+            ? { weight_achieved: weightVal }
+            : {}),
+
+          ...(effortVal
+            ? { effort: effortVal }
+            : {}),
+
+          notes: '',
+        };
+      });
 
     const stableLogId =
       typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
@@ -2367,31 +2405,97 @@ export default function LiveWorkout() {
                   </div>
                 )}
 
-                {/* Actual reps input */}
-                <div className="flex items-center gap-3 mb-4">
-                  <span className="text-xs text-muted-foreground flex-shrink-0">
-                    Actual reps:
-                  </span>
+                {/* Actual reps, optional weight & effort inputs */}
+                <div className="space-y-2.5 mb-4">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs text-muted-foreground flex-shrink-0">
+                        Actual reps:
+                      </span>
 
-                  <Input
-                    type="number"
-                    min="0"
-                    placeholder={exercise.reps}
-                    className="h-9 text-sm w-24"
-                    value={
-                      repsAchieved[exIndex] ||
-                      ''
-                    }
-                    onChange={e =>
-                      setRepsAchieved(
-                        prev => ({
-                          ...prev,
-                          [exIndex]:
-                            e.target.value,
-                        })
-                      )
-                    }
-                  />
+                      <Input
+                        type="number"
+                        min="0"
+                        placeholder={exercise.reps}
+                        className="h-9 text-sm w-24"
+                        value={
+                          repsAchieved[exIndex] ||
+                          ''
+                        }
+                        onChange={e =>
+                          setRepsAchieved(
+                            prev => ({
+                              ...prev,
+                              [exIndex]:
+                                e.target.value,
+                            })
+                          )
+                        }
+                      />
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs text-muted-foreground flex-shrink-0">
+                        Weight:
+                      </span>
+
+                      <Input
+                        type="number"
+                        min="0"
+                        step="0.5"
+                        placeholder={effectiveUser?.unit === 'metric' ? 'kg' : 'lbs'}
+                        className="h-9 text-sm w-24"
+                        value={
+                          weightAchieved[exIndex] ||
+                          ''
+                        }
+                        onChange={e =>
+                          setWeightAchieved(
+                            prev => ({
+                              ...prev,
+                              [exIndex]:
+                                e.target.value,
+                            })
+                          )
+                        }
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs text-muted-foreground flex-shrink-0">
+                      Effort:
+                    </span>
+                    <div className="flex gap-1.5">
+                      {[
+                        { value: 'easy', label: 'Easy' },
+                        { value: 'solid', label: 'Solid' },
+                        { value: 'hard', label: 'Hard' },
+                      ].map(opt => {
+                        const active = effortByExercise[exIndex] === opt.value;
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            onClick={() =>
+                              setEffortByExercise(prev => ({
+                                ...prev,
+                                [exIndex]: active ? '' : opt.value,
+                              }))
+                            }
+                            className={cn(
+                              'px-2.5 py-1 rounded-lg text-xs font-medium border transition-colors',
+                              active
+                                ? 'bg-primary text-primary-foreground border-primary'
+                                : 'bg-background text-muted-foreground border-border hover:text-foreground'
+                            )}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
                 </div>
 
                 {/* Set indicators */}
@@ -2446,6 +2550,12 @@ export default function LiveWorkout() {
                     totalSets={totalSets}
                     repsAchieved={
                       repsAchieved[exIndex]
+                    }
+                    weightAchieved={
+                      weightAchieved[exIndex]
+                    }
+                    effort={
+                      effortByExercise[exIndex]
                     }
                     completedSets={
                       completedSets

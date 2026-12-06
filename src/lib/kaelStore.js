@@ -1655,12 +1655,15 @@ export const kaelStore = {
                 const parsedSettings = rawSettings ? JSON.parse(rawSettings) : { ...settings };
                 const currentRestMap = parsedSettings?.manualRestDays || {};
                 if (!currentRestMap[todayKey]) {
+                  const nowIso = new Date().toISOString();
+                  const nextRestMap = {
+                    ...currentRestMap,
+                    [todayKey]: true,
+                  };
                   const nextSettings = {
                     ...parsedSettings,
-                    manualRestDays: {
-                      ...currentRestMap,
-                      [todayKey]: true,
-                    },
+                    manualRestDays: nextRestMap,
+                    settings_updated_at: nowIso,
                   };
                   if (typeof localStorage !== 'undefined') {
                     localStorage.setItem('washek_app_settings', JSON.stringify(nextSettings));
@@ -1670,6 +1673,21 @@ export const kaelStore = {
                       new CustomEvent('washek_app_settings_sync', { detail: nextSettings })
                     );
                   }
+                  try {
+                    if (typeof BroadcastChannel !== 'undefined') {
+                      const bc = new BroadcastChannel('washek_app_settings_bc');
+                      bc.postMessage({ type: 'SETTINGS_UPDATED', settings: nextSettings });
+                      bc.close();
+                    }
+                  } catch {
+                    // ignore BroadcastChannel failures
+                  }
+                  supabaseApi.auth
+                    .updateMe({
+                      manual_rest_days: nextRestMap,
+                      settings_updated_at: nowIso,
+                    })
+                    .catch(() => {});
                   queryClientInstance.invalidateQueries({ queryKey: ['logs'] });
                   queryClientInstance.invalidateQueries({ queryKey: ['programs'] });
                   toast.success('Today has been marked as a Rest Day.');

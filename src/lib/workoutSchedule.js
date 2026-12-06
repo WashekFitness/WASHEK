@@ -246,25 +246,40 @@ export function analyzeScheduleFatigue(workoutDaysInput = [], sessionMinutesInpu
     : isEveryDay
       ? (hasLongBudget ? 4 : 3)
       : count >= 5 || hasExtendedBudget
-        ? (hasLongBudget ? 5 : 4)
+        ? (hasLongBudget ? 4 : 4)
         : 4;
   const maxSetsPerAccessory = hasMicroBudget
     ? 2
     : isEveryDay
-      ? (hasMarathonBudget ? 4 : 3)
+      ? 3
       : count === 6
-        ? (hasExtendedBudget ? 4 : 3)
-        : 4;
+        ? (hasExtendedBudget ? 3 : 3)
+        : hasMarathonBudget
+          ? 4
+          : 3;
+  const maxHardSetsPerSession = hasMicroBudget
+    ? 9
+    : isEveryDay
+      ? (hasMarathonBudget ? 20 : hasLongBudget ? 18 : hasExtendedBudget ? 16 : 15)
+      : count === 6
+        ? (hasMarathonBudget ? 21 : hasLongBudget ? 19 : 17)
+        : hasMarathonBudget
+          ? 24
+          : hasLongBudget
+            ? 22
+            : hasExtendedBudget
+              ? 20
+              : 18;
   const maxExercisesPerSession = hasMicroBudget
     ? 3
     : hasMarathonBudget
-      ? (isEveryDay ? 10 : 14)
+      ? (isEveryDay ? 10 : 12)
       : hasLongBudget
-        ? (isEveryDay ? 8 : 10)
+        ? (isEveryDay ? 9 : 10)
         : hasExtendedBudget
-          ? (isEveryDay ? 7 : 9)
+          ? (isEveryDay ? 8 : 9)
           : isEveryDay
-            ? 5
+            ? 6
             : count === 6
               ? 6
               : 6;
@@ -277,13 +292,15 @@ export function analyzeScheduleFatigue(workoutDaysInput = [], sessionMinutesInpu
     isHighFrequency,
     maxSetsPerCompound,
     maxSetsPerAccessory,
+    maxHardSetsPerSession,
     maxExercisesPerSession,
   };
 }
 
 /**
  * Computes concrete exercise count, working set budget, and block structure
- * so workouts genuinely fill any 20-minute to 3-hour window with zero junk volume.
+ * so workouts deliver strong hypertrophy/strength stimulus within any 20-minute to 3-hour window
+ * without pushing the athlete into overtraining or junk volume.
  */
 export function computeSessionVolumeTarget({
   sessionMinutes = null,
@@ -294,43 +311,48 @@ export function computeSessionVolumeTarget({
   const explicit = Number.isFinite(numericMins) && numericMins >= 15;
   const targetMinutes = explicit ? Math.min(180, Math.max(20, Math.round(numericMins))) : 60;
   const isEveryDay = Boolean(scheduleFatigue?.isEveryDay);
+  const isHighFrequency = Boolean(scheduleFatigue?.isHighFrequency || isEveryDay);
   const isBeginner = String(level || '').toLowerCase() === 'beginner';
 
   if (targetMinutes >= 165) {
-    // 165–180 min (3 hours): 5-block comprehensive athlete session + Zone 2 capacity
+    // 165–180 min (3 hours): optimal non-overtraining strength/hypertrophy volume + full rest + prehab + extended Zone 2 work capacity
     return {
       targetMinutes,
       explicit,
       tier: 'marathon',
-      minExercises: isEveryDay ? 8 : 12,
-      maxExercises: isEveryDay ? 10 : 14,
-      minSets: isEveryDay ? 26 : isBeginner ? 32 : 36,
-      maxSets: isEveryDay ? 34 : isBeginner ? 40 : 48,
-      compoundSets: isEveryDay ? 4 : 5,
-      secondarySets: 4,
+      minExercises: isEveryDay ? 8 : 10,
+      maxExercises: isEveryDay ? 10 : 12,
+      minSets: isEveryDay ? 16 : isBeginner ? 16 : 18,
+      maxSets: isEveryDay ? 22 : isBeginner ? 20 : 24,
+      maxHardResistanceSets: isEveryDay ? 20 : isHighFrequency ? 21 : isBeginner ? 18 : 24,
+      compoundSets: isEveryDay ? 4 : isBeginner ? 3 : 4,
+      secondarySets: 3,
       accessorySets: 3,
-      zone2Minutes: isEveryDay ? 30 : 30,
-      recoveryExercises: 7,
-      recoveryMinutes: 90,
+      zone2Minutes: isEveryDay ? 50 : 40,
+      recoveryExercises: 6,
+      recoveryMinutes: isEveryDay ? 120 : 100,
+      recoveryZone2Minutes: isEveryDay ? 55 : 40,
     };
   }
 
   if (targetMinutes >= 135) {
-    // 135–164 min (2.5 hours): Extended 5-block session with deep weak-point & aerobic finisher
+    // 135–164 min (2.5 hours): Extended 5-block session balancing stimulus and CNS longevity
     return {
       targetMinutes,
       explicit,
       tier: 'ultra',
-      minExercises: isEveryDay ? 7 : 10,
-      maxExercises: isEveryDay ? 9 : 12,
-      minSets: isEveryDay ? 23 : isBeginner ? 28 : 32,
-      maxSets: isEveryDay ? 30 : isBeginner ? 36 : 42,
-      compoundSets: isEveryDay ? 4 : 5,
-      secondarySets: 4,
+      minExercises: isEveryDay ? 7 : 9,
+      maxExercises: isEveryDay ? 9 : 11,
+      minSets: isEveryDay ? 15 : isBeginner ? 15 : 18,
+      maxSets: isEveryDay ? 20 : isBeginner ? 19 : 23,
+      maxHardResistanceSets: isEveryDay ? 18 : isHighFrequency ? 20 : isBeginner ? 18 : 23,
+      compoundSets: isEveryDay ? 4 : isBeginner ? 3 : 4,
+      secondarySets: 3,
       accessorySets: 3,
-      zone2Minutes: 25,
-      recoveryExercises: 7,
-      recoveryMinutes: 80,
+      zone2Minutes: isEveryDay ? 40 : 30,
+      recoveryExercises: 6,
+      recoveryMinutes: 95,
+      recoveryZone2Minutes: isEveryDay ? 45 : 35,
     };
   }
 
@@ -342,14 +364,16 @@ export function computeSessionVolumeTarget({
       tier: 'extended',
       minExercises: isEveryDay ? 6 : 8,
       maxExercises: isEveryDay ? 8 : 10,
-      minSets: isEveryDay ? 20 : isBeginner ? 24 : 28,
-      maxSets: isEveryDay ? 26 : isBeginner ? 30 : 36,
-      compoundSets: 4,
-      secondarySets: 4,
+      minSets: isEveryDay ? 15 : isBeginner ? 14 : 17,
+      maxSets: isEveryDay ? 19 : isBeginner ? 18 : 22,
+      maxHardResistanceSets: isEveryDay ? 18 : isHighFrequency ? 19 : 22,
+      compoundSets: isEveryDay ? 3 : 4,
+      secondarySets: 3,
       accessorySets: 3,
-      zone2Minutes: 15,
+      zone2Minutes: isEveryDay ? 25 : 20,
       recoveryExercises: 6,
-      recoveryMinutes: Math.min(80, Math.round(targetMinutes * 0.65)),
+      recoveryMinutes: Math.min(85, Math.round(targetMinutes * 0.7)),
+      recoveryZone2Minutes: 30,
     };
   }
 
@@ -361,14 +385,16 @@ export function computeSessionVolumeTarget({
       tier: 'long_90',
       minExercises: isEveryDay ? 6 : 7,
       maxExercises: isEveryDay ? 7 : 9,
-      minSets: isEveryDay ? 18 : 24,
-      maxSets: isEveryDay ? 24 : 31,
+      minSets: isEveryDay ? 14 : 18,
+      maxSets: isEveryDay ? 19 : 23,
+      maxHardResistanceSets: isEveryDay ? 17 : isHighFrequency ? 19 : 22,
       compoundSets: isEveryDay ? 3 : 4,
-      secondarySets: 4,
+      secondarySets: 3,
       accessorySets: 3,
-      zone2Minutes: 12,
+      zone2Minutes: 15,
       recoveryExercises: 6,
-      recoveryMinutes: 60,
+      recoveryMinutes: 65,
+      recoveryZone2Minutes: 25,
     };
   }
 
@@ -380,14 +406,16 @@ export function computeSessionVolumeTarget({
       tier: 'long_75',
       minExercises: isEveryDay ? 5 : 6,
       maxExercises: isEveryDay ? 7 : 8,
-      minSets: isEveryDay ? 16 : 20,
-      maxSets: isEveryDay ? 22 : 26,
+      minSets: isEveryDay ? 14 : 16,
+      maxSets: isEveryDay ? 18 : 21,
+      maxHardResistanceSets: isEveryDay ? 16 : isHighFrequency ? 18 : 20,
       compoundSets: isEveryDay ? 3 : 4,
       secondarySets: 3,
       accessorySets: 3,
       zone2Minutes: 10,
       recoveryExercises: 5,
       recoveryMinutes: 50,
+      recoveryZone2Minutes: 20,
     };
   }
 
@@ -399,14 +427,16 @@ export function computeSessionVolumeTarget({
       tier: 'standard',
       minExercises: isEveryDay ? 4 : 5,
       maxExercises: isEveryDay ? 5 : 6,
-      minSets: isEveryDay ? 14 : 17,
-      maxSets: isEveryDay ? 18 : 22,
+      minSets: isEveryDay ? 13 : 15,
+      maxSets: isEveryDay ? 17 : 20,
+      maxHardResistanceSets: isEveryDay ? 15 : isHighFrequency ? 17 : 19,
       compoundSets: isEveryDay ? 3 : 4,
       secondarySets: 3,
       accessorySets: 3,
       zone2Minutes: 10,
       recoveryExercises: 4,
       recoveryMinutes: 40,
+      recoveryZone2Minutes: 15,
     };
   }
 
@@ -418,14 +448,16 @@ export function computeSessionVolumeTarget({
       tier: 'compact',
       minExercises: 4,
       maxExercises: 5,
-      minSets: 13,
-      maxSets: 17,
+      minSets: 12,
+      maxSets: 16,
+      maxHardResistanceSets: isEveryDay ? 14 : 16,
       compoundSets: 3,
       secondarySets: 3,
       accessorySets: 3,
       zone2Minutes: 0,
       recoveryExercises: 4,
       recoveryMinutes: 35,
+      recoveryZone2Minutes: 12,
     };
   }
 
@@ -437,14 +469,16 @@ export function computeSessionVolumeTarget({
       tier: 'express',
       minExercises: 3,
       maxExercises: 4,
-      minSets: 10,
+      minSets: 9,
       maxSets: 13,
+      maxHardResistanceSets: isEveryDay ? 12 : 13,
       compoundSets: 3,
       secondarySets: 3,
       accessorySets: 2,
       zone2Minutes: 0,
       recoveryExercises: 3,
       recoveryMinutes: 25,
+      recoveryZone2Minutes: 10,
     };
   }
 
@@ -457,12 +491,14 @@ export function computeSessionVolumeTarget({
     maxExercises: 3,
     minSets: 6,
     maxSets: 9,
+    maxHardResistanceSets: 9,
     compoundSets: 3,
     secondarySets: 3,
     accessorySets: 2,
     zone2Minutes: 0,
     recoveryExercises: 3,
     recoveryMinutes: 20,
+    recoveryZone2Minutes: 0,
   };
 }
 

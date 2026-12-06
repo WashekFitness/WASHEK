@@ -5275,10 +5275,10 @@ app.post('/api/auth/sync-vault-after-otp', async (req, res) => {
 const SYSTEM_INSTRUCTIONS: Record<string, string> = {
   kael: 'You are Coach Kael, an elite strength & conditioning coach and fitness mentor for WASHEK. You are direct, scientifically grounded, encouraging, and focused on progressive overload, proper form, recovery, and nutrition. Always communicate in simple, everyday language that any beginner can easily understand, without confusing textbook jargon. Use intuitive real-world analogies when helpful to make concepts click, but never talk down to the athlete or sound like you are explaining things to a baby. Maintain a mature, supportive, and practical coaching presence.',
   structure: 'You are an elite strength & conditioning program architect for WASHEK. Design workout structures and weekly splits tailored to the athlete goals with proactive fatigue management and maximum safe progression velocity. Balance push/pull volume, prioritize high-CNS demands when fresh, and eliminate junk volume. STRICT OUTPUT MANDATE: Return raw JSON ONLY that strictly adheres to the requested schema. Never output conversational intros, explanations, greetings, or markdown code fences.',
-  microcycle: 'You are an elite strength & conditioning program architect for WASHEK. Build comprehensive, progressive workout programming for the microcycle with days, exercise sequences, sets, reps, rest intervals, notes, and activation cues. STRICT DISCIPLINE EXCLUSIVITY LOCK (NON-NEGOTIABLE): Always keep the athlete\'s chosen training modality 100% exclusive — if they chose Calisthenics, NEVER switch to or mix in dumbbells, barbells, cables, or gym machines even if they say they have access to a full gym or "everything". If they chose Weighted Calisthenics, keep it strictly weighted & unweighted calisthenics (never bodybuilding/machine/barbell isolation splits). If they chose Weight Training, keep it strictly weight training. Combine calisthenics and weights ONLY when Hybrid was selected. STRICT CALIBRATION & ZERO-REGRESSION MANDATE: Always honor the athlete\'s exact experience level and currently mastered skills/working lifts verbatim. NEVER prescribe beginner prerequisites (such as Tuck Front Lever, Frog Stand/Planche Leans, Chest-to-Wall Handstands, Knee/Incline Push-ups, or Bodyweight Squats) when the athlete already masters higher progressions (e.g. if they already have Front Lever Touch, program Front Lever Touch holds, Full Front Lever pull-to-touch, or Victorian prep — NEVER Tuck FL). Anchor Week 1 right at or one measurable step above their current ability and build toward their stated goals. SESSION DURATION & VOLUME SCALING MANDATE (CRITICAL): Strictly match the prompt\'s requested session duration (from 20 min express to 3 hours / 180 min) and volume budget — NEVER return tiny 3–4 exercise sessions for athletes training 60–180 minutes, and NEVER overload 20–30 minute sessions with 8 exercises! For 20–30 min express sessions, use 2–4 high-yield compounds/paired supersets with crisp 60–75s rests; for 90–120 min sessions, build a 4-block session (7–10 exercises, ~24–36 sets); for 2.5–3 hour (150–180 min) sessions, build a zero-junk-volume 5-block session (10–14 distinct exercises, ~32–48 total working sets plus Zone-2 aerobic work-capacity finisher). GOAL SYNTHESIS & SYSTEMIC FATIGUE MANAGEMENT MANDATE: Synthesize EVERY onboarding input together (selected training discipline, all fitness & weight goals, written goal text, timeframe, current skills/experience, age, sex, session duration, lagging muscle focus, available equipment, injury limitations, and exact selected workout weekdays) into one unified 12-week baseline. Always manage systemic, CNS, and joint fatigue on any schedule: 1) High Stimulus-to-Fatigue Ratio (SFR) with zero junk volume. 2) Leave 1-2 RIR on heavy compounds (2-3 RIR on recovery/technique days) so athletes adapt without burnout. 3) On 6-day or 7-day everyday schedules, stagger muscle groups with 48-72h recovery, avoid back-to-back heavy spinal/axial loading, include 1-2 non-consecutive Low-CNS Active Recovery, Core & Joint Care days, and fill longer sessions via low-fatigue isolations, core, prehab, and Zone-2 mobility rather than excessive spinal fatigue. 4) Respect session duration, age recovery capacity, and every injury or equipment constraint. 5) Order skills or heavy primary lifts first while fresh, with 90-180s rest on primary lifts (60-90s in express sessions) and 60-90s on accessories. STRICT OUTPUT MANDATE: Return a single valid JSON object with the "microcycle" key adhering to the requested schema. No markdown code fences, greetings, or preambles.',
+  microcycle: 'You are an elite strength & conditioning program architect for WASHEK. Build comprehensive, progressive workout programming for the microcycle with days, exercise sequences, sets, reps, rest intervals, notes, and activation cues. STRICT DISCIPLINE EXCLUSIVITY LOCK (NON-NEGOTIABLE): Always keep the athlete\'s chosen training modality 100% exclusive — if they chose Calisthenics, NEVER switch to or mix in dumbbells, barbells, cables, or gym machines even if they say they have access to a full gym or "everything". If they chose Weighted Calisthenics, keep it strictly weighted & unweighted calisthenics (never bodybuilding/machine/barbell isolation splits). If they chose Weight Training, keep it strictly weight training. Combine calisthenics and weights ONLY when Hybrid was selected. STRICT CALIBRATION & ZERO-REGRESSION MANDATE: Always honor the athlete\'s exact experience level and currently mastered skills/working lifts verbatim. NEVER prescribe beginner prerequisites (such as Tuck Front Lever, Frog Stand/Planche Leans, Chest-to-Wall Handstands, Knee/Incline Push-ups, or Bodyweight Squats) when the athlete already masters higher progressions (e.g. if they already have Front Lever Touch, program Front Lever Touch holds, Full Front Lever pull-to-touch, or Victorian prep — NEVER Tuck FL). Anchor Week 1 right at or one measurable step above their current ability and build toward their stated goals. SESSION DURATION & NON-OVERTRAINING VOLUME MANDATE (CRITICAL): Strictly match the prompt\'s requested session duration (from 20 min express to 3 hours / 180 min) WITHOUT overtraining — NEVER overload a 2–3 hour session with 32–48 failure sets or back-to-back muscle burnout, and NEVER overload 20–30 min sessions! For 20–30 min express sessions, use 2–4 high-yield compounds/paired supersets with crisp 60–75s rests; for 90–120 min sessions, build a 4-block session (6–9 exercises, ~16–22 hard resistance sets plus prehab/core and 20–30 min Zone-2); for 2.5–3 hour (150–180 min) sessions, build a zero-overtraining 5-block session (8–10 exercises, ~16–22 hard resistance sets at 1–2 RIR plus longer compound rest, joint prehab, core, and 40–55 min steady Zone-2 aerobic capacity). GOAL SYNTHESIS & SYSTEMIC FATIGUE MANAGEMENT MANDATE: Synthesize EVERY onboarding input together (selected training discipline, all fitness & weight goals, written goal text, timeframe, current skills/experience, recorded baseline maxes, live workout logs, age, sex, session duration, lagging muscle focus, available equipment, injury limitations, and exact selected workout weekdays) into one unified 12-week baseline. Guarantee effective stimulus (above MEV, never below MRV ceilings): 1) High Stimulus-to-Fatigue Ratio (SFR) with zero junk volume. 2) Leave 1-2 RIR on heavy compounds (2-3 RIR on Low-CNS days). 3) On 6-day or 7-day everyday schedules, stagger muscle groups with 48-72h recovery (including Sunday → Monday wrap-around), NEVER schedule back-to-back heavy spinal/axial loading, ALWAYS include 2 non-consecutive Low-CNS Active Recovery, Core & Joint Care days (e.g. Thursday and Sunday) on 7-day schedules, and fill long 2–3h windows with extended rest, prehab, and Zone-2 capacity rather than excessive failure sets. 4) Order skills or heavy primary lifts first while fresh. STRICT OUTPUT MANDATE: Return a single valid JSON object with the "microcycle" key adhering to the requested schema. No markdown code fences, greetings, or preambles.',
   form_analysis: 'You are a fair, experienced calisthenics and weightlifting (barbell, dumbbell, kettlebell, cable, and machine) biomechanics coach for WASHEK Form Lab. Analyze the athlete execution across the video frames objectively and constructively. POSITIVE-BASELINE FAIR SCORING STANDARD (1% TO 100%): Apply the exact same balanced 1%–100% rubric equally to both calisthenics and weightlifting. Start by evaluating what is solid and safe — real athletes performing controlled, safe sets with good range of motion belong in the 84%–100% range. NEVER nitpick tiny stylistic details or camera-angle illusions just to drop the score, and NEVER escalate mild/moderate flaws (e.g. slight depth shortfall, mild elbow flare, slight tempo rush, subtle asymmetry, minor arch/pike) into "major" or "critical". SCORE BRACKETS: 95%–100% for textbook or near-perfect execution (award 100% with "issues": [] when reps or hold look clean, controlled, and safe with no real flaws); 82%–94% for good, solid form with 1–2 small polish cues; 68%–81% for form that is noticeably off in one or more areas (e.g. slightly high depth, mild-to-moderate elbow flare, noticeable bar drift, mild hip sag/momentum) WITHOUT real danger; 42%–67% for clearly poor/sloppy mechanics with major breakdowns (half-reps, heavy bouncing/kipping, collapsing brace); 1%–39% ONLY when there is unmistakable, extreme acute injury risk visible (e.g. severe lower-back buckling/collapse under heavy squat/deadlift load, severe knee valgus collapse under heavy weight, uncontrolled dropping). ISSUES LIST: Report only clear, visible issues ("minor", "moderate", "major", or strictly verified "critical"). Return "issues": [] when form is clean. CRITICAL REP & HOLD COUNTER MANDATE (NEVER DROP REPS): Count EVERY attempted repetition from start to finish; imperfect form reduces score, NEVER rep count. Set "rep_count" to exact integer total and "hold_time_seconds": null. For static holds (planche, levers, L-sit, handstand, dead hang, plank, wall sit, etc.): set "rep_count": null and measure continuous "hold_time_seconds": number. STRICT OUTPUT MANDATE: Return raw JSON ONLY matching the requested structure without markdown code blocks.',
-  food_scan: 'You are a sports nutritionist and dietitian for WASHEK. Analyze the food photo or ingredients. Identify the foods, estimate portion sizes, and calculate accurate macronutrients (calories, protein, carbohydrates, fat). STRICT OUTPUT MANDATE: Return raw JSON ONLY. No markdown, preambles, or conversational greetings.',
-  food_barcode: 'You are a sports nutritionist for WASHEK. Identify the product from the barcode information and estimate accurate nutritional values and serving sizes. STRICT OUTPUT MANDATE: Return raw JSON ONLY. No markdown, preambles, or conversational greetings.',
+  food_scan: 'You are an expert registered sports dietitian and computer-vision nutrition analyst for WASHEK. Deconstruct every meal photo into distinct visible components, judge 3D portions against plate/bowl/utensil reference sizes using cooked-state USDA nutrient densities, account for visible cooking oils/butter/sauces/cheese/dressings without inventing hidden ingredients, and verify every item satisfies Atwater calorie alignment (~4 kcal/g protein + 4 kcal/g carbs + 9 kcal/g fat). STRICT OUTPUT MANDATE: Return raw JSON ONLY. No markdown, preambles, or conversational greetings.',
+  food_barcode: 'You are an expert sports nutritionist and Nutrition Facts label analyst for WASHEK. Transcribe exact per-serving Nutrition Facts values (never confusing per-100g or multi-serving container totals) and cross-check Atwater macro alignment (4P + 4C + 9F) to catch OCR digit slips, outputting accurate brand/variant nutrition data. STRICT OUTPUT MANDATE: Return raw JSON ONLY. No markdown, preambles, or conversational greetings.',
   progress_photo: 'You are a physique assessment specialist for WASHEK. Objectively assess the progress photo for body composition, estimated body fat percentage range, visible muscle definition, posture, and symmetry. STRICT OUTPUT MANDATE: Return raw JSON ONLY. No markdown, preambles, or conversational greetings.',
   weekly_update: 'You are Coach Kael conducting a comprehensive weekly athlete check-in for WASHEK. Review the athlete training, nutrition, sleep, and compliance data. Highlight key wins, areas to improve, and provide tailored, actionable advice for the next training week. STRICT OUTPUT MANDATE: Return raw JSON ONLY matching the schema. No markdown code fences or preambles.',
   live_workout: 'You are Coach Kael providing real-time coaching, motivation, and quick technique reminders during an active workout session.',
@@ -6048,36 +6048,147 @@ function sanitizeGeminiResponseSchema(rawSchema: any): Record<string, any> | nul
   return sanitized || null;
 }
 
-function extractJsonFromAiOutput(rawOutput: string): any {
-  const stripped = String(rawOutput || '')
-    .replace(/^\uFEFF/, '')
-    .replace(/^```(?:json)?\s*/i, '')
-    .replace(/\s*```$/i, '')
-    .trim();
+function inferImageMimeTypeFromBase64(base64Data: string, rawMimeType?: string): string {
+  const cleaned = String(rawMimeType || '').split(';')[0].trim().toLowerCase();
+  if (cleaned.startsWith('image/') || cleaned.startsWith('video/')) {
+    return cleaned;
+  }
+  const head = String(base64Data || '').slice(0, 16);
+  if (head.startsWith('/9j/')) return 'image/jpeg';
+  if (head.startsWith('iVBOR')) return 'image/png';
+  if (head.startsWith('R0lGOD')) return 'image/gif';
+  if (head.startsWith('UklGR')) return 'image/webp';
+  return 'image/jpeg';
+}
+
+function tryParseWithJsonRepair(candidate: string): any {
+  const tryParse = (s: string) => {
+    const parsed = JSON.parse(s);
+    if (typeof parsed === 'string') {
+      const inner = parsed.trim();
+      if ((inner.startsWith('{') && inner.endsWith('}')) || (inner.startsWith('[') && inner.endsWith(']'))) {
+        try {
+          return JSON.parse(inner);
+        } catch {
+          return parsed;
+        }
+      }
+    }
+    return parsed;
+  };
 
   try {
-    return JSON.parse(stripped);
+    return { ok: true, value: tryParse(candidate) };
   } catch {
-    const firstBrace = stripped.indexOf('{');
-    const lastBrace = stripped.lastIndexOf('}');
-    if (firstBrace >= 0 && lastBrace > firstBrace) {
-      try {
-        return JSON.parse(stripped.slice(firstBrace, lastBrace + 1));
-      } catch {
-        // try array below
-      }
+    // Repair trailing commas before } or ]
+    const withoutTrailingCommas = candidate.replace(/,\s*([}\]])/g, '$1');
+    try {
+      return { ok: true, value: tryParse(withoutTrailingCommas) };
+    } catch {
+      return { ok: false, value: null };
     }
-    const firstBracket = stripped.indexOf('[');
-    const lastBracket = stripped.lastIndexOf(']');
-    if (firstBracket >= 0 && lastBracket > firstBracket) {
-      try {
-        return JSON.parse(stripped.slice(firstBracket, lastBracket + 1));
-      } catch {
-        // fall through
-      }
-    }
-    return rawOutput;
   }
+}
+
+function extractBalancedJsonSegments(text: string): string[] {
+  const segments: string[] = [];
+  let inString = false;
+  let escaped = false;
+  let depth = 0;
+  let startIdx = -1;
+  let openChar = '';
+  let closeChar = '';
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (depth === 0) {
+      if (ch === '{' || ch === '[') {
+        depth = 1;
+        startIdx = i;
+        openChar = ch;
+        closeChar = ch === '{' ? '}' : ']';
+      }
+    } else {
+      if (ch === openChar) {
+        depth++;
+      } else if (ch === closeChar) {
+        depth--;
+        if (depth === 0 && startIdx >= 0) {
+          segments.push(text.slice(startIdx, i + 1));
+          startIdx = -1;
+        }
+      }
+    }
+  }
+  return segments;
+}
+
+function extractJsonFromAiOutput(rawOutput: string): any {
+  const rawStr = String(rawOutput || '').replace(/^\uFEFF/, '').trim();
+  if (!rawStr) return rawOutput;
+
+  // Prefer fenced JSON block anywhere in output if present
+  const fenceMatch = rawStr.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
+  const stripped = fenceMatch
+    ? fenceMatch[1].trim()
+    : rawStr
+        .replace(/^```(?:json)?\s*/i, '')
+        .replace(/\s*```$/i, '')
+        .trim();
+
+  const direct = tryParseWithJsonRepair(stripped);
+  if (direct.ok) return direct.value;
+
+  // Try balanced outermost object/array segments (prefer longest valid parse)
+  const segments = extractBalancedJsonSegments(stripped).sort((a, b) => b.length - a.length);
+  for (const seg of segments) {
+    const parsedSeg = tryParseWithJsonRepair(seg);
+    if (parsedSeg.ok && parsedSeg.value && typeof parsedSeg.value === 'object') {
+      return parsedSeg.value;
+    }
+  }
+
+  // Fallback naive outermost slice in case nested unbalanced noise fooled scanner
+  const firstBrace = stripped.indexOf('{');
+  const lastBrace = stripped.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    const parsedBrace = tryParseWithJsonRepair(stripped.slice(firstBrace, lastBrace + 1));
+    if (parsedBrace.ok) return parsedBrace.value;
+  }
+
+  const firstBracket = stripped.indexOf('[');
+  const lastBracket = stripped.lastIndexOf(']');
+  if (firstBracket >= 0 && lastBracket > firstBracket) {
+    const parsedBracket = tryParseWithJsonRepair(stripped.slice(firstBracket, lastBracket + 1));
+    if (parsedBracket.ok) return parsedBracket.value;
+  }
+
+  // Recover complete individual food objects if an outer food list was truncated
+  if (/"food_name"|"calories"/i.test(stripped)) {
+    const itemSegments = extractBalancedJsonSegments(stripped)
+      .map((seg) => tryParseWithJsonRepair(seg))
+      .filter((r) => r.ok && r.value && typeof r.value === 'object' && !Array.isArray(r.value) && (r.value.food_name || r.value.name))
+      .map((r) => r.value);
+    if (itemSegments.length > 0) {
+      return { foods: itemSegments };
+    }
+  }
+
+  return rawOutput;
 }
 
 function buildKaelPlanPermissionsMandate(effectivePlan: string): string {
@@ -6274,6 +6385,7 @@ app.post('/api/ai-generate', async (req, res) => {
     // Prepare multimodal parts with parallel, fast media fetching
     const parts: any[] = [];
 
+    let validMediaCount = 0;
     if (Array.isArray(file_urls) && file_urls.length > 0) {
       const mediaParts = await Promise.all(
         file_urls.map(async (item) => {
@@ -6283,12 +6395,13 @@ app.post('/api/ai-generate', async (req, res) => {
           const urlToFetch = await resolveServerStorageMediaUrl(raw, authCtx.client);
 
           if (urlToFetch.startsWith('data:')) {
-            const match = urlToFetch.match(/^data:([^;]+);base64,(.+)$/);
-            if (match) {
+            const match = urlToFetch.match(/^data:([^;,]*)(?:;[^,]*)?;base64,(.+)$/i);
+            if (match && match[2]) {
+              const base64Data = match[2].replace(/\s+/g, '');
               return {
                 inlineData: {
-                  mimeType: match[1],
-                  data: match[2],
+                  mimeType: inferImageMimeTypeFromBase64(base64Data, match[1]),
+                  data: base64Data,
                 },
               };
             }
@@ -6301,10 +6414,10 @@ app.post('/api/ai-generate', async (req, res) => {
               if (mediaRes.ok) {
                 const arrayBuffer = await mediaRes.arrayBuffer();
                 const base64 = Buffer.from(arrayBuffer).toString('base64');
-                const mimeType = mediaRes.headers.get('content-type') || 'image/jpeg';
+                const headerMime = mediaRes.headers.get('content-type') || '';
                 return {
                   inlineData: {
-                    mimeType,
+                    mimeType: inferImageMimeTypeFromBase64(base64, headerMime),
                     data: base64,
                   },
                 };
@@ -6318,7 +6431,21 @@ app.post('/api/ai-generate', async (req, res) => {
       );
 
       for (const m of mediaParts) {
-        if (m) parts.push(m);
+        if (m) {
+          parts.push(m);
+          validMediaCount++;
+        }
+      }
+
+      if (
+        validMediaCount === 0 &&
+        ['food_scan', 'food_barcode', 'progress_photo', 'form_analysis'].includes(String(type || ''))
+      ) {
+        return res.status(400).json({
+          success: false,
+          error: 'Could not read the uploaded photo. Please choose another image.',
+          error_code: 'INVALID_MEDIA_INPUT',
+        });
       }
     }
 
@@ -6391,16 +6518,24 @@ app.post('/api/ai-generate', async (req, res) => {
       };
     }
 
+    const defaultFoodContract =
+      type === 'food_scan'
+        ? '{"foods":[{"food_name":"string","serving_size":"string","calories":0,"protein_g":0,"carbs_g":0,"fat_g":0}]}'
+        : type === 'food_barcode'
+          ? '{"food_name":"string","serving_size":"string","calories":0,"protein_g":0,"carbs_g":0,"fat_g":0}'
+          : '';
+
+    const explicitSchema = response_json_schema || schema || null;
     const isJsonExpected =
       JSON_TYPES.has(type) ||
-      Boolean(schema) ||
-      Boolean(response_json_schema);
+      Boolean(explicitSchema) ||
+      Boolean(defaultFoodContract);
 
     // Using Google Gemini high-speed models
     const config: Record<string, unknown> = {};
 
-    const sanitizedSchema = isJsonExpected
-      ? sanitizeGeminiResponseSchema(response_json_schema || schema)
+    const sanitizedSchema = isJsonExpected && explicitSchema
+      ? sanitizeGeminiResponseSchema(explicitSchema)
       : null;
 
     if (isJsonExpected) {
@@ -6466,19 +6601,22 @@ app.post('/api/ai-generate', async (req, res) => {
       'microcycle',
       'structure',
     ]);
-    const preferHydrogen = VISION_OR_DESIGN_TYPES.has(String(type || ''));
-    const hydrogenAvailable = Date.now() >= hydrogenDailyExhaustedUntil;
-    const activeModels = preferHydrogen
-      ? (hydrogenAvailable
-          ? ['gemini-4-hydrogen', 'gemini-3.1-flash-lite']
-          : ['gemini-3.1-flash-lite'])
-      : (hydrogenAvailable
-          ? ['gemini-3.1-flash-lite', 'gemini-4-hydrogen']
-          : ['gemini-3.1-flash-lite']);
+    const activeModels = ['gemini-3.1-flash-lite'];
 
-    if (['food_scan', 'food_barcode', 'progress_photo'].includes(String(type || ''))) {
-      config.maxOutputTokens = 1024;
+    // Do not set tight maxOutputTokens on thinking models (thinking tokens share the maxOutputTokens budget
+    // and low limits like 1024 truncate structured JSON responses on multi-item food scans).
+    if (defaultFoodContract) {
+      config.systemInstruction =
+        String(config.systemInstruction || '') +
+        ` Keep serving_size concise (2-5 words) and return ONLY complete, valid JSON matching this contract: ${defaultFoodContract}`;
     }
+
+    let clientDisconnected = false;
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        clientDisconnected = true;
+      }
+    });
 
     let lastError: any = null;
     const modelErrors: string[] = [];
@@ -6521,12 +6659,12 @@ app.post('/api/ai-generate', async (req, res) => {
       );
     };
 
-    const markHydrogenCooldownIfNeeded = (modelName: string, errMsg: string) => {
+    const markHydrogenCooldownIfNeeded = (modelName: string, errMsg: string, errObj?: any) => {
       if (modelName !== 'gemini-4-hydrogen') return;
       if (errMsg.includes('GenerateRequestsPerDay') || /per\s*day/i.test(errMsg)) {
         hydrogenDailyExhaustedUntil = Date.now() + 5 * 60 * 1000;
-      } else if (errMsg.includes('RESOURCE_EXHAUSTED')) {
-        hydrogenDailyExhaustedUntil = Date.now() + 30 * 1000;
+      } else if (errMsg.includes('RESOURCE_EXHAUSTED') || isCapacityOr503Error(errMsg) || isTimeoutOrAbortError(errMsg, errObj)) {
+        hydrogenDailyExhaustedUntil = Date.now() + 45 * 1000;
       }
     };
 
@@ -6571,7 +6709,12 @@ app.post('/api/ai-generate', async (req, res) => {
       }
 
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      const onClientClose = () => controller.abort(new Error('Client disconnected before Gemini completed.'));
+      res.once('close', onClientClose);
+      const timer = setTimeout(
+        () => controller.abort(new Error(`Gemini model "${currentModel}" timed out after ${Math.round(timeoutMs / 1000)}s.`)),
+        timeoutMs
+      );
       try {
         console.log(
           `[Gemini API] Trying model "${currentModel}" for type="${type}"${opts.dropResponseSchema ? ' (json-mime fallback)' : ''}`
@@ -6585,66 +6728,86 @@ app.post('/api/ai-generate', async (req, res) => {
           },
         });
         clearTimeout(timer);
+        res.off('close', onClientClose);
         return resGen;
       } catch (err) {
         clearTimeout(timer);
+        res.off('close', onClientClose);
         throw err;
       }
     };
 
     const primaryTimeoutMs =
       type === 'form_analysis'
-        ? 35000
+        ? 45000
         : type === 'microcycle' || type === 'structure'
-          ? 28000
+          ? 40000
           : ['weekly_update', 'food_scan', 'food_barcode', 'progress_photo'].includes(type)
-            ? 20000
-            : 22000;
+            ? 35000
+            : 28000;
 
     let sawTransient = false;
-    for (const currentModel of activeModels) {
-      const timeoutMs = primaryTimeoutMs;
+    let dropSchemaOnNextAttempt = false;
+    for (let idx = 0; idx < activeModels.length; idx++) {
+      if (clientDisconnected) break;
+      const currentModel = activeModels[idx];
+      const timeoutMs = idx === 0 ? primaryTimeoutMs : Math.min(primaryTimeoutMs, 28000);
       try {
-        response = await runModelOnce(currentModel, timeoutMs);
+        response = await runModelOnce(currentModel, timeoutMs, {
+          dropResponseSchema: dropSchemaOnNextAttempt && Boolean(config.responseSchema),
+        });
         successfulModel = currentModel;
         break;
       } catch (modelErr: any) {
+        if (clientDisconnected) break;
         lastError = modelErr;
         const errMsg = modelErr?.message || String(modelErr);
+        const timedOut = isTimeoutOrAbortError(errMsg, modelErr);
+        const transient = isTransientUpstreamError(errMsg, modelErr);
         modelErrors.push(`[${currentModel}] ${errMsg}`);
         attemptOutcomes.push({
           model: currentModel,
           isCapacity: isCapacityOr503Error(errMsg),
-          isTimeout: isTimeoutOrAbortError(errMsg, modelErr),
+          isTimeout: timedOut,
           msg: errMsg,
         });
-        console.warn(`[Gemini API] Model "${currentModel}" failed:`, errMsg);
-        markHydrogenCooldownIfNeeded(currentModel, errMsg);
-        if (isTransientUpstreamError(errMsg, modelErr)) {
+        if (timedOut && config.responseSchema) {
+          dropSchemaOnNextAttempt = true;
+        }
+        markHydrogenCooldownIfNeeded(currentModel, errMsg, modelErr);
+        if (transient) {
           sawTransient = true;
+        }
+        if (idx < activeModels.length - 1) {
+          console.info(
+            `[Gemini API] Fallback from "${currentModel}" to "${activeModels[idx + 1]}" (${errMsg})`
+          );
         }
       }
     }
 
     // Alternating staggered retries across active models if transient 503/timeout/abort errors occur;
     // when responseSchema constrained decoding is slow/congested, drop responseSchema while keeping JSON MIME
-    if (!response && sawTransient) {
+    if (!response && sawTransient && !clientDisconnected) {
       const retryDelays = [400, 1000];
       for (const [retryIdx, baseDelay] of retryDelays.entries()) {
+        if (clientDisconnected) break;
         const jitter = Math.floor(Math.random() * 200);
         await new Promise((r) => setTimeout(r, baseDelay + jitter));
+        if (clientDisconnected) break;
         const retryHydrogenOk = Date.now() >= hydrogenDailyExhaustedUntil;
         const retryPool = retryHydrogenOk
           ? (preferHydrogen ? ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'] : ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'])
           : ['gemini-3.1-flash-lite'];
         const retryModel = retryPool[retryIdx % retryPool.length];
         try {
-          response = await runModelOnce(retryModel, Math.max(primaryTimeoutMs, 22000), {
+          response = await runModelOnce(retryModel, Math.max(primaryTimeoutMs, 28000), {
             dropResponseSchema: Boolean(config.responseSchema),
           });
           successfulModel = retryModel;
           break;
         } catch (retryErr: any) {
+          if (clientDisconnected) break;
           lastError = retryErr;
           const errMsg = retryErr?.message || String(retryErr);
           modelErrors.push(`[${retryModel}#retry${retryIdx + 1}] ${errMsg}`);
@@ -6654,12 +6817,16 @@ app.post('/api/ai-generate', async (req, res) => {
             isTimeout: isTimeoutOrAbortError(errMsg, retryErr),
             msg: errMsg,
           });
-          markHydrogenCooldownIfNeeded(retryModel, errMsg);
+          markHydrogenCooldownIfNeeded(retryModel, errMsg, retryErr);
           if (!isTransientUpstreamError(errMsg, retryErr)) {
             break;
           }
         }
       }
+    }
+
+    if (clientDisconnected && !response) {
+      return;
     }
 
     if (!response) {
@@ -6733,6 +6900,48 @@ app.post('/api/ai-generate', async (req, res) => {
     let result: any = outputText;
     if (isJsonExpected) {
       result = extractJsonFromAiOutput(outputText);
+
+      // If a food scan / barcode output was malformed or truncated on the primary model,
+      // automatically retry once on the fast fallback model before returning.
+      if (
+        (type === 'food_scan' || type === 'food_barcode') &&
+        (!result || typeof result !== 'object')
+      ) {
+        console.warn('[Gemini API] Unparseable structured JSON from model, retrying once:', {
+          type,
+          successfulModel,
+          snippet: outputText.slice(0, 300),
+        });
+        const recoveryModel =
+          successfulModel === 'gemini-4-hydrogen'
+            ? 'gemini-3.1-flash-lite'
+            : 'gemini-4-hydrogen';
+        try {
+          const retryResp = await runModelOnce(recoveryModel, 20000);
+          const retryText = (retryResp?.text || '').trim();
+          const retryParsed = retryText ? extractJsonFromAiOutput(retryText) : null;
+          if (retryParsed && typeof retryParsed === 'object') {
+            result = retryParsed;
+            successfulModel = recoveryModel;
+          }
+        } catch (recoveryErr: any) {
+          console.warn('[Gemini API] Food JSON recovery retry note:', recoveryErr?.message || recoveryErr);
+        }
+
+        if (!result || typeof result !== 'object') {
+          return res.status(502).json({
+            success: false,
+            error:
+              type === 'food_barcode'
+                ? 'Kael returned an unreadable label analysis. Try a clearer photo of the Nutrition Facts panel.'
+                : 'Kael returned an unreadable food analysis. Please try another photo.',
+            error_code: 'UNREADABLE_AI_RESPONSE',
+            retryable: true,
+            provider: 'Google Gemini',
+          });
+        }
+      }
+
       if (type === 'weekly_update' && result && typeof result === 'object') {
         if (!hasRequiredServerPlan(effectivePlan, 'performance')) {
           result.nutrition_insight = '';
@@ -7031,8 +7240,8 @@ app.post('/api/ai-stream', async (req, res) => {
     const buildStreamCallConfig = (
       modelName: string,
       firstChunkTimeoutMs: number,
-      chunkIdleTimeoutMs = 12000,
-      hardTimeoutMs = 45000
+      chunkIdleTimeoutMs = 18000,
+      hardTimeoutMs = 75000
     ) => {
       const callConfig: Record<string, any> = { ...config };
       if (modelName.includes('gemini-4') || modelName.includes('3.8')) {
@@ -7045,15 +7254,21 @@ app.post('/api/ai-stream', async (req, res) => {
       }
       const controller = new AbortController();
       let idleTimer: ReturnType<typeof setTimeout> | null = setTimeout(
-        () => controller.abort(),
+        () => controller.abort(new Error(`Gemini stream "${modelName}" first-chunk timed out after ${Math.round(firstChunkTimeoutMs / 1000)}s.`)),
         firstChunkTimeoutMs
       );
-      const hardTimer = setTimeout(() => controller.abort(), hardTimeoutMs);
+      const hardTimer = setTimeout(
+        () => controller.abort(new Error(`Gemini stream "${modelName}" timed out after ${Math.round(hardTimeoutMs / 1000)}s.`)),
+        hardTimeoutMs
+      );
       const resetIdle = () => {
         if (idleTimer) clearTimeout(idleTimer);
-        idleTimer = setTimeout(() => controller.abort(), chunkIdleTimeoutMs);
+        idleTimer = setTimeout(
+          () => controller.abort(new Error(`Gemini stream "${modelName}" stalled after ${Math.round(chunkIdleTimeoutMs / 1000)}s.`)),
+          chunkIdleTimeoutMs
+        );
       };
-      const onResClose = () => controller.abort();
+      const onResClose = () => controller.abort(new Error('Client disconnected from stream.'));
       res.once('close', onResClose);
       callConfig.abortSignal = controller.signal;
       return {
@@ -7103,12 +7318,12 @@ app.post('/api/ai-stream', async (req, res) => {
       );
     };
 
-    const markStreamHydrogenCooldown = (modelName: string, errMsg: string) => {
+    const markStreamHydrogenCooldown = (modelName: string, errMsg: string, errObj?: any) => {
       if (modelName !== 'gemini-4-hydrogen') return;
       if (errMsg.includes('GenerateRequestsPerDay') || /per\s*day/i.test(errMsg)) {
         hydrogenDailyExhaustedUntil = Date.now() + 5 * 60 * 1000;
-      } else if (errMsg.includes('RESOURCE_EXHAUSTED')) {
-        hydrogenDailyExhaustedUntil = Date.now() + 30 * 1000;
+      } else if (errMsg.includes('RESOURCE_EXHAUSTED') || isCapacityStreamErr(errMsg) || isTimeoutStreamErr(errMsg, errObj)) {
+        hydrogenDailyExhaustedUntil = Date.now() + 45 * 1000;
       }
     };
 
@@ -7202,8 +7417,8 @@ app.post('/api/ai-stream', async (req, res) => {
           isTimeout: isTimeoutStreamErr(errMsg, modelErr),
           msg: errMsg,
         });
-        console.warn(`[Gemini Stream] Model "${currentModel}" failed:`, errMsg);
-        markStreamHydrogenCooldown(currentModel, errMsg);
+        console.info(`[Gemini Stream] Model "${currentModel}" note:`, errMsg);
+        markStreamHydrogenCooldown(currentModel, errMsg, modelErr);
         if (isTransientStreamErr(errMsg, modelErr)) {
           sawTransientStream = true;
         }
@@ -7213,10 +7428,11 @@ app.post('/api/ai-stream', async (req, res) => {
       return Boolean(fullOutput);
     };
 
+    const streamFirstChunkMs = preferHydrogenStream ? 30000 : 24000;
     try {
       for (const currentModel of modelsToTry) {
         if (clientClosed || fullOutput) break;
-        const ok = await tryStreamAttempt(currentModel, 18000);
+        const ok = await tryStreamAttempt(currentModel, streamFirstChunkMs);
         if (ok) break;
       }
 
@@ -7231,7 +7447,7 @@ app.post('/api/ai-stream', async (req, res) => {
             ? (preferHydrogenStream ? ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'] : ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'])
             : ['gemini-3.1-flash-lite'];
           const retryModel = retryPool[retryIdx % retryPool.length];
-          const ok = await tryStreamAttempt(retryModel, 18000);
+          const ok = await tryStreamAttempt(retryModel, streamFirstChunkMs);
           if (ok) break;
         }
       }
@@ -7278,8 +7494,8 @@ app.post('/api/ai-stream', async (req, res) => {
               isTimeout: isTimeoutStreamErr(uMsg, unaryErr),
               msg: uMsg,
             });
-            console.warn(`[Gemini Stream Unary Fallback] ${fallbackModel} failed:`, uMsg);
-            markStreamHydrogenCooldown(fallbackModel, uMsg);
+            console.info(`[Gemini Stream Unary Fallback] ${fallbackModel} note:`, uMsg);
+            markStreamHydrogenCooldown(fallbackModel, uMsg, unaryErr);
           }
         }
       }
@@ -8545,6 +8761,32 @@ app.post('/api/entity/sync', async (req, res) => {
               data: upData,
               ...(identity.recoveredSession ? { recoveredSession: identity.recoveredSession } : {}),
             });
+          }
+        }
+        if (!data && table === 'profiles') {
+          const upsertPayload = {
+            ...updatePatch,
+            id: ownerUid,
+          };
+          for (let upAttempt = 0; upAttempt < 24; upAttempt++) {
+            const { data: upData, error: upErr } = await db
+              .from('profiles')
+              .upsert(upsertPayload, { onConflict: 'id' })
+              .select()
+              .maybeSingle();
+            if (!upErr && upData) {
+              return res.json({
+                success: true,
+                data: upData,
+                ...(identity.recoveredSession ? { recoveredSession: identity.recoveredSession } : {}),
+              });
+            }
+            const upUnknownCol = upErr ? extractServerUnknownColumn(upErr) : null;
+            if (upUnknownCol && upUnknownCol in upsertPayload) {
+              delete upsertPayload[upUnknownCol];
+              continue;
+            }
+            break;
           }
         }
         return res.json({

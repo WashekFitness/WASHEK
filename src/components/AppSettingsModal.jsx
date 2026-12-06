@@ -472,7 +472,7 @@ export default function AppSettingsModal({ triggerClassName, iconClassName } = {
     updateSettings,
   } = useAppSettings();
 
-  const { logout, user, deleteAccount, changePassword } = useAuth();
+  const { logout, user, setUser, deleteAccount, changePassword } = useAuth();
   const navigate = useNavigate();
   const { isLocked: isProgramLocked, remainingDays: programRemainingDays } = useProgramCooldown(user);
 
@@ -807,9 +807,11 @@ export default function AppSettingsModal({ triggerClassName, iconClassName } = {
 
 
   const save = () => {
+    const nowIso = new Date().toISOString();
     const nextSettings = {
       ...local,
       language: local.language || 'English',
+      settings_updated_at: nowIso,
     };
 
     updateSettings(nextSettings);
@@ -818,15 +820,16 @@ export default function AppSettingsModal({ triggerClassName, iconClassName } = {
       const rawUser = localStorage.getItem('washek_user');
       if (rawUser) {
         const parsed = JSON.parse(rawUser);
-        localStorage.setItem(
-          'washek_user',
-          JSON.stringify({
-            ...parsed,
-            country: nextSettings.country,
-            language: nextSettings.language,
-            unit: nextSettings.unit,
-          })
-        );
+        const merged = {
+          ...parsed,
+          theme: nextSettings.theme,
+          country: nextSettings.country,
+          language: nextSettings.language,
+          unit: nextSettings.unit,
+          settings_updated_at: nowIso,
+        };
+        localStorage.setItem('washek_user', JSON.stringify(merged));
+        setUser?.((prev) => (prev ? { ...prev, ...merged } : prev));
       }
     } catch {
       // ignore storage sync fallback error
@@ -834,9 +837,11 @@ export default function AppSettingsModal({ triggerClassName, iconClassName } = {
 
     supabaseApi.auth
       .updateMe({
+        theme: nextSettings.theme,
         country: nextSettings.country,
         language: nextSettings.language,
         unit: nextSettings.unit,
+        settings_updated_at: nowIso,
       })
       .catch(() => {});
 

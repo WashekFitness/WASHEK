@@ -348,14 +348,15 @@ async function getProfile(userId, preferredToken = '') {
 
 function normalizeUser(authUser, profile = {}) {
   const safeProfile = profile || {};
+  const meta = authUser?.user_metadata || {};
   const firstName =
     safeProfile.first_name ||
-    authUser.user_metadata?.first_name ||
+    meta.first_name ||
     '';
 
   const lastName =
     safeProfile.last_name ||
-    authUser.user_metadata?.last_name ||
+    meta.last_name ||
     '';
 
   const fullName =
@@ -363,12 +364,12 @@ function normalizeUser(authUser, profile = {}) {
     [firstName, lastName]
       .filter(Boolean)
       .join(' ') ||
-    authUser.user_metadata?.full_name ||
+    meta.full_name ||
     authUser.email ||
     'Athlete';
 
   const detectedTz = getUserTimeZone();
-  const effectiveTz = safeProfile.timezone || detectedTz;
+  const effectiveTz = safeProfile.timezone || meta.timezone || detectedTz;
 
   // Auto-sync detected timezone to profile in background if missing (only for genuine Supabase sessions)
   if (
@@ -387,14 +388,77 @@ function normalizeUser(authUser, profile = {}) {
       .catch(() => {});
   }
 
-  const cleansedAvatar = safeProfile.avatar_url && !isLogo(safeProfile.avatar_url) ? safeProfile.avatar_url : null;
+  // Resolve avatar_url across profiles table and auth user_metadata using timestamp precedence
+  const metaAvatarTs = meta.avatar_updated_at ? new Date(meta.avatar_updated_at).getTime() : 0;
+  const profUpdatedTs = safeProfile.updated_at ? new Date(safeProfile.updated_at).getTime() : 0;
+  const hasProfileAvatarCol = Object.prototype.hasOwnProperty.call(safeProfile, 'avatar_url');
+  const hasMetaAvatar = Object.prototype.hasOwnProperty.call(meta, 'avatar_url');
+  let rawAvatar = null;
+  if (hasMetaAvatar && metaAvatarTs > profUpdatedTs) {
+    rawAvatar = meta.avatar_url;
+  } else if (hasProfileAvatarCol && safeProfile.avatar_url !== undefined) {
+    rawAvatar = safeProfile.avatar_url;
+  } else if (hasMetaAvatar) {
+    rawAvatar = meta.avatar_url;
+  }
+  const cleansedAvatar = rawAvatar && !isLogo(rawAvatar) ? rawAvatar : null;
+
+  const metaMergedFields = {};
+  const syncableMetaKeys = [
+    'theme',
+    'country',
+    'language',
+    'unit',
+    'manual_rest_days',
+    'settings_updated_at',
+    'training_type',
+    'fitness_level',
+    'primary_goal',
+    'goal_timeframe',
+    'available_equipment',
+    'training_requirements',
+    'weight_goals',
+    'fitness_goals',
+    'current_skills',
+    'age',
+    'gender',
+    'weight_lbs',
+    'height_inches',
+    'height_cm',
+    'training_days',
+    'session_minutes',
+    'active_program_id',
+    'last_program_generated_at',
+    'calorie_target',
+    'protein_target',
+    'carbs_target',
+    'fat_target',
+  ];
+  for (const key of syncableMetaKeys) {
+    if (safeProfile[key] !== undefined && safeProfile[key] !== null) {
+      metaMergedFields[key] = safeProfile[key];
+    } else if (meta[key] !== undefined && meta[key] !== null) {
+      metaMergedFields[key] = meta[key];
+    }
+  }
+  // If user_metadata holds a newer settings_updated_at timestamp (e.g. theme/manual_rest_days or language changed on another device), prefer its settings
+  const metaSettingsTs = meta.settings_updated_at ? new Date(meta.settings_updated_at).getTime() : 0;
+  if (metaSettingsTs >= profUpdatedTs) {
+    for (const sk of ['theme', 'country', 'language', 'unit', 'manual_rest_days', 'settings_updated_at']) {
+      if (meta[sk] !== undefined && meta[sk] !== null) {
+        metaMergedFields[sk] = meta[sk];
+      }
+    }
+  }
 
   return enforceUserSubscriptionState({
+    ...metaMergedFields,
     ...safeProfile,
+    ...metaMergedFields,
     id: authUser.id,
     email: authUser.email,
-    role: safeProfile.role || authUser.user_metadata?.role || 'user',
-    onboarded: safeProfile.onboarded ?? false,
+    role: safeProfile.role || meta.role || 'user',
+    onboarded: safeProfile.onboarded ?? meta.onboarded ?? false,
     subscription_plan: safeProfile.subscription_plan || safeProfile.plan || 'free',
     subscription_status: safeProfile.subscription_status || 'inactive',
     avatar_url: cleansedAvatar,
@@ -419,6 +483,19 @@ let lastMeFetchedAt = 0;
 let lastBgPaidVerifyAt = 0;
 const ME_FRESH_TTL_MS = 3000;
 const PAID_BG_VERIFY_TTL_MS = 60000;
+
+export function broadcastProfileSync(type = 'PROFILE_UPDATED', detail = {}) {
+  if (typeof window === 'undefined') return;
+  try {
+    if (typeof BroadcastChannel !== 'undefined') {
+      const bc = new BroadcastChannel('washek_profile_sync');
+      bc.postMessage({ type, ...detail, ts: Date.now() });
+      bc.close();
+    }
+  } catch {
+    // ignore BroadcastChannel failures
+  }
+}
 
 export function invalidateCurrentUserCache() {
   lastMeFetchedAt = 0;
@@ -495,6 +572,24 @@ export function resetClientAccountState(options = {}) {
         }
       }
       keysToRemove.forEach((k) => localStorage.removeItem(k));
+      try {
+        const rawAppSettings = localStorage.getItem('washek_app_settings');
+        if (rawAppSettings) {
+          const parsedSettings = JSON.parse(rawAppSettings);
+          const cleanedSettings = {
+            ...(parsedSettings && typeof parsedSettings === 'object' ? parsedSettings : {}),
+            manualRestDays: {},
+          };
+          delete cleanedSettings.settings_updated_at;
+          delete cleanedSettings.languageExplicitlySet;
+          localStorage.setItem('washek_app_settings', JSON.stringify(cleanedSettings));
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('washek_app_settings_sync', { detail: cleanedSettings }));
+          }
+        }
+      } catch {
+        // ignore settings reset error
+      }
     } catch {
       // ignore
     }
@@ -617,9 +712,9 @@ async function currentUser(forceFresh = false) {
   }
 
   inFlightMePromise = (async () => {
-    // Query live Supabase auth user and profile (skip remote RTTs on local vault sessions)
+    // Query live Supabase auth user and profile
     try {
-      const user = await requireUser();
+      let user = await requireUser();
       const isLocalVault =
         Boolean(user?._isLocalVault) || String(user?.uid || user?.id || '').startsWith('usr_');
 
@@ -636,7 +731,16 @@ async function currentUser(forceFresh = false) {
       if (isLocalVault) {
         profile = storedProfile ? { ...storedProfile } : null;
       } else {
-        profile = await getProfile(user.id);
+        const [freshAuthRes, fetchedProfile] = await Promise.all([
+          forceFresh
+            ? supabase.auth.getUser().catch(() => ({ data: { user: null } }))
+            : Promise.resolve({ data: { user: null } }),
+          getProfile(user.id),
+        ]);
+        if (freshAuthRes?.data?.user?.id && freshAuthRes.data.user.id === user.id) {
+          user = freshAuthRes.data.user;
+        }
+        profile = fetchedProfile;
         hasRemoteProfile = Boolean(profile);
       }
 
@@ -3459,11 +3563,12 @@ async function streamAI({
   });
 
   const streamController = new AbortController();
-  let streamHardTimer = setTimeout(() => streamController.abort(), 75000);
+  const isHeavyStreamType = ['microcycle', 'structure', 'form_analysis', 'progress_photo'].includes(String(type || ''));
+  let streamHardTimer = setTimeout(() => streamController.abort(), isHeavyStreamType ? 95000 : 80000);
   let stallTimer = null;
   const resetStallTimer = () => {
     if (stallTimer) clearTimeout(stallTimer);
-    stallTimer = setTimeout(() => streamController.abort(), 25000);
+    stallTimer = setTimeout(() => streamController.abort(), 35000);
   };
   let lastStreamFailure = null;
 
@@ -3736,7 +3841,8 @@ async function invokeAI({
     });
 
     const invokeController = new AbortController();
-    const invokeTimer = setTimeout(() => invokeController.abort(), 55000);
+    const isHeavyInvokeType = ['microcycle', 'structure', 'form_analysis', 'progress_photo'].includes(String(type || ''));
+    const invokeTimer = setTimeout(() => invokeController.abort(), isHeavyInvokeType ? 95000 : 75000);
     let res;
     try {
       res = await fetch('/api/ai-generate', {
@@ -3826,7 +3932,15 @@ async function invokeAI({
             ...(typeof data.result === 'object' && data.result !== null ? data.result : {}),
           };
         }
-        return data.result ?? data;
+        if (data.result === null || data.result === undefined || data.result === '') {
+          return {
+            __ai_error: true,
+            message: 'Coach Kael returned an empty response. Please try again.',
+            code: 'EMPTY_AI_RESPONSE',
+            details: data,
+          };
+        }
+        return data.result;
       }
       if (data?.error) {
         return {
@@ -4085,17 +4199,38 @@ export const supabaseApi = {
   auth: {
     me: currentUser,
     updateMe: async (patch) => {
-      const user = await requireUser();
+      let user = await requireUser();
       const safePatch = { ...patch };
       delete safePatch.id;
       delete safePatch.user_id;
       delete safePatch.subscription_plan;
       delete safePatch.subscription_status;
+      delete safePatch.subscription_tier;
+      delete safePatch.plan;
+      delete safePatch.tier;
       delete safePatch.stripe_customer_id;
       delete safePatch.stripe_subscription_id;
       delete safePatch.stripe_price_id;
       delete safePatch.subscription_cancelled_at;
+      delete safePatch.subscription_grace_until;
       delete safePatch.subscription_updated_at;
+      delete safePatch.has_used_trial;
+      delete safePatch.trial_used;
+      delete safePatch.role;
+      delete safePatch.is_admin;
+
+      // Guard against saving large inline data/blob URLs to remote DB or auth metadata
+      for (const mediaCol of ['avatar_url', 'photo_url']) {
+        if (typeof safePatch[mediaCol] === 'string') {
+          const val = safePatch[mediaCol].trim();
+          if ((val.startsWith('data:') || val.startsWith('blob:')) && val.length > 512) {
+            delete safePatch[mediaCol];
+          }
+        }
+      }
+
+      const nowIso = new Date().toISOString();
+      const dbPatch = { ...safePatch, updated_at: nowIso };
 
       let data = null;
       let directErr = null;
@@ -4103,7 +4238,7 @@ export const supabaseApi = {
       if (!user?._isLocalVault) {
         activeSession = await ensureSupabaseSessionReady();
         if (activeSession?.user?.id && !activeSession?._sdkNotSynced) {
-          let attemptPatch = { ...safePatch };
+          let attemptPatch = { ...dbPatch };
           for (let attempt = 0; attempt < 24; attempt++) {
             const res = await supabase
               .from('profiles')
@@ -4130,13 +4265,42 @@ export const supabaseApi = {
       if (!data) {
         const synced = await callServerEntitySync('profiles', 'update', {
           id: user.id,
-          payload: safePatch,
+          payload: dbPatch,
           preferredToken: activeSession?.access_token || '',
         });
         if (synced?.data) {
           data = synced.data;
-        } else if (directErr && !user?._isLocalVault) {
+        } else if (directErr && !user?._isLocalVault && synced?.success === false) {
           throw errorFrom(directErr, 'Unable to update your profile.');
+        }
+      }
+
+      // Mirror safe profile/preference updates to Supabase Auth user_metadata so fields like theme,
+      // manual_rest_days, avatar_url, calorie targets, etc. sync reliably across every device.
+      if (!user?._isLocalVault && activeSession?.user?.id && !activeSession?._sdkNotSynced) {
+        try {
+          const metaPatch = { ...safePatch, profile_updated_at: nowIso };
+          delete metaPatch.photo_url;
+          if ('avatar_url' in safePatch) {
+            metaPatch.avatar_updated_at = nowIso;
+          }
+          if (
+            'theme' in safePatch ||
+            'country' in safePatch ||
+            'language' in safePatch ||
+            'unit' in safePatch ||
+            'manual_rest_days' in safePatch
+          ) {
+            metaPatch.settings_updated_at = safePatch.settings_updated_at || nowIso;
+          }
+          if (Object.keys(metaPatch).length > 0) {
+            const { data: updAuthData } = await supabase.auth.updateUser({ data: metaPatch });
+            if (updAuthData?.user) {
+              user = updAuthData.user;
+            }
+          }
+        } catch {
+          // Non-blocking user_metadata mirror
         }
       }
 
@@ -4147,7 +4311,7 @@ export const supabaseApi = {
           return {};
         }
       })();
-      const updatedUser = normalizeUser(user, { ...storedPrev, ...safePatch, ...(data || {}) });
+      const updatedUser = normalizeUser(user, { ...storedPrev, ...(data || {}), ...safePatch });
       if (updatedUser.onboarded) {
         markUserOnboarded(user.id, user.email);
       }
@@ -4157,6 +4321,15 @@ export const supabaseApi = {
         localStorage.setItem('washek_user', JSON.stringify(updatedUser));
       } catch {
         // ignore storage error
+      }
+      try {
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('washek-profile-updated', { detail: { profile: updatedUser } }));
+          window.dispatchEvent(new Event('washek_user_changed'));
+        }
+        broadcastProfileSync('PROFILE_UPDATED', { user: updatedUser });
+      } catch {
+        // ignore event broadcast errors
       }
       return updatedUser;
     },

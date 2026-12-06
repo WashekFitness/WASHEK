@@ -211,8 +211,26 @@ export function AppSettingsProvider({ children }) {
 
     const handleExternalSync = (event) => {
       if (!event?.detail || typeof event.detail !== 'object') return;
-      setSettings(normalizeAppSettings(event.detail, defaultSettings));
+      const next = normalizeAppSettings(event.detail, defaultSettings);
+      saveSettings(next);
+      setSettings(next);
     };
+
+    let bc = null;
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        bc = new BroadcastChannel('washek_app_settings_bc');
+        bc.onmessage = (event) => {
+          if (event?.data?.type === 'SETTINGS_UPDATED' && event.data?.settings) {
+            const next = normalizeAppSettings(event.data.settings, defaultSettings);
+            saveSettings(next);
+            setSettings(next);
+          }
+        };
+      }
+    } catch {
+      // ignore BroadcastChannel errors
+    }
 
     window.addEventListener(
       'storage',
@@ -232,16 +250,31 @@ export function AppSettingsProvider({ children }) {
         'washek_app_settings_sync',
         handleExternalSync
       );
+      bc?.close();
     };
   }, []);
 
-  const updateSettings = useCallback((patch = {}) => {
+  const broadcastAppSettings = useCallback((nextSettings) => {
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        const bc = new BroadcastChannel('washek_app_settings_bc');
+        bc.postMessage({ type: 'SETTINGS_UPDATED', settings: nextSettings });
+        bc.close();
+      }
+    } catch {
+      // ignore BroadcastChannel failures
+    }
+  }, []);
+
+  const updateSettings = useCallback((patch = {}, { fromRemote = false } = {}) => {
+    const nowIso = patch?.settings_updated_at || (fromRemote ? undefined : new Date().toISOString());
     setSettings((previous) => {
       const next = normalizeAppSettings(
         {
           ...previous,
           ...patch,
-          ...('language' in patch ? { languageExplicitlySet: true } : {}),
+          ...(nowIso ? { settings_updated_at: nowIso } : {}),
+          ...(!fromRemote && 'language' in patch ? { languageExplicitlySet: true } : {}),
           theme:
             patch.theme === 'light' || patch.theme === 'dark'
               ? patch.theme
@@ -251,12 +284,17 @@ export function AppSettingsProvider({ children }) {
       );
 
       saveSettings(next);
+      if (!fromRemote) {
+        broadcastAppSettings(next);
+      }
       return next;
     });
-  }, []);
+  }, [broadcastAppSettings]);
 
   const toggleManualRestDay = useCallback((dateKey) => {
     if (!dateKey) return;
+    const nowIso = new Date().toISOString();
+    let syncedMap = null;
     setSettings((previous) => {
       const currentMap = previous?.manualRestDays || {};
       const nextMap = { ...currentMap };
@@ -265,14 +303,27 @@ export function AppSettingsProvider({ children }) {
       } else {
         nextMap[dateKey] = true;
       }
+      syncedMap = nextMap;
       const next = {
         ...previous,
         manualRestDays: nextMap,
+        settings_updated_at: nowIso,
       };
       saveSettings(next);
+      broadcastAppSettings(next);
       return next;
     });
-  }, []);
+    if (syncedMap) {
+      import('@/lib/supabaseApi')
+        .then(({ supabaseApi }) =>
+          supabaseApi.auth.updateMe({
+            manual_rest_days: syncedMap,
+            settings_updated_at: nowIso,
+          })
+        )
+        .catch(() => {});
+    }
+  }, [broadcastAppSettings]);
 
   const isRestDayMarked = useCallback(
     (dateKey) => {

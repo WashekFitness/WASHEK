@@ -594,6 +594,7 @@ function tryParseJson(value: string) {
   cleaned = cleaned
     .replace(/^\s*\{\s*\{\s*/, '{') // leading {{\n  or {\n{
     .replace(/\s*\}\s*\}\s*$/, '}') // trailing }}
+    .replace(/,\s*([}\]])/g, '$1')
     .trim();
 
   // 1. Straight parse.
@@ -688,7 +689,6 @@ function tryParseJson(value: string) {
   }
 
   // 4. Last-ditch: second opening brace → last closing brace
-  //    (covers the exact log you posted).
   const firstBrace = cleaned.indexOf('{');
   const secondBrace =
     firstBrace >= 0 ? cleaned.indexOf('{', firstBrace + 1) : -1;
@@ -696,6 +696,16 @@ function tryParseJson(value: string) {
   if (secondBrace >= 0 && lastBrace > secondBrace) {
     try {
       return JSON.parse(cleaned.slice(secondBrace, lastBrace + 1));
+    } catch {
+      // check array below
+    }
+  }
+
+  const firstBracket = cleaned.indexOf('[');
+  const lastBracket = cleaned.lastIndexOf(']');
+  if (firstBracket >= 0 && lastBracket > firstBracket) {
+    try {
+      return JSON.parse(cleaned.slice(firstBracket, lastBracket + 1));
     } catch {
       // no recoverable JSON
     }
@@ -805,11 +815,12 @@ async function callGoogleGemini(
     if (!url) continue;
 
     if (url.startsWith('data:')) {
-      const match = url.match(/^data:([^;]+);base64,(.+)$/);
-      if (match) {
+      const match = url.match(/^data:([^;,]*)(?:;[^,]*)?;base64,(.+)$/i);
+      if (match && match[2]) {
+        const mime = match[1] && match[1].includes('/') ? match[1] : 'image/jpeg';
         parts.push({
           inlineData: {
-            mimeType: match[1],
+            mimeType: mime,
             data: match[2],
           },
         });
@@ -848,6 +859,7 @@ async function callGoogleGemini(
     type === 'live_workout_adjustment' ||
     type === 'form_analysis' ||
     type === 'food_scan' ||
+    type === 'food_barcode' ||
     type === 'progress_photo' ||
     type === 'weekly_update';
 
@@ -857,7 +869,7 @@ async function callGoogleGemini(
   };
 
   const response = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent?key=${apiKey}`,
+    `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent?key=${apiKey}`,
     {
       method: 'POST',
       headers: {
@@ -872,10 +884,17 @@ async function callGoogleGemini(
     throw new Error(raw?.error?.message || `Google Gemini request failed with status ${response.status}`);
   }
 
-  const outputText = raw?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+  const candidateParts = raw?.candidates?.[0]?.content?.parts || [];
+  const outputText = Array.isArray(candidateParts)
+    ? candidateParts
+        .filter((p: any) => !p?.thought && typeof p?.text === 'string')
+        .map((p: any) => p.text)
+        .join('')
+        .trim()
+    : '';
   return {
     outputText,
-    model: 'gemini-4-hydrogen',
+    model: 'gemini-3.1-flash-lite',
     usage: raw?.usageMetadata || null,
   };
 }

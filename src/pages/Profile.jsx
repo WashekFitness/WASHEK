@@ -81,27 +81,20 @@ export default function Profile() {
   useEffect(() => {
     if (authUser) {
       setUser((prev) => {
-        if (
-          prev?.id === authUser.id &&
-          prev?.subscription_plan === authUser.subscription_plan &&
-          prev?.subscription_status === authUser.subscription_status &&
-          prev?.avatar_url === authUser.avatar_url &&
-          prev?.kael_msg_count === authUser.kael_msg_count &&
-          prev?.kael_msg_month === authUser.kael_msg_month
-        ) {
-          return prev;
+        if (!prev) return authUser;
+        try {
+          if (JSON.stringify(prev) === JSON.stringify(authUser)) {
+            return prev;
+          }
+        } catch {
+          // fallback to shallow replace
         }
-        return authUser;
+        return { ...prev, ...authUser };
       });
     }
-  }, [
-    authUser?.id,
-    authUser?.subscription_plan,
-    authUser?.subscription_status,
-    authUser?.avatar_url,
-    authUser?.kael_msg_count,
-    authUser?.kael_msg_month,
-  ]);
+  }, [authUser]);
+
+  const avatarUploadInFlightRef = useRef(false);
 
   const fileInputRef = useRef(null);
 
@@ -129,57 +122,90 @@ export default function Profile() {
 
   const avatarKey = `${user?.id || user?.email || 'default'}_${user?.avatar_url || ''}_${user?.photo_url || ''}`;
 
+  // Resolve avatarUrl with Supabase user.avatar_url as authoritative cross-device source of truth
   useEffect(() => {
-    if (user?.id || user?.email) {
-      const userKey = user.id || user.email;
-      const isExplicitlyRemoved = localStorage.getItem('washek_avatar_explicitly_removed') === 'true';
+    let cancelled = false;
+    if (!(user?.id || user?.email)) return;
 
-      const candidate =
-        localStorage.getItem(`washek_custom_avatar_${userKey}`) ||
-        localStorage.getItem('washek_custom_avatar') ||
-        (!isExplicitlyRemoved ? (user.avatar_url || user.photo_url) : null);
+    const userKey = user.id || user.email;
+    const remoteAvatar = user.avatar_url || (user.photo_url && !String(user.photo_url).startsWith('data:') ? user.photo_url : null) || null;
 
-      // Guarantee that if the user does not have a custom picture, the logo is NEVER filled in!
-      if (candidate && !isLogo(candidate)) {
-        const isRawStoragePath =
-          !String(candidate).startsWith('data:') &&
-          !String(candidate).startsWith('blob:') &&
-          !String(candidate).startsWith('http://') &&
-          !String(candidate).startsWith('https://');
-        if (isRawStoragePath) {
-          supabaseApi.storage
-            .resolveMediaUrl(candidate, 3600)
-            .then((resolved) => {
-              if (resolved) setAvatarUrl(resolved);
-            })
-            .catch(() => setAvatarUrl(candidate));
-        } else {
-          setAvatarUrl(candidate);
-        }
-      } else {
-        // If candidate was a logo, cleanse it immediately across all storage layers so it never returns!
-        if (candidate && isLogo(candidate)) {
-          try {
-            localStorage.removeItem(`washek_custom_avatar_${userKey}`);
-            localStorage.removeItem('washek_custom_avatar');
-            const stored = localStorage.getItem('washek_user');
-            if (stored) {
-              const parsed = JSON.parse(stored);
-              parsed.avatar_url = null;
-              parsed.photo_url = null;
-              localStorage.setItem('washek_user', JSON.stringify(parsed));
-            }
-          } catch (_err) {
-            // Ignore storage cleanup error
-          }
-
-          if (user?.id) {
-            supabaseApi.auth.updateMe({ avatar_url: null }).catch(() => {});
-          }
-        }
-        setAvatarUrl(null);
-      }
+    if (avatarUploadInFlightRef.current) {
+      return;
     }
+
+    // If Supabase cleared avatar_url (e.g. removed on another device/window), clear local avatar caches immediately
+    if (!remoteAvatar) {
+      try {
+        localStorage.removeItem(`washek_custom_avatar_${userKey}`);
+        localStorage.removeItem(`washek_custom_avatar_src_${userKey}`);
+        localStorage.removeItem('washek_custom_avatar');
+      } catch {
+        // ignore storage cleanup error
+      }
+      setAvatarUrl(null);
+      return;
+    }
+
+    if (isLogo(remoteAvatar)) {
+      try {
+        localStorage.removeItem(`washek_custom_avatar_${userKey}`);
+        localStorage.removeItem(`washek_custom_avatar_src_${userKey}`);
+        localStorage.removeItem('washek_custom_avatar');
+        const stored = localStorage.getItem('washek_user');
+        if (stored) {
+          const parsed = JSON.parse(stored);
+          parsed.avatar_url = null;
+          parsed.photo_url = null;
+          localStorage.setItem('washek_user', JSON.stringify(parsed));
+        }
+      } catch {
+        // Ignore storage cleanup error
+      }
+      if (user?.id) {
+        supabaseApi.auth.updateMe({ avatar_url: null }).catch(() => {});
+      }
+      setAvatarUrl(null);
+      return;
+    }
+
+    try {
+      localStorage.removeItem('washek_avatar_explicitly_removed');
+      const cachedSrc = localStorage.getItem(`washek_custom_avatar_src_${userKey}`) || '';
+      const cachedImg = localStorage.getItem(`washek_custom_avatar_${userKey}`) || '';
+      // Reuse local cropped data URL cache only when it matches the exact current remote avatar path
+      if (cachedSrc === remoteAvatar && cachedImg && cachedImg.startsWith('data:') && !isLogo(cachedImg)) {
+        setAvatarUrl(cachedImg);
+        return;
+      }
+    } catch {
+      // ignore local cache check error
+    }
+
+    const isRawStoragePath =
+      !String(remoteAvatar).startsWith('data:') &&
+      !String(remoteAvatar).startsWith('blob:') &&
+      !String(remoteAvatar).startsWith('http://') &&
+      !String(remoteAvatar).startsWith('https://');
+
+    if (isRawStoragePath) {
+      supabaseApi.storage
+        .resolveMediaUrl(remoteAvatar, 3600)
+        .then((resolved) => {
+          if (!cancelled) {
+            setAvatarUrl(resolved || null);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setAvatarUrl(null);
+        });
+    } else {
+      setAvatarUrl(remoteAvatar);
+    }
+
+    return () => {
+      cancelled = true;
+    };
   }, [avatarKey]);
 
   const handleImageUpload = (e) => {
@@ -212,25 +238,15 @@ export default function Profile() {
 
   const handleSaveAdjustedAvatar = async (croppedDataUrl) => {
     const userKey = user?.id || user?.email || 'default';
+    avatarUploadInFlightRef.current = true;
+
     try {
       localStorage.removeItem('washek_avatar_explicitly_removed');
       localStorage.setItem(`washek_custom_avatar_${userKey}`, croppedDataUrl);
+      localStorage.setItem(`washek_custom_avatar_src_${userKey}`, 'pending');
       localStorage.setItem('washek_custom_avatar', croppedDataUrl);
-      const stored = localStorage.getItem('washek_user');
-      if (stored) {
-        const parsed = JSON.parse(stored);
-        parsed.avatar_url = croppedDataUrl;
-        parsed.photo_url = croppedDataUrl;
-        localStorage.setItem('washek_user', JSON.stringify(parsed));
-      }
     } catch (storageErr) {
       console.warn('LocalStorage error storing avatar:', storageErr);
-    }
-
-    // Update in-memory user states immediately
-    setUser((prev) => (prev ? { ...prev, avatar_url: croppedDataUrl, photo_url: croppedDataUrl } : prev));
-    if (setAuthUser) {
-      setAuthUser((prev) => (prev ? { ...prev, avatar_url: croppedDataUrl, photo_url: croppedDataUrl } : prev));
     }
 
     setAvatarUrl(croppedDataUrl);
@@ -238,7 +254,7 @@ export default function Profile() {
     setImageToAdjust(null);
     window.dispatchEvent(new CustomEvent('washek_avatar_changed', { detail: { avatarUrl: croppedDataUrl } }));
 
-    // Upload avatar to Supabase Storage and persist path to profiles table
+    // Upload avatar to Supabase Storage and persist path to Supabase profiles & user_metadata
     try {
       const blobRes = await fetch(croppedDataUrl);
       const blob = await blobRes.blob();
@@ -249,21 +265,40 @@ export default function Profile() {
         folder: 'avatars',
       });
       const remoteAvatarValue = uploaded?.path || uploaded?.file_url;
-      if (remoteAvatarValue) {
-        await supabaseApi.auth.updateMe({ avatar_url: remoteAvatarValue }).catch(() => {});
+      if (!remoteAvatarValue) {
+        throw new Error('Missing uploaded avatar path.');
       }
+
+      try {
+        localStorage.setItem(`washek_custom_avatar_src_${userKey}`, remoteAvatarValue);
+      } catch {
+        // ignore
+      }
+
+      const updatedRemoteUser = await supabaseApi.auth.updateMe({ avatar_url: remoteAvatarValue });
+      const nextAvatarField = updatedRemoteUser?.avatar_url || remoteAvatarValue;
+
+      setUser((prev) => (prev ? { ...prev, ...(updatedRemoteUser || {}), avatar_url: nextAvatarField, photo_url: nextAvatarField } : prev));
+      if (setAuthUser) {
+        setAuthUser((prev) => (prev ? { ...prev, ...(updatedRemoteUser || {}), avatar_url: nextAvatarField, photo_url: nextAvatarField } : prev));
+      }
+      toast.success('Profile picture synced across your devices.');
     } catch (uploadErr) {
       console.warn('[Profile] Remote avatar upload note:', uploadErr?.message || uploadErr);
+      toast.error('Saved locally, but could not sync profile picture to cloud. Check your connection and try again.');
+    } finally {
+      avatarUploadInFlightRef.current = false;
     }
   };
 
-  const handleRemoveAvatar = (e) => {
+  const handleRemoveAvatar = async (e) => {
     e?.stopPropagation();
     const userKey = user?.id || user?.email || 'default';
     const previousAvatar = user?.avatar_url;
     try {
       localStorage.setItem('washek_avatar_explicitly_removed', 'true');
       localStorage.removeItem(`washek_custom_avatar_${userKey}`);
+      localStorage.removeItem(`washek_custom_avatar_src_${userKey}`);
       localStorage.removeItem('washek_custom_avatar');
       const stored = localStorage.getItem('washek_user');
       if (stored) {
@@ -276,15 +311,6 @@ export default function Profile() {
       console.warn('LocalStorage remove error:', err);
     }
 
-    if (previousAvatar && !String(previousAvatar).startsWith('data:') && !String(previousAvatar).startsWith('blob:')) {
-      supabaseApi.storage.deleteFile?.(previousAvatar).catch(() => {});
-    }
-
-    if (user?.id) {
-      supabaseApi.auth.updateMe({ avatar_url: null }).catch(() => {});
-    }
-
-    // Update local and auth states
     setUser((prev) => (prev ? { ...prev, avatar_url: null, photo_url: null } : prev));
     if (setAuthUser) {
       setAuthUser((prev) => (prev ? { ...prev, avatar_url: null, photo_url: null } : prev));
@@ -292,6 +318,18 @@ export default function Profile() {
 
     setAvatarUrl(null);
     window.dispatchEvent(new CustomEvent('washek_avatar_changed', { detail: { avatarUrl: null } }));
+
+    if (previousAvatar && !String(previousAvatar).startsWith('data:') && !String(previousAvatar).startsWith('blob:')) {
+      supabaseApi.storage.deleteFile?.(previousAvatar).catch(() => {});
+    }
+
+    if (user?.id) {
+      try {
+        await supabaseApi.auth.updateMe({ avatar_url: null, photo_url: null });
+      } catch (err) {
+        toast.error(err?.message || 'Could not remove profile picture in cloud.');
+      }
+    }
   };
 
 
@@ -305,14 +343,6 @@ export default function Profile() {
           if (isLogo(currentUser.avatar_url) || isLogo(currentUser.photo_url)) {
             currentUser.avatar_url = null;
             currentUser.photo_url = null;
-          }
-          if (localStorage.getItem('washek_avatar_explicitly_removed') === 'true') {
-            const userKey = currentUser.id || currentUser.email;
-            const hasNew = localStorage.getItem(`washek_custom_avatar_${userKey}`) || localStorage.getItem('washek_custom_avatar');
-            if (!hasNew) {
-              currentUser.avatar_url = null;
-              currentUser.photo_url = null;
-            }
           }
           setUser((prev) => {
             if (!prev) return currentUser;
@@ -335,14 +365,12 @@ export default function Profile() {
                   }
                 : {};
             const nextUser = { ...currentUser, ...mergedSub };
-            if (
-              prev.id === nextUser.id &&
-              prev.avatar_url === nextUser.avatar_url &&
-              prev.subscription_plan === nextUser.subscription_plan &&
-              prev.subscription_status === nextUser.subscription_status &&
-              prev.full_name === nextUser.full_name
-            ) {
-              return prev;
+            try {
+              if (JSON.stringify(prev) === JSON.stringify(nextUser)) {
+                return prev;
+              }
+            } catch {
+              // proceed with nextUser update
             }
             return nextUser;
           });
@@ -357,29 +385,35 @@ export default function Profile() {
     };
   }, [authUser?.id]);
 
-  // Synchronize profile data and program state whenever a new program is generated or profile is saved
+  // Synchronize profile data and program state whenever a new program is generated or profile is saved across tabs/devices
   useEffect(() => {
-    const handleProgramOrProfileUpdate = () => {
+    const handleProgramOrProfileUpdate = (e) => {
       try {
+        if (e?.type === 'storage' && e.key && !['washek_user', 'washek_active_program', 'washek_app_settings'].includes(e.key)) {
+          return;
+        }
         const stored = localStorage.getItem('washek_user');
         if (stored) {
           const parsed = JSON.parse(stored);
           setUser((prev) => ({ ...(prev || {}), ...parsed }));
         }
-      } catch (e) {
+      } catch {
         // ignore
       }
       queryClient.invalidateQueries({ queryKey: ['programs'] });
       queryClient.invalidateQueries({ queryKey: ['profile'] });
+      queryClient.invalidateQueries({ queryKey: ['kael-usage'] });
     };
 
     window.addEventListener('washek-program-updated', handleProgramOrProfileUpdate);
     window.addEventListener('washek-profile-updated', handleProgramOrProfileUpdate);
+    window.addEventListener('washek_user_changed', handleProgramOrProfileUpdate);
     window.addEventListener('storage', handleProgramOrProfileUpdate);
 
     return () => {
       window.removeEventListener('washek-program-updated', handleProgramOrProfileUpdate);
       window.removeEventListener('washek-profile-updated', handleProgramOrProfileUpdate);
+      window.removeEventListener('washek_user_changed', handleProgramOrProfileUpdate);
       window.removeEventListener('storage', handleProgramOrProfileUpdate);
     };
   }, [queryClient]);

@@ -15,6 +15,7 @@ import {
 } from '@/lib/supabase';
 import {
   supabaseApi,
+  broadcastProfileSync,
   flushPendingEntitySync,
   invalidateCurrentUserCache,
   resetClientAccountState,
@@ -190,13 +191,70 @@ export const AuthProvider = ({ children }) => {
       supaUser.email?.split('@')[0] ||
       'Athlete';
 
-    const cleansedAvatar =
-      profileData.avatar_url && !isLogo(profileData.avatar_url)
-        ? profileData.avatar_url
-        : null;
+    const metaAvatarTs = meta.avatar_updated_at ? new Date(meta.avatar_updated_at).getTime() : 0;
+    const profUpdatedTs = profileData.updated_at ? new Date(profileData.updated_at).getTime() : 0;
+    const hasProfileAvatar = Object.prototype.hasOwnProperty.call(profileData, 'avatar_url');
+    const hasMetaAvatar = Object.prototype.hasOwnProperty.call(meta, 'avatar_url');
+    let rawAvatar = null;
+    if (hasMetaAvatar && metaAvatarTs > profUpdatedTs) {
+      rawAvatar = meta.avatar_url;
+    } else if (hasProfileAvatar && profileData.avatar_url !== undefined) {
+      rawAvatar = profileData.avatar_url;
+    } else if (hasMetaAvatar) {
+      rawAvatar = meta.avatar_url;
+    }
+    const cleansedAvatar = rawAvatar && !isLogo(rawAvatar) ? rawAvatar : null;
+
+    const mergedMeta = {};
+    for (const key of [
+      'theme',
+      'country',
+      'language',
+      'unit',
+      'manual_rest_days',
+      'settings_updated_at',
+      'training_type',
+      'fitness_level',
+      'primary_goal',
+      'goal_timeframe',
+      'available_equipment',
+      'training_requirements',
+      'weight_goals',
+      'fitness_goals',
+      'current_skills',
+      'age',
+      'gender',
+      'weight_lbs',
+      'height_inches',
+      'height_cm',
+      'training_days',
+      'session_minutes',
+      'active_program_id',
+      'last_program_generated_at',
+      'calorie_target',
+      'protein_target',
+      'carbs_target',
+      'fat_target',
+    ]) {
+      if (profileData[key] !== undefined && profileData[key] !== null) {
+        mergedMeta[key] = profileData[key];
+      } else if (meta[key] !== undefined && meta[key] !== null) {
+        mergedMeta[key] = meta[key];
+      }
+    }
+    const metaSettingsTs = meta.settings_updated_at ? new Date(meta.settings_updated_at).getTime() : 0;
+    if (metaSettingsTs >= profUpdatedTs) {
+      for (const sk of ['theme', 'country', 'language', 'unit', 'manual_rest_days', 'settings_updated_at']) {
+        if (meta[sk] !== undefined && meta[sk] !== null) {
+          mergedMeta[sk] = meta[sk];
+        }
+      }
+    }
 
     return enforceUserSubscriptionState({
+      ...mergedMeta,
       ...profileData,
+      ...mergedMeta,
       id: supaUser.id,
       email: supaUser.email || meta.email || '',
       first_name: firstName,
@@ -207,7 +265,7 @@ export const AuthProvider = ({ children }) => {
       subscription_status: profileData.subscription_status || 'inactive',
       avatar_url: cleansedAvatar,
       photo_url: cleansedAvatar,
-      onboarded: profileData.onboarded ?? false,
+      onboarded: profileData.onboarded ?? meta.onboarded ?? false,
       created_at: profileData.created_at || supaUser.created_at || new Date().toISOString(),
     });
   }, []);
@@ -895,6 +953,216 @@ export const AuthProvider = ({ children }) => {
       window.removeEventListener('washek_session_recovered', handleSessionRecovered);
     };
   }, []);
+
+  const userRef = useRef(user);
+  useEffect(() => {
+    userRef.current = user;
+  }, [user]);
+
+  // Cross-window/tab synchronization via BroadcastChannel and localStorage storage events
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    let logoutTimer = null;
+
+    const applyIncomingProfile = (incoming) => {
+      if (!incoming || (!incoming.id && !incoming.email)) return;
+      const nextNormalized = enforceUserSubscriptionState(incoming);
+      setUser((prev) => {
+        if (!prev) return nextNormalized;
+        try {
+          if (JSON.stringify(prev) === JSON.stringify(nextNormalized)) {
+            return prev;
+          }
+        } catch {
+          // continue
+        }
+        return nextNormalized;
+      });
+      setIsAuthenticated(true);
+      invalidateCurrentUserCache();
+      queryClientInstance.invalidateQueries({ queryKey: ['profile'] });
+      queryClientInstance.invalidateQueries({ queryKey: ['user_profile'] });
+      queryClientInstance.invalidateQueries({ queryKey: ['kael-usage'] });
+    };
+
+    const handleStorage = (e) => {
+      if (e.key === 'washek_user') {
+        if (!e.newValue) {
+          if (logoutTimer) window.clearTimeout(logoutTimer);
+          logoutTimer = window.setTimeout(() => {
+            try {
+              if (!localStorage.getItem('washek_user')) {
+                lastLoadedTokenRef.current = '';
+                invalidateCurrentUserCache();
+                setUser(null);
+                setIsAuthenticated(false);
+              }
+            } catch {
+              // ignore
+            }
+          }, 180);
+          return;
+        }
+        if (logoutTimer) {
+          window.clearTimeout(logoutTimer);
+          logoutTimer = null;
+        }
+        try {
+          const parsed = JSON.parse(e.newValue);
+          if (parsed?.email) {
+            applyIncomingProfile(parsed);
+          }
+        } catch {
+          // ignore malformed storage value
+        }
+      } else if (e.key === 'washek_active_program') {
+        queryClientInstance.invalidateQueries({ queryKey: ['programs'] });
+        queryClientInstance.invalidateQueries({ queryKey: ['active_program'] });
+        queryClientInstance.invalidateQueries({ queryKey: ['workout-program-cooldown'] });
+      }
+    };
+
+    let bc = null;
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        bc = new BroadcastChannel('washek_profile_sync');
+        bc.onmessage = (e) => {
+          const msg = e?.data;
+          if (!msg || typeof msg !== 'object') return;
+          if (msg.type === 'SIGNED_OUT') {
+            lastLoadedTokenRef.current = '';
+            invalidateCurrentUserCache();
+            setUser(null);
+            setIsAuthenticated(false);
+            return;
+          }
+          if (msg.type === 'PROFILE_UPDATED' && msg.user) {
+            try {
+              localStorage.setItem('washek_user', JSON.stringify(msg.user));
+            } catch {
+              // ignore
+            }
+            applyIncomingProfile(msg.user);
+            window.dispatchEvent(new CustomEvent('washek-profile-updated', { detail: { profile: msg.user } }));
+            window.dispatchEvent(new Event('washek_user_changed'));
+          } else if (msg.type === 'AVATAR_UPDATED') {
+            const cur = userRef.current;
+            if (!cur || (msg.userId && cur.id !== msg.userId)) return;
+            const nextAvatar = msg.avatarUrl ?? null;
+            setUser((prev) => (prev ? { ...prev, avatar_url: nextAvatar, photo_url: nextAvatar } : prev));
+            window.dispatchEvent(new CustomEvent('washek_avatar_changed', { detail: { avatarUrl: nextAvatar } }));
+          } else if (msg.type === 'PROGRAM_UPDATED') {
+            queryClientInstance.invalidateQueries({ queryKey: ['programs'] });
+            queryClientInstance.invalidateQueries({ queryKey: ['active_program'] });
+            queryClientInstance.invalidateQueries({ queryKey: ['progress-programs'] });
+            queryClientInstance.invalidateQueries({ queryKey: ['workout-program-cooldown'] });
+            window.dispatchEvent(new CustomEvent('washek-program-updated'));
+          }
+        };
+      }
+    } catch {
+      // ignore BroadcastChannel failures
+    }
+
+    window.addEventListener('storage', handleStorage);
+    return () => {
+      if (logoutTimer) window.clearTimeout(logoutTimer);
+      window.removeEventListener('storage', handleStorage);
+      bc?.close();
+    };
+  }, []);
+
+  // Cross-device live Supabase Realtime + background sync while authenticated
+  useEffect(() => {
+    const uid = user?.id ? String(user.id) : '';
+    const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    if (!isAuthenticated || !uid || !uuidRegex.test(uid)) return undefined;
+
+    let active = true;
+    let debounceTimer = null;
+
+    const refreshFromRemote = async () => {
+      if (!active) return;
+      try {
+        invalidateCurrentUserCache();
+        const fresh = await supabaseApi.auth.me(true);
+        if (!active || !fresh) return;
+        setUser((prev) => {
+          if (!prev) return fresh;
+          try {
+            if (JSON.stringify(prev) === JSON.stringify(fresh)) return prev;
+          } catch {
+            // continue
+          }
+          return fresh;
+        });
+        queryClientInstance.invalidateQueries({ queryKey: ['profile'] });
+        queryClientInstance.invalidateQueries({ queryKey: ['user_profile'] });
+        queryClientInstance.invalidateQueries({ queryKey: ['kael-usage'] });
+      } catch {
+        // non-blocking remote sync
+      }
+    };
+
+    const scheduleRefresh = () => {
+      if (debounceTimer) window.clearTimeout(debounceTimer);
+      debounceTimer = window.setTimeout(() => {
+        refreshFromRemote();
+      }, 250);
+    };
+
+    let channel = null;
+    try {
+      channel = supabase
+        .channel(`washek-profile-sync-${uid}`)
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'profiles', filter: `id=eq.${uid}` },
+          () => {
+            scheduleRefresh();
+          }
+        )
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'workout_programs', filter: `user_id=eq.${uid}` },
+          () => {
+            queryClientInstance.invalidateQueries({ queryKey: ['programs'] });
+            queryClientInstance.invalidateQueries({ queryKey: ['active_program'] });
+            queryClientInstance.invalidateQueries({ queryKey: ['progress-programs'] });
+            queryClientInstance.invalidateQueries({ queryKey: ['workout-program-cooldown'] });
+            scheduleRefresh();
+          }
+        )
+        .subscribe();
+    } catch {
+      // Realtime optional if unavailable
+    }
+
+    const periodicId = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        refreshFromRemote();
+      }
+    }, 35_000);
+
+    const onOnline = () => {
+      refreshFromRemote();
+    };
+    window.addEventListener('online', onOnline);
+
+    return () => {
+      active = false;
+      if (debounceTimer) window.clearTimeout(debounceTimer);
+      window.clearInterval(periodicId);
+      window.removeEventListener('online', onOnline);
+      if (channel) {
+        try {
+          supabase.removeChannel(channel);
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, [isAuthenticated, user?.id]);
 
   const signInWithGoogle = useCallback(async () => {
     explicitSignOutRef.current = false;
@@ -1613,6 +1881,7 @@ export const AuthProvider = ({ children }) => {
       setUser(null);
       setIsAuthenticated(false);
       setAuthError(null);
+      broadcastProfileSync('SIGNED_OUT');
       return true;
     } finally {
       setIsLoadingAuth(false);
@@ -1710,6 +1979,7 @@ export const AuthProvider = ({ children }) => {
       setUser(null);
       setIsAuthenticated(false);
       setAuthError(null);
+      broadcastProfileSync('SIGNED_OUT');
     }
   }, [user?.email]);
 
@@ -1748,6 +2018,7 @@ export const AuthProvider = ({ children }) => {
       } catch {
         // ignore
       }
+      broadcastProfileSync('PROFILE_UPDATED', { user: updatedUser });
     }
     return updatedUser;
   }, [formatAthleteUser, user]);

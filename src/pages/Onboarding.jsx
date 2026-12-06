@@ -10,7 +10,7 @@ import { COUNTRIES, LANGUAGES, getCountryDefaults } from '@/lib/countries';
 import { useAppSettings } from '@/lib/AppSettingsContext';
 import { useAuth } from '@/lib/AuthContext';
 import { supabase } from '@/lib/supabase';
-import { supabaseApi, ensureValidUuid, markUserOnboarded, invalidateCurrentUserCache, clearSignupOnboardingPending } from '@/lib/supabaseApi';
+import { supabaseApi, broadcastProfileSync, ensureValidUuid, markUserOnboarded, invalidateCurrentUserCache, clearSignupOnboardingPending } from '@/lib/supabaseApi';
 import { cn } from '@/lib/utils';
 import TrainingTypeSelect from '@/components/onboarding/TrainingTypeSelect';
 import { CALISTHENICS_GOALS, WEIGHT_GOALS, buildWeekPrompt } from '@/lib/trainingTypes';
@@ -546,6 +546,28 @@ export default function Onboarding() {
       setProgress(38);
       setLoadingPhase('Building your program…');
 
+      let onboardingBaseline = null;
+      let onboardingRecentLogs = [];
+      try {
+        const [bRes, lRes] = await Promise.allSettled([
+          supabaseApi.entities.MovementBaseline.list('-recorded_date', 1),
+          supabaseApi.entities.WorkoutLog.list('-date', 10),
+        ]);
+        if (bRes.status === 'fulfilled' && Array.isArray(bRes.value)) {
+          onboardingBaseline = bRes.value[0] || null;
+        }
+        if (lRes.status === 'fulfilled' && Array.isArray(lRes.value)) {
+          onboardingRecentLogs = lRes.value;
+        }
+      } catch {
+        // optional telemetry tables; continue smoothly without blocking onboarding
+      }
+
+      const onboardingWorkoutLogSummary =
+        Array.isArray(onboardingRecentLogs) && onboardingRecentLogs.length
+          ? JSON.stringify(onboardingRecentLogs).slice(0, 12000)
+          : '';
+
       const promptData = {
         firstName: resolvedFirstName || 'Athlete',
         language,
@@ -568,6 +590,9 @@ export default function Onboarding() {
         weightGoals,
         workoutDays: resolvedWorkoutDays,
         sessionMinutes: effectiveSessionMinutes,
+        movementBaseline: onboardingBaseline,
+        recentLogs: onboardingRecentLogs,
+        workoutLogSummary: onboardingWorkoutLogSummary,
       };
 
       const mesocycles = [
@@ -740,6 +765,8 @@ export default function Onboarding() {
         age: Number.isFinite(parsedAge) ? parsedAge : null,
         workoutDays: resolvedWorkoutDays,
         sessionMinutes: effectiveSessionMinutes,
+        movementBaseline: onboardingBaseline,
+        recentLogs: onboardingRecentLogs,
       };
 
       // High-precision evidence-based calibrated baseline
@@ -800,7 +827,7 @@ export default function Onboarding() {
 
       const nowIso = new Date().toISOString();
 
-      const scheduleFatigue = analyzeScheduleFatigue(resolvedWorkoutDays);
+      const scheduleFatigue = analyzeScheduleFatigue(resolvedWorkoutDays, effectiveSessionMinutes);
       const overviewNote = scheduleFatigue.isEveryDay
         ? `A tailored 12-week daily (${resolvedWorkoutDays.length}-day) periodized program integrating ${profileData.primary_goal || 'your goals'} with built-in CNS fatigue management, 48h muscle spacing, and active recovery modulation.`
         : scheduleFatigue.isHighFrequency
@@ -904,11 +931,14 @@ export default function Onboarding() {
         };
       }
 
-      // Calculate individualized macros based on real athlete stats, training discipline, and goals
+      // Calculate individualized macros based on real athlete stats, training discipline, goals, timeframe, and planned schedule
       const personalizedNutrition = calcNutritionGoals(
         {
           ...user,
           ...profileData,
+          training_days: resolvedWorkoutDays,
+          session_minutes: effectiveSessionMinutes,
+          goal_timeframe: timeframe.trim(),
           training_type: trainingType,
           fitness_level: level || 'intermediate',
         },
@@ -1012,6 +1042,7 @@ export default function Onboarding() {
           new CustomEvent('washek-profile-updated', { detail: { profile: nextStoredUser || profileData } })
         );
         window.dispatchEvent(new Event('washek_user_changed'));
+        broadcastProfileSync('PROGRAM_UPDATED', { programId: savedProgram.id });
       } catch (evErr) {
         console.debug('[Onboarding] Event dispatch note:', evErr);
       }

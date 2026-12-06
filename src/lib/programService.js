@@ -1,5 +1,5 @@
 import { supabase } from '@/lib/supabase';
-import { supabaseApi, ensureValidUuid } from '@/lib/supabaseApi';
+import { supabaseApi, broadcastProfileSync, ensureValidUuid } from '@/lib/supabaseApi';
 import { queryClientInstance } from '@/lib/query-client';
 import {
   buildScientificBaselineWeekOne,
@@ -104,17 +104,32 @@ export async function generateNewProgram(options = {}) {
     console.debug('[ProgramService] Cooldown check note:', lockErr);
   }
 
-  // 2. Resolve profile settings and preferences
+  // 2. Resolve profile settings, recorded baseline maxes, and recent live workout logs
   let profile = null;
-  try {
-    const { data: pData } = await supabase
+  let movementBaseline = null;
+  let recentLogs = [];
+  const [profileRes, baselineRes, logsRes] = await Promise.allSettled([
+    supabase
       .from('profiles')
       .select('*')
       .eq('id', validUserId)
-      .maybeSingle();
-    profile = pData;
-  } catch (pErr) {
-    console.debug('[ProgramService] Profile fetch note:', pErr);
+      .maybeSingle(),
+    supabaseApi.entities.MovementBaseline.list('-recorded_date', 1),
+    supabaseApi.entities.WorkoutLog.list('-date', 10),
+  ]);
+
+  if (profileRes.status === 'fulfilled' && profileRes.value?.data) {
+    profile = profileRes.value.data;
+  } else if (profileRes.status === 'rejected') {
+    console.debug('[ProgramService] Profile fetch note:', profileRes.reason);
+  }
+
+  if (baselineRes.status === 'fulfilled' && Array.isArray(baselineRes.value)) {
+    movementBaseline = baselineRes.value[0] || null;
+  }
+
+  if (logsRes.status === 'fulfilled' && Array.isArray(logsRes.value)) {
+    recentLogs = logsRes.value;
   }
 
   let localCachedUser = null;
@@ -258,6 +273,8 @@ export async function generateNewProgram(options = {}) {
     age,
     workoutDays,
     sessionMinutes,
+    movementBaseline,
+    recentLogs,
   };
 
   // 3. Generate Week 1 microcycle (AI with quick fallback to scientific baseline)
@@ -316,6 +333,11 @@ export async function generateNewProgram(options = {}) {
 
   let weekOne = null;
   try {
+    const workoutLogSummary =
+      Array.isArray(recentLogs) && recentLogs.length
+        ? JSON.stringify(recentLogs).slice(0, 12000)
+        : '';
+
     const promptData = {
       firstName: athleteName,
       language,
@@ -338,6 +360,9 @@ export async function generateNewProgram(options = {}) {
       weightGoals,
       workoutDays,
       sessionMinutes,
+      movementBaseline,
+      recentLogs,
+      workoutLogSummary,
     };
 
     const aiPromise = supabaseApi.ai.invoke({
@@ -435,7 +460,7 @@ export async function generateNewProgram(options = {}) {
           : 'Performance'
   } Program`;
 
-  const scheduleFatigue = analyzeScheduleFatigue(workoutDays);
+  const scheduleFatigue = analyzeScheduleFatigue(workoutDays, sessionMinutes);
   const macroOverview = scheduleFatigue.isEveryDay
     ? `A tailored 12-week daily (${workoutDays.length}-day) periodized program integrating ${primaryGoal} with built-in CNS fatigue management, 48h muscle spacing, and active recovery modulation.`
     : scheduleFatigue.isHighFrequency
@@ -548,11 +573,14 @@ export async function generateNewProgram(options = {}) {
 
   const nowIso = new Date().toISOString();
 
-  // Calculate individualized macros based on real athlete stats, training discipline, and goals
+  // Calculate individualized macros based on real athlete stats, training discipline, goals, and planned schedule
   const personalizedNutrition = calcNutritionGoals(
     {
       ...user,
       ...profile,
+      training_days: workoutDays,
+      session_minutes: sessionMinutes,
+      goal_timeframe: timeframe,
       training_type: trainingType,
       fitness_level: fitnessLevel,
     },
@@ -582,6 +610,8 @@ export async function generateNewProgram(options = {}) {
       active_program_id: savedProgram.id,
       training_type: trainingType,
       fitness_level: fitnessLevel,
+      training_days: workoutDays,
+      session_minutes: sessionMinutes,
       last_program_generated_at: nowIso,
       calorie_target: personalizedNutrition.calories,
       protein_target: personalizedNutrition.protein,
@@ -639,6 +669,7 @@ export async function generateNewProgram(options = {}) {
     window.dispatchEvent(
       new CustomEvent('washek-profile-updated', { detail: { program: savedProgram } })
     );
+    broadcastProfileSync('PROGRAM_UPDATED', { programId: savedProgram.id });
   } catch (eventErr) {
     console.debug('[ProgramService] Event dispatch note:', eventErr);
   }

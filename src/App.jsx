@@ -124,30 +124,70 @@ function GlobalMidnightWatcher() {
 function ProfileLanguageSync() {
   const { user } = useAuth();
   const { settings, updateSettings } = useAppSettings();
-  const syncedUidRef = React.useRef('');
+  const lastAppliedSigRef = React.useRef('');
 
   React.useEffect(() => {
     const uid = user?.id || user?.email || '';
     if (!uid) {
-      syncedUidRef.current = '';
+      lastAppliedSigRef.current = '';
       return;
     }
-    if (syncedUidRef.current === uid) return;
-    syncedUidRef.current = uid;
-    if (
-      !settings?.languageExplicitlySet &&
-      user?.language &&
-      typeof user.language === 'string' &&
-      user.language.trim() &&
-      user.language !== settings?.language
-    ) {
-      updateSettings({
-        language: user.language.trim(),
-        ...(user.country ? { country: user.country } : {}),
-        ...(user.unit ? { unit: user.unit } : {}),
-      });
+
+    const remoteTs = user?.settings_updated_at ? new Date(user.settings_updated_at).getTime() : 0;
+    const localTs = settings?.settings_updated_at ? new Date(settings.settings_updated_at).getTime() : 0;
+    // Apply remote settings if this device hasn't saved settings yet, or if remote is strictly newer than local
+    const shouldHydrate = !localTs || remoteTs > localTs;
+    if (!shouldHydrate) return;
+
+    const patch = {};
+    if (user?.theme && (user.theme === 'light' || user.theme === 'dark') && user.theme !== settings?.theme) {
+      patch.theme = user.theme;
     }
-  }, [user, settings?.language, settings?.languageExplicitlySet, updateSettings]);
+    if (user?.language && typeof user.language === 'string' && user.language.trim() && user.language.trim() !== settings?.language) {
+      patch.language = user.language.trim();
+    }
+    if (user?.country && user.country !== settings?.country) {
+      patch.country = user.country;
+    }
+    if (user?.unit && user.unit !== settings?.unit) {
+      patch.unit = user.unit;
+    }
+    if (user?.manual_rest_days && typeof user.manual_rest_days === 'object') {
+      try {
+        if (JSON.stringify(user.manual_rest_days) !== JSON.stringify(settings?.manualRestDays || {})) {
+          patch.manualRestDays = user.manual_rest_days;
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    if (Object.keys(patch).length > 0) {
+      if (user?.settings_updated_at) {
+        patch.settings_updated_at = user.settings_updated_at;
+      }
+      const sig = `${uid}:${JSON.stringify(patch)}`;
+      if (lastAppliedSigRef.current === sig) return;
+      lastAppliedSigRef.current = sig;
+      updateSettings(patch, { fromRemote: true });
+    }
+  }, [
+    user?.id,
+    user?.email,
+    user?.theme,
+    user?.language,
+    user?.country,
+    user?.unit,
+    user?.manual_rest_days,
+    user?.settings_updated_at,
+    settings?.theme,
+    settings?.language,
+    settings?.country,
+    settings?.unit,
+    settings?.manualRestDays,
+    settings?.settings_updated_at,
+    updateSettings,
+  ]);
 
   return null;
 }
@@ -155,7 +195,7 @@ function ProfileLanguageSync() {
 function SubscriptionWatcher() {
   const location = useLocation();
   const navigate = useNavigate();
-  const { isAuthenticated, user, checkUserAuth } = useAuth();
+  const { isAuthenticated, user, setUser, checkUserAuth } = useAuth();
   const lastAppliedRef = React.useRef(0);
   const lastFocusSyncRef = React.useRef(0);
   const lastStripeReconcileRef = React.useRef(0);
@@ -181,6 +221,17 @@ function SubscriptionWatcher() {
 
         const prevPlan = normalizePlan(user?.subscription_plan);
         const freshUser = await supabaseApi.auth.me(true);
+        if (freshUser) {
+          setUser?.((prev) => {
+            if (!prev) return freshUser;
+            try {
+              if (JSON.stringify(prev) === JSON.stringify(freshUser)) return prev;
+            } catch {
+              // continue
+            }
+            return freshUser;
+          });
+        }
         const verifiedPlan = normalizePlan(freshUser?.subscription_plan);
         const verifiedStatus = String(freshUser?.subscription_status || '').toLowerCase().trim();
         const verifiedGrace = freshUser?.subscription_grace_until || null;
@@ -355,7 +406,7 @@ function SubscriptionWatcher() {
     const triggerFocusVerification = () => {
       if (!isAuthenticated) return;
       const now = Date.now();
-      if (now - lastFocusSyncRef.current < 60_000) return;
+      if (now - lastFocusSyncRef.current < 4_000) return;
       lastFocusSyncRef.current = now;
       const hasPaidOrGrace =
         normalizePlan(user?.subscription_plan) !== 'free' ||

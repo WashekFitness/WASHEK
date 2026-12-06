@@ -178,23 +178,19 @@ ${lines}
 function numberOrZero(
   value
 ) {
-  const parsed =
-    Number(
-      value
-    );
-
-  if (
-    !Number.isFinite(
-      parsed
-    )
-  ) {
-    return 0;
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? Math.max(0, value) : 0;
   }
-
-  return Math.max(
-    0,
-    parsed
-  );
+  const str = String(value ?? '').replace(/,/g, '').trim();
+  if (!str) return 0;
+  const direct = Number(str);
+  if (Number.isFinite(direct)) {
+    return Math.max(0, direct);
+  }
+  const match = str.match(/-?\d+(?:\.\d+)?/);
+  if (!match) return 0;
+  const extracted = Number(match[0]);
+  return Number.isFinite(extracted) ? Math.max(0, extracted) : 0;
 }
 
 
@@ -213,6 +209,10 @@ function normalizeFood(
     String(
       food.food_name ||
         food.name ||
+        food.item ||
+        food.title ||
+        food.product_name ||
+        food.dish_name ||
         ''
     ).trim();
 
@@ -230,20 +230,22 @@ function normalizeFood(
       String(
         food.serving_size ||
           food.serving ||
+          food.portion ||
+          food.portion_size ||
           'Estimated serving'
       ).trim(),
 
     calories:
       Math.round(
         numberOrZero(
-          food.calories
+          food.calories ?? food.kcal ?? food.energy_kcal
         )
       ),
 
     protein_g:
       Number(
         numberOrZero(
-          food.protein_g ?? food.protein
+          food.protein_g ?? food.protein ?? food.proteinGrams
         ).toFixed(
           1
         )
@@ -252,7 +254,7 @@ function normalizeFood(
     carbs_g:
       Number(
         numberOrZero(
-          food.carbs_g ?? food.carbs
+          food.carbs_g ?? food.carbs ?? food.carbohydrates_g ?? food.carbohydrates ?? food.carbsGrams
         ).toFixed(
           1
         )
@@ -261,7 +263,7 @@ function normalizeFood(
     fat_g:
       Number(
         numberOrZero(
-          food.fat_g ?? food.fat
+          food.fat_g ?? food.fat ?? food.fats_g ?? food.total_fat_g ?? food.fatGrams
         ).toFixed(
           1
         )
@@ -292,18 +294,34 @@ function normalizeFoods(
     typeof value ===
       'object'
   ) {
+    const listCandidate =
+      value.foods ||
+      value.items ||
+      value.food_items ||
+      value.meals ||
+      value.dishes ||
+      value.detected_foods ||
+      value.products;
+
     if (
       Array.isArray(
-        value.foods
+        listCandidate
       )
     ) {
-      return value.foods
+      return listCandidate
         .map(
           normalizeFood
         )
         .filter(
           Boolean
         );
+    }
+
+    if (value.meal && typeof value.meal === 'object') {
+      return normalizeFoods(value.meal);
+    }
+    if (value.nutrition && typeof value.nutrition === 'object') {
+      return normalizeFoods(value.nutrition);
     }
 
     const one =
@@ -324,30 +342,113 @@ function normalizeFoods(
  * ============================================================
  * AI JSON PARSER
  * ============================================================
- *
- * Food Scan intentionally does NOT request JSON schema from
- * openrouter/free anymore.
- *
- * The model returns ordinary text containing JSON.
- * We parse it ourselves here.
  */
 
+function tryParseJsonString(candidate) {
+  const tryParse = (s) => {
+    const parsed = JSON.parse(s);
+    if (typeof parsed === 'string') {
+      const inner = parsed.trim();
+      if ((inner.startsWith('{') && inner.endsWith('}')) || (inner.startsWith('[') && inner.endsWith(']'))) {
+        try {
+          return JSON.parse(inner);
+        } catch {
+          return parsed;
+        }
+      }
+    }
+    return parsed;
+  };
+  try {
+    return { ok: true, value: tryParse(candidate) };
+  } catch {
+    const repaired = candidate.replace(/,\s*([}\]])/g, '$1');
+    try {
+      return { ok: true, value: tryParse(repaired) };
+    } catch {
+      return { ok: false, value: null };
+    }
+  }
+}
+
+function extractBalancedSegments(text) {
+  const segments = [];
+  let inString = false;
+  let escaped = false;
+  let depth = 0;
+  let startIdx = -1;
+  let openChar = '';
+  let closeChar = '';
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (depth === 0) {
+      if (ch === '{' || ch === '[') {
+        depth = 1;
+        startIdx = i;
+        openChar = ch;
+        closeChar = ch === '{' ? '}' : ']';
+      }
+    } else {
+      if (ch === openChar) {
+        depth++;
+      } else if (ch === closeChar) {
+        depth--;
+        if (depth === 0 && startIdx >= 0) {
+          segments.push(text.slice(startIdx, i + 1));
+          startIdx = -1;
+        }
+      }
+    }
+  }
+  return segments;
+}
+
 function parseFoodAIResult(
-  value
+  value,
+  depth = 0
 ) {
+  if (depth > 4 || value == null) {
+    return null;
+  }
+
   if (
-    value &&
     typeof value ===
       'object'
   ) {
-    if (value.result !== undefined) {
-      if (typeof value.result === 'object') return value.result;
-      if (typeof value.result === 'string') value = value.result;
-    } else if (typeof value.content === 'string') {
-      value = value.content;
-    } else {
+    if (Array.isArray(value)) {
       return value;
     }
+    if (value.result !== undefined && value.result !== null) {
+      return parseFoodAIResult(value.result, depth + 1);
+    }
+    if (value.foods || value.items || value.food_items || value.meals || value.food_name || value.name) {
+      return value;
+    }
+    if (value.content !== undefined && value.content !== null) {
+      return parseFoodAIResult(value.content, depth + 1);
+    }
+    if (value.response !== undefined && value.response !== null) {
+      return parseFoodAIResult(value.response, depth + 1);
+    }
+    if (value.text !== undefined && value.text !== null) {
+      return parseFoodAIResult(value.text, depth + 1);
+    }
+    return value;
   }
 
   if (
@@ -357,101 +458,54 @@ function parseFoodAIResult(
     return null;
   }
 
-  let text =
-    value.trim();
-
-  /*
-   * Remove a markdown JSON fence.
-   */
-  text =
-    text.replace(
-      /^```(?:json)?\s*/i,
-      ''
-    );
-
-  text =
-    text.replace(
-      /\s*```$/i,
-      ''
-    );
-
-  /*
-   * First attempt: whole response is JSON.
-   */
-  try {
-    return JSON.parse(
-      text
-    );
-  } catch {
-    /*
-     * Some free models may put a little text before/after
-     * the JSON. Attempt to extract the outermost object.
-     */
+  const rawText = value.replace(/^\uFEFF/, '').trim();
+  if (!rawText) {
+    return null;
   }
 
-  const firstBrace =
-    text.indexOf(
-      '{'
-    );
+  const fenceMatch = rawText.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
+  const text = fenceMatch
+    ? fenceMatch[1].trim()
+    : rawText
+        .replace(/^```(?:json)?\s*/i, '')
+        .replace(/\s*```$/i, '')
+        .trim();
 
-  const lastBrace =
-    text.lastIndexOf(
-      '}'
-    );
+  const direct = tryParseJsonString(text);
+  if (direct.ok) {
+    return direct.value;
+  }
 
-  if (
-    firstBrace >= 0 &&
-    lastBrace >
-      firstBrace
-  ) {
-    const candidate =
-      text.slice(
-        firstBrace,
-        lastBrace +
-          1
-      );
-
-    try {
-      return JSON.parse(
-        candidate
-      );
-    } catch {
-      return null;
+  const segments = extractBalancedSegments(text).sort((a, b) => b.length - a.length);
+  for (const seg of segments) {
+    const parsedSeg = tryParseJsonString(seg);
+    if (parsedSeg.ok && parsedSeg.value && typeof parsedSeg.value === 'object') {
+      return parsedSeg.value;
     }
   }
 
-  /*
-   * Also support an array response just in case.
-   */
+  const firstBrace = text.indexOf('{');
+  const lastBrace = text.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    const braceRes = tryParseJsonString(text.slice(firstBrace, lastBrace + 1));
+    if (braceRes.ok) return braceRes.value;
+  }
 
-  const firstBracket =
-    text.indexOf(
-      '['
-    );
+  const firstBracket = text.indexOf('[');
+  const lastBracket = text.lastIndexOf(']');
+  if (firstBracket >= 0 && lastBracket > firstBracket) {
+    const bracketRes = tryParseJsonString(text.slice(firstBracket, lastBracket + 1));
+    if (bracketRes.ok) return bracketRes.value;
+  }
 
-  const lastBracket =
-    text.lastIndexOf(
-      ']'
-    );
-
-  if (
-    firstBracket >= 0 &&
-    lastBracket >
-      firstBracket
-  ) {
-    const candidate =
-      text.slice(
-        firstBracket,
-        lastBracket +
-          1
-      );
-
-    try {
-      return JSON.parse(
-        candidate
-      );
-    } catch {
-      return null;
+  // Last-ditch recovery: extract any complete food item objects even if outer wrapper was cut off
+  if (/"food_name"|"name"|"calories"/i.test(text)) {
+    const recoveredItems = extractBalancedSegments(text)
+      .map((seg) => tryParseJsonString(seg))
+      .filter((res) => res.ok && res.value && typeof res.value === 'object' && !Array.isArray(res.value) && (res.value.food_name || res.value.name))
+      .map((res) => res.value);
+    if (recoveredItems.length > 0) {
+      return { foods: recoveredItems };
     }
   }
 
@@ -621,48 +675,35 @@ async function lookupOpenFoodFactsBarcode(barcode) {
 
 function buildFoodPrompt() {
   return `
-You are Kael, the nutrition-analysis system for WASHEK.
+You are Kael, an expert registered sports dietitian and computer-vision food analyst for WASHEK.
 
-Analyze the supplied food photograph as accurately as possible.
+Analyze the supplied food photograph with maximum nutritional and portion-size precision.
 
-IDENTIFY:
-- Every distinct visible food item that can reasonably be identified.
-- Specific food names when the image supports them.
-- Visible sauces, dressings, oils, toppings, breading, or other visible ingredients.
+STEP 1 — SEPARATE EVERY VISIBLE COMPONENT:
+- Break mixed plates, bowls, sandwiches, salads, and platters down into distinct items (proteins, starches/grains, vegetables/fruit, sauces/dressings, cheeses, toppings, cooking fats/oils, and caloric beverages) instead of lumping them into one vague guess unless it is truly a single unified dish.
+- Identify specific preparation methods and leanness cuts clearly supported by visual texture (e.g., grilled vs. crispy breaded/fried, skin-on vs. skinless poultry, lean sirloin vs. marbled ribeye, white rice vs. fried rice, steamed vs. oil-roasted vegetables, regular vs. creamy/oil-based dressing).
 
-ESTIMATE:
-- Visible serving size.
-- Calories.
-- Protein grams.
-- Carbohydrate grams.
-- Fat grams.
+STEP 2 — 3D PORTION VOLUME & COOKED VS. RAW WEIGHT CALIBRATION:
+- Anchor scale against visual landmarks in the photo: standard dinner plate diameter (~10–11 in / 26–28 cm), salad plate (~8 in), standard bowls (~2–3 cups rimmed vs. deep), cutlery/fork prongs, glasses, hands, take-out clamshells, or food thicknesses.
+- Estimate volume/weight using cooked-state nutrient densities for prepared food (e.g., 100g cooked chicken breast ≈ 165 kcal, 31g P; 1 cup/158g cooked white rice ≈ 205 kcal, 45g C; 100g cooked 85% lean ground beef ≈ 250 kcal, 26g P, 15g F; 1 large egg ≈ 72 kcal, 6.3g P, 5g F) rather than underestimating or confusing raw vs. cooked weights.
+- Explicitly separate visible high-density additions: pan-sear sheen/pooled oil (~40–120 kcal / 4.5–13.5g fat per tsp–tbsp visible sheen), butter pats, cheese shreds/slices, mayo/creamy sauces, glazes, avocado, nuts, seeds, and dressings (on the side vs. heavily dressed). Do NOT double-count oils already built into fried/breaded entries, and do NOT hallucinate invisible ingredients.
 
-IMPORTANT ACCURACY RULES:
-- A photograph does not provide laboratory precision, so return a defensible estimate rather than false precision.
-- Estimate the amount actually visible, not a generic restaurant serving. Use plate/container size, item count, thickness, volume, and relative scale when available.
-- Account for visible calorie-dense additions such as oils, butter, cheese, dressings, sauces, breading, nuts, and toppings when they are reasonably identifiable.
-- Do not invent hidden ingredients. If an ingredient cannot be supported by the image, do not add it just to make the numbers fit.
-- Prefer standard nutrition references for recognizable foods and scale them to the estimated visible portion.
-- Perform a final nutrition sanity check before returning the answer. Calories should be broadly compatible with the reported protein, carbohydrates, and fat (about 4 kcal/g protein + 4 kcal/g carbs + 9 kcal/g fat, allowing for fiber, rounding, and normal food-label differences).
-- If the macro-derived calorie estimate and stated calories differ substantially, revisit the portion size and macro estimates and correct the inconsistency.
-- Do not inflate protein simply because a food is associated with fitness or a high-protein diet.
-- Do not assume cooking oil, sauces, or dressings are zero-calorie when they are visibly present; estimate only what is reasonably supported.
-- If portion size is uncertain, choose the most defensible midpoint estimate and make the serving_size description explicit.
-- Use sensible one-decimal precision for grams and whole-number calories; do not manufacture extra precision.
+STEP 3 — MACRO-CALORIE ARITHMETIC & SANITY CHECK:
+- Compute calories and macros cleanly against USDA FoodData Central standard averages scaled to the exact visible portion.
+- Enforce strict Atwater reconciliation before finalizing every item:
+  calories ≈ (4 × protein_g) + (4 × carbs_g) + (9 × fat_g), allowing small variance only for high-fiber or alcohol items. Never return physically impossible macro/calorie mismatches.
+- Never inflate protein just because a meal looks fitness-oriented, and never assume glossy roasted meats, restaurant stir-fries, or creamy pastas are fat-free.
+- Express serving_size concretely with both household measure AND gram/oz estimate when clear (e.g., "1.5 cups (235 g)" or "6 oz cooked (170 g)"). Use whole-number calories and one-decimal grams (or clean integers).
 
-Return ONLY valid JSON.
-
-Do not use Markdown.
-Do not add an explanation before or after the JSON.
-Do not wrap the JSON in \`\`\` fences.
+Return ONLY valid JSON. Do not use Markdown, commentary, or \`\`\` fences.
 
 Return exactly this structure:
 
 {
   "foods": [
     {
-      "food_name": "specific food name",
-      "serving_size": "estimated visible serving",
+      "food_name": "specific food name & prep method",
+      "serving_size": "precise visible portion (unit + g/oz)",
       "calories": 0,
       "protein_g": 0,
       "carbs_g": 0,
@@ -678,31 +719,23 @@ ${buildMemoryContext()}
 
 function buildBarcodePrompt() {
   return `
-You are Kael's nutrition-label analysis system for WASHEK.
+You are Kael's precision nutrition-label and packaged-food analyst for WASHEK.
 
-Analyze the supplied food package or Nutrition Facts image.
+Analyze the supplied food package, barcode, or Nutrition Facts image carefully.
 
-When the Nutrition Facts label is readable:
-- use the printed serving size
-- use the printed calories
-- use the printed protein
-- use the printed carbohydrates
-- use the printed fat
+ACCURACY RULES:
+- When the Nutrition Facts panel is readable: transcribe the EXACT printed serving size (e.g., "1 bar (60g)" or "2/3 cup (55g)"), printed calories, protein (g), total carbohydrate (g), and total fat (g) for ONE printed serving.
+- Watch carefully for "Per Serving" vs. "Per Container" vs. "Per 100g" multi-column labels — ALWAYS report the primary single-serving column and state both household measure and gram weight in serving_size.
+- Verify Atwater sanity: printed calories should align with 4*protein + 4*carbs + 9*fat (accounting for dietary fiber, sugar alcohols, and FDA rounding). Re-read blurry digits (3 vs 8, 5 vs 6, 1 vs 7) carefully before responding.
+- If only the front of the package or partial branding is visible without legible Nutrition Facts, identify the exact brand, flavor, and variant and provide the accurate manufacturer label values for 1 standard serving — never fabricate random numbers, and state "[Unreadable label — approximate standard product match]" in food_name if certainty is limited.
 
-Do NOT invent printed nutrition values.
-
-If the exact product or label cannot be read, make that clear in the product name rather than pretending certainty.
-
-Return ONLY valid JSON.
-
-Do not use Markdown.
-Do not add commentary outside the JSON.
+Return ONLY valid JSON. Do not use Markdown, commentary outside the JSON, or \`\`\` fences.
 
 Return exactly:
 
 {
-  "food_name": "product name",
-  "serving_size": "serving size",
+  "food_name": "brand and exact product name",
+  "serving_size": "exact serving size with gram/ml weight",
   "calories": 0,
   "protein_g": 0,
   "carbs_g": 0,
@@ -879,20 +912,20 @@ export default function FoodScanner({
          * ------------------------------------------------------
          */
 
-        if (
-          !file.type.startsWith(
-            'image/'
-          )
-        ) {
+        const isImageFile =
+          Boolean(file.type && file.type.startsWith('image/')) ||
+          /\.(jpe?g|png|webp|heic|heif|gif|bmp|avif)$/i.test(file.name || '');
+
+        if (!isImageFile) {
           throw new Error(
             'Please choose an image of your food.'
           );
         }
 
 
-        // Compress in-browser for fast AI vision while preserving portion & ingredient detail
+        // Compress in-browser for fast AI vision while preserving crisp portion & ingredient detail
         const imageUrl =
-          (await compressImageForAI(file, 896, 0.78)) ||
+          (await compressImageForAI(file, 1280, 0.86)) ||
           (await readFileAsDataUrl(file));
 
         if (!imageUrl) {
@@ -1124,11 +1157,11 @@ export default function FoodScanner({
       );
 
       try {
-        if (
-          !file.type.startsWith(
-            'image/'
-          )
-        ) {
+        const isImageFile =
+          Boolean(file.type && file.type.startsWith('image/')) ||
+          /\.(jpe?g|png|webp|heic|heif|gif|bmp|avif)$/i.test(file.name || '');
+
+        if (!isImageFile) {
           throw new Error(
             'Please choose an image of the package or nutrition label.'
           );
@@ -1139,7 +1172,7 @@ export default function FoodScanner({
         // if manufacturer data is found in OpenFoodFacts, skip the AI round-trip entirely.
         const [detectedBarcode, imageUrl] = await Promise.all([
           detectBarcodeValueFromFile(file),
-          compressImageForAI(file, 1152, 0.82).then((res) => res || readFileAsDataUrl(file)),
+          compressImageForAI(file, 1408, 0.88).then((res) => res || readFileAsDataUrl(file)),
         ]);
 
         if (!imageUrl) {
