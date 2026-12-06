@@ -7,6 +7,7 @@ import { useAuth } from '@/lib/AuthContext';
 import { fetchServerEntitlement } from '@/lib/stripeCheckout';
 import {
   applySubscriptionUpgrade,
+  getPlanLabel,
   getPlanRank,
   hasPlan,
   isActiveSubscriptionStatus,
@@ -355,80 +356,63 @@ export default function Dashboard() {
   const activeProgram =
     programs[0] ? normalizeWorkoutProgram(programs[0]) : null;
 
+  const userPlanLabel = getPlanLabel(resolveEffectivePlan(effectiveUser));
+  const isElite = hasPlan(effectiveUser, 'elite');
+
   return (
-    <div className="px-5 pb-4">
+    <div className="px-4 sm:px-6 pb-12 max-w-6xl mx-auto space-y-8 animate-in fade-in duration-300">
 
-        {/* Greeting / Brand */}
-
-        <div className="mb-6 pt-1">
-
-          <div className="flex items-center gap-2.5 mb-3">
-
-            <div className="relative p-0.5 rounded-xl bg-gradient-to-br from-primary/30 to-transparent border border-primary/20 shrink-0">
-              <img
-                src={BRAND_LOGO_SRC}
-                onError={handleBrandLogoError}
-                alt="WASHEK"
-                className="
-                  w-7
-                  h-7
-                  rounded-[10px]
-                  object-contain
-                  shrink-0
-                "
-              />
+      {/* Elite Header Banner */}
+      <div className="relative overflow-hidden rounded-3xl bg-card border border-border/80 p-6 sm:p-8 shadow-2xl">
+        <div className="absolute top-0 right-0 w-96 h-96 bg-gradient-to-bl from-primary/15 via-indigo-500/10 to-transparent rounded-full blur-3xl pointer-events-none" />
+        
+        <div className="relative z-10 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-6">
+          <div className="space-y-2">
+            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-primary/10 border border-primary/25 text-xs font-semibold text-primary font-heading tracking-wide uppercase">
+              <span className="w-2 h-2 rounded-full bg-primary animate-pulse" />
+              {userPlanLabel} Tier Active
             </div>
 
-            <span className="
-              text-xs
-              font-bold
-              text-foreground
-              tracking-widest
-              font-heading
-              uppercase
-            ">
-              WASHEK
-            </span>
+            <h1 className="font-heading text-3xl sm:text-4xl font-extrabold tracking-tight text-foreground">
+              Welcome back,{' '}
+              <span className="bg-gradient-to-r from-primary via-blue-400 to-indigo-400 bg-clip-text text-transparent">
+                {effectiveUser?.first_name ||
+                  effectiveUser?.full_name?.split(' ')[0] ||
+                  'Athlete'}
+              </span>
+            </h1>
 
+            <p className="text-muted-foreground text-sm max-w-md">
+              Your biometric periodization engine and adaptive stimulus targets are fully calibrated for today.
+            </p>
           </div>
 
-
-          <h1 className="
-            font-heading
-            text-2xl
-            sm:text-3xl
-            font-bold
-            tracking-tight
-          ">
-            Hey,{' '}
-            <span className="text-foreground">
-              {effectiveUser?.first_name ||
-                effectiveUser?.full_name?.split(' ')[0] ||
-                'Athlete'}
-            </span>
-          </h1>
-
-
-          <p className="
-            text-muted-foreground
-            text-sm
-            mt-1
-          ">
-            Let's crush your goals today.
-          </p>
-
+          <div className="flex items-center gap-3 shrink-0">
+            <div className="flex flex-col items-end px-4 py-3 rounded-2xl bg-secondary/60 border border-border/60 backdrop-blur-md">
+              <span className="text-[10px] font-mono text-muted-foreground uppercase tracking-wider">Time Zone</span>
+              <span className="text-xs font-semibold text-foreground font-mono">{timeZone || 'UTC'}</span>
+            </div>
+            <div className="flex flex-col items-end px-4 py-3 rounded-2xl bg-secondary/60 border border-border/60 backdrop-blur-md">
+              <span className="text-[10px] font-mono text-muted-foreground uppercase tracking-wider">Sync Status</span>
+              <span className="text-xs font-semibold text-emerald-400 font-mono flex items-center gap-1.5">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                Realtime
+              </span>
+            </div>
+          </div>
         </div>
+      </div>
 
+      {/* Main Grid Stack */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
 
-        <div className="space-y-4">
-
+        <div className="lg:col-span-8 space-y-6">
           <StreakCard
             logs={logs}
             user={effectiveUser}
             timeZone={timeZone}
             program={activeProgram}
           />
-
 
           <DailyWorkoutCard
             program={activeProgram}
@@ -437,21 +421,20 @@ export default function Dashboard() {
             isLoading={isLoadingPrograms && !activeProgram}
           />
 
-
           <NutritionSummary
             entries={nutrition}
             user={effectiveUser}
             logs={logs}
             program={activeProgram}
           />
+        </div>
 
-
+        <div className="lg:col-span-4 space-y-6">
           <WeekProgress
             logs={logs}
             user={effectiveUser}
             timeZone={timeZone}
           />
-
 
           <WeeklyUpdate
             logs={logs}
@@ -462,11 +445,11 @@ export default function Dashboard() {
             timeZone={timeZone}
           />
 
-
           <QuickAccess />
-
         </div>
 
       </div>
+
+    </div>
   );
 }

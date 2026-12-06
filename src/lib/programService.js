@@ -407,11 +407,18 @@ export async function generateNewProgram(options = {}) {
       weekNumber: w,
       mesoIndex: Math.floor((w - 1) / 4),
       phase: Math.min(3, Math.floor((w - 1) / 4) + 1),
-      weekType: w === 4 || w === 8 || w === 12 ? 'Deload' : 'Progression',
-      overload: w === 4 || w === 8 ? 'recovery' : 'volume',
+      weekType:
+        w === 4
+          ? 'Consolidation (Deload)'
+          : w === 8
+            ? 'Recovery (Deload)'
+            : w === 12
+              ? 'Assessment (Taper)'
+              : 'Progressive Development',
+      overload: w === 4 || w === 8 ? 'recovery' : w === 12 ? 'taper_assessment' : 'volume',
       predicted_focus: `Week ${w} planned progression`,
-      target_rir: '1-2 RIR',
-      volume_delta: '+10%',
+      target_rir: w === 12 ? '2 RIR (Submax Assess)' : '1-2 RIR',
+      volume_delta: w === 4 || w === 8 ? '-40% volume' : w === 12 ? 'Low volume (Safe Assessment)' : '+10%',
     };
 
     const weekMicrocycle = buildSingleWeekMicrocycle(weekOne, config, userOptions);
@@ -422,29 +429,29 @@ export async function generateNewProgram(options = {}) {
   // 5. Build mesocycle phases
   const mesocycles = [
     {
-      name: 'Foundation & Capacity',
+      name: 'Foundation & Calibration',
       focus:
-        'Build movement mechanics, tendon tolerance, work capacity, and baseline volume.',
+        'Establish baseline mechanics, movement quality, technique, and sustainable training volume (Weeks 1-3 + W4 Consolidation).',
       weeks: 4,
-      intensity: 'moderate',
+      intensity: 'moderate (2-3 RIR)',
       week_start: 1,
       week_end: 4,
     },
     {
-      name: 'Intensification & Overload',
+      name: 'Progressive Development & Consolidation',
       focus:
-        'Progress strength, mechanical tension, training quality, and goal-specific capacity.',
+        'Build systematically via readiness-based progression in load, reps, and skill variations (Weeks 5-7 + W8 Recovery).',
       weeks: 4,
-      intensity: 'moderate-high',
+      intensity: 'moderate-high (1-2 RIR)',
       week_start: 5,
       week_end: 8,
     },
     {
-      name: 'Peak Mastery & PRs',
+      name: 'Goal-Specific Development & Assessment',
       focus:
-        'Maximal motor unit recruitment, peak performance expression, and benchmark PR testing.',
+        'Sharpen training toward every stated goal at 1-2 RIR and evaluate clean submaximal progress vs Week 1 (Weeks 9-11 + W12 Assessment).',
       weeks: 4,
-      intensity: 'high',
+      intensity: 'high specificity & safe assessment',
       week_start: 9,
       week_end: 12,
     },
@@ -465,7 +472,7 @@ export async function generateNewProgram(options = {}) {
     ? `A tailored 12-week daily (${workoutDays.length}-day) periodized program integrating ${primaryGoal} with built-in CNS fatigue management, 48h muscle spacing, and active recovery modulation.`
     : scheduleFatigue.isHighFrequency
       ? `A tailored 12-week (${workoutDays.length}-day) periodized program uniting ${primaryGoal} with structured recovery modulation and progressive overload.`
-      : `A comprehensive 12-week periodized program tailored to ${primaryGoal} across Foundation, Intensification, and Peak phases with active fatigue management.`;
+      : `A comprehensive 12-week periodized program tailored to ${primaryGoal} across Foundation & Calibration, Progressive Development, and Goal-Specific Assessment phases with active fatigue management.`;
 
   const programPayload = {
     user_id: validUserId,

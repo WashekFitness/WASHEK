@@ -460,15 +460,13 @@ export default function Progress() {
   ];
 
   return (
-    <div className="px-5 pb-8">
+    <div className="px-4 sm:px-6 pb-12 max-w-6xl mx-auto space-y-6 animate-in fade-in duration-300">
       <PageHeader
-        title="Progress"
-        subtitle="Your journey at a glance"
+        title="Performance Analytics"
+        subtitle="Longitudinal training volume, consistency & biometric telemetry"
       />
 
-      <div className="mb-5" />
-
-      <div className="grid grid-cols-3 gap-2.5 sm:gap-3 mb-6">
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         {statCards.map(
           ({
             label,
@@ -478,31 +476,32 @@ export default function Progress() {
           }) => (
             <Card
               key={label}
-              className="p-3 sm:p-4 text-center hover:border-primary/40 transition-all flex flex-col items-center justify-center"
+              className="p-5 sm:p-6 rounded-3xl bg-card border border-border/80 shadow-lg hover:border-primary/40 transition-all flex flex-col justify-between"
             >
-              <div className="w-8 h-8 rounded-xl bg-slate-100/90 dark:bg-background/60 border border-slate-200/80 dark:border-white/[0.04] flex items-center justify-center mb-1.5 shadow-xs">
-                <Icon
-                  className={`w-4 h-4 ${color}`}
-                />
+              <div className="flex items-center justify-between mb-3">
+                <span className="text-[11px] font-mono font-semibold uppercase tracking-wider text-muted-foreground">
+                  {label}
+                </span>
+                <div className="w-10 h-10 rounded-2xl bg-secondary/80 border border-border/80 flex items-center justify-center shadow-xs">
+                  <Icon className={`w-5 h-5 ${color}`} />
+                </div>
               </div>
-              <p className="font-heading font-bold text-base sm:text-lg leading-tight">
+              <p className="font-heading font-black text-2xl sm:text-3xl tracking-tight text-foreground">
                 {value}
-              </p>
-              <p className="text-[10px] text-muted-foreground mt-0.5 uppercase tracking-wider font-semibold">
-                {label}
               </p>
             </Card>
           )
         )}
       </div>
 
-      <Card className="p-4 mb-4">
-        <div className="flex items-center gap-2 mb-4">
-          <TrendingUp className="w-4 h-4 text-primary" />
-          <p className="font-heading font-bold text-sm">
-            Weekly Workouts
-          </p>
-        </div>
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <Card className="p-6 rounded-3xl bg-card border border-border/80 shadow-xl">
+          <div className="flex items-center gap-2 mb-6">
+            <TrendingUp className="w-4 h-4 text-primary" />
+            <p className="font-heading font-bold text-base text-foreground">
+              Weekly Workout Adherence
+            </p>
+          </div>
 
         <ResponsiveContainer
           width="100%"
@@ -548,10 +547,10 @@ export default function Progress() {
         </ResponsiveContainer>
       </Card>
 
-      <Card className="p-4 mb-4">
-        <div className="flex items-center gap-2 mb-4">
+      <Card className="p-6 rounded-3xl bg-card border border-border/80 shadow-xl">
+        <div className="flex items-center gap-2 mb-6">
           <Flame className="w-4 h-4 text-accent" />
-          <p className="font-heading font-bold text-sm">
+          <p className="font-heading font-bold text-base text-foreground">
             Daily Calories (7 days)
           </p>
         </div>
@@ -581,245 +580,218 @@ export default function Progress() {
                   'hsl(var(--card))',
                 border:
                   '1px solid hsl(var(--border))',
-                borderRadius: '8px',
+                borderRadius: '12px',
                 fontSize: 12,
               }}
             />
             <Bar
               dataKey="calories"
               fill="hsl(var(--accent))"
-              radius={[4, 4, 0, 0]}
+              radius={[6, 6, 0, 0]}
             />
           </BarChart>
         </ResponsiveContainer>
       </Card>
+      </div>
 
       {/* Muscle Heatmap Performance Tool Link Card */}
-      <Link to="/muscle-heatmap" className="block mb-4 group">
-        <Card className="p-4 sm:p-5 bg-gradient-to-br from-emerald-500/[0.07] via-card to-card border-border/80 hover:border-emerald-500/50 hover:shadow-[0_8px_24px_-4px_rgba(16,185,129,0.18)] transition-all">
-          <div className="flex items-center justify-between gap-3">
-            <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-xl bg-emerald-500/15 border border-emerald-500/25 flex items-center justify-center text-emerald-500 group-hover:scale-105 transition-transform shadow-2xs shrink-0">
-                <Activity className="w-5 h-5 text-emerald-500" />
+      <Link to="/muscle-heatmap" className="block group">
+        <Card className="p-5 sm:p-6 rounded-3xl bg-gradient-to-r from-card via-card to-emerald-950/20 border border-border/80 hover:border-emerald-500/50 hover:shadow-[0_12px_36px_-6px_rgba(16,185,129,0.2)] transition-all">
+          <div className="flex items-center justify-between gap-4">
+            <div className="flex items-center gap-4">
+              <div className="w-12 h-12 rounded-2xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-500 group-hover:scale-105 transition-transform shadow-xs shrink-0">
+                <Activity className="w-6 h-6 text-emerald-500" />
               </div>
               <div>
-                <div className="flex items-center gap-2">
-                  <p className="font-heading font-bold text-sm sm:text-base text-foreground group-hover:text-emerald-500 transition-colors">
-                    Weekly Muscle Heatmap
+                <div className="flex items-center gap-2.5">
+                  <p className="font-heading font-black text-base sm:text-lg text-foreground group-hover:text-emerald-400 transition-colors">
+                    Interactive Muscle Heatmap
                   </p>
-                  <span className="text-[10px] font-semibold text-emerald-600 dark:text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded-md border border-emerald-500/20">
+                  <span className="text-[10px] font-mono uppercase tracking-wider font-bold text-emerald-400 bg-emerald-500/10 px-2.5 py-0.5 rounded-full border border-emerald-500/25">
                     Live Anatomy
                   </span>
                 </div>
-                <p className="text-xs text-muted-foreground mt-0.5 leading-snug">
-                  Visual sets, reps, and hold-time distribution across all muscle groups
+                <p className="text-xs sm:text-sm text-muted-foreground mt-1">
+                  Biomechanical load distribution, sets, reps, and hold-time intensity mapping across all major muscle groups.
                 </p>
               </div>
             </div>
-            <div className="flex items-center gap-1 text-xs font-semibold text-emerald-500 group-hover:translate-x-0.5 transition-transform shrink-0">
-              <span className="hidden sm:inline">View Heatmap</span>
-              <span>→</span>
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-400 group-hover:translate-x-1 transition-transform shrink-0">
+              <span className="hidden sm:inline font-mono uppercase tracking-wider">Inspect Model</span>
+              <span className="text-base leading-none">→</span>
             </div>
           </div>
         </Card>
       </Link>
 
-      <Card className="p-4 mb-4">
-        <div className="flex items-center gap-2 mb-4">
-          <TrendingUp className="w-4 h-4 text-primary" />
-          <div>
-            <p className="font-heading font-bold text-sm">
-              Workout Analytics
-            </p>
-            <p className="text-[10px] text-muted-foreground">
-              Performance dashboard
-            </p>
+      <Card className="p-6 sm:p-7 rounded-3xl bg-card border border-border/80 shadow-xl">
+        <div className="flex items-center justify-between gap-3 mb-6">
+          <div className="flex items-center gap-2.5">
+            <div className="w-9 h-9 rounded-xl bg-primary/10 border border-primary/20 flex items-center justify-center text-primary">
+              <TrendingUp className="w-4 h-4" />
+            </div>
+            <div>
+              <p className="font-heading font-bold text-base text-foreground">
+                Deep Workout Analytics
+              </p>
+              <p className="text-[11px] font-mono text-muted-foreground uppercase tracking-wider">
+                Longitudinal telemetry & cadence
+              </p>
+            </div>
           </div>
         </div>
 
         {hasWorkoutAnalytics ? (
           <>
-            <div className="grid grid-cols-2 gap-3">
-              <div className="rounded-lg border p-3">
-                <div className="flex items-center gap-2 mb-1">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 sm:gap-4">
+              <div className="rounded-2xl border border-border/70 bg-secondary/30 p-4">
+                <div className="flex items-center gap-2 mb-1.5">
                   <Activity className="w-4 h-4 text-primary" />
-                  <p className="text-[10px] text-muted-foreground">
-                    Avg. workouts / week
+                  <p className="text-[11px] font-mono text-muted-foreground uppercase tracking-wider">
+                    Avg / Wk
                   </p>
                 </div>
-                <p className="font-heading font-bold text-xl">
-                  {analytics.averageWorkoutsPerWeek.toFixed(
-                    1
-                  )}
+                <p className="font-heading font-black text-2xl tracking-tight text-foreground">
+                  {analytics.averageWorkoutsPerWeek.toFixed(1)}
                 </p>
               </div>
 
-              <div className="rounded-lg border p-3">
-                <div className="flex items-center gap-2 mb-1">
+              <div className="rounded-2xl border border-border/70 bg-secondary/30 p-4">
+                <div className="flex items-center gap-2 mb-1.5">
                   <Clock className="w-4 h-4 text-chart-4" />
-                  <p className="text-[10px] text-muted-foreground">
-                    Avg. session time
+                  <p className="text-[11px] font-mono text-muted-foreground uppercase tracking-wider">
+                    Avg Time
                   </p>
                 </div>
-                <p className="font-heading font-bold text-xl">
-                  {Math.round(
-                    analytics.averageSessionMinutes
-                  )}{' '}
-                  min
+                <p className="font-heading font-black text-2xl tracking-tight text-foreground">
+                  {Math.round(analytics.averageSessionMinutes)} <span className="text-xs font-normal text-muted-foreground">min</span>
                 </p>
               </div>
 
-              <div className="rounded-lg border p-3">
-                <div className="flex items-center gap-2 mb-1">
+              <div className="rounded-2xl border border-border/70 bg-secondary/30 p-4">
+                <div className="flex items-center gap-2 mb-1.5">
                   <CalendarDays className="w-4 h-4 text-primary" />
-                  <p className="text-[10px] text-muted-foreground">
-                    8-week total
+                  <p className="text-[11px] font-mono text-muted-foreground uppercase tracking-wider">
+                    8-Wk Total
                   </p>
                 </div>
-                <p className="font-heading font-bold text-xl">
+                <p className="font-heading font-black text-2xl tracking-tight text-foreground">
                   {analytics.totalWorkouts}
                 </p>
               </div>
 
-              <div className="rounded-lg border p-3">
-                <div className="flex items-center gap-2 mb-1">
+              <div className="rounded-2xl border border-border/70 bg-secondary/30 p-4">
+                <div className="flex items-center gap-2 mb-1.5">
                   <Target className="w-4 h-4 text-accent" />
-                  <p className="text-[10px] text-muted-foreground">
-                    Best week
+                  <p className="text-[11px] font-mono text-muted-foreground uppercase tracking-wider">
+                    Peak Wk
                   </p>
                 </div>
-                <p className="font-heading font-bold text-xl">
+                <p className="font-heading font-black text-2xl tracking-tight text-foreground">
                   {analytics.bestWeek.workouts}{' '}
                   <span className="text-xs font-normal text-muted-foreground">
-                    workouts
+                    sessions
                   </span>
                 </p>
               </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-3 mt-3">
-              <div className="rounded-lg border p-3">
-                <p className="text-[10px] text-muted-foreground mb-1">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4 mt-4">
+              <div className="rounded-2xl border border-border/70 bg-secondary/30 p-4">
+                <p className="text-[11px] font-mono text-muted-foreground uppercase tracking-wider mb-1">
                   Training consistency
                 </p>
-                <p className="font-heading font-bold text-xl">
-                  {Math.round(
-                    analytics.consistency
-                  )}
-                  %
+                <p className="font-heading font-black text-2xl tracking-tight text-foreground">
+                  {Math.round(analytics.consistency)}%
                 </p>
-                <p className="text-[10px] text-muted-foreground mt-1">
-                  Active weeks in the last 8
+                <p className="text-xs text-muted-foreground mt-1">
+                  Active training weeks recorded in the last 8-week cycle
                 </p>
               </div>
 
-              <div className="rounded-lg border p-3">
-                <p className="text-[10px] text-muted-foreground mb-1">
-                  4-week trend
+              <div className="rounded-2xl border border-border/70 bg-secondary/30 p-4">
+                <p className="text-[11px] font-mono text-muted-foreground uppercase tracking-wider mb-1">
+                  4-Week Trend
                 </p>
-                <p className="font-heading font-bold text-xl">
-                  {analytics.trend > 0
-                    ? '+'
-                    : ''}
-                  {Math.round(
-                    analytics.trend
-                  )}
-                  %
+                <p className="font-heading font-black text-2xl tracking-tight text-foreground">
+                  {analytics.trend > 0 ? '+' : ''}
+                  {Math.round(analytics.trend)}%
                 </p>
-                <p className="text-[10px] text-muted-foreground mt-1">
-                  vs. previous 4 weeks
+                <p className="text-xs text-muted-foreground mt-1">
+                  Cadence delta vs. previous 4-week benchmark
                 </p>
               </div>
             </div>
 
-            <div className="rounded-lg border bg-muted/30 p-3 mt-3">
+            <div className="rounded-2xl border border-border/70 bg-secondary/40 p-4 mt-4">
               <div className="flex items-center gap-2">
                 <Zap className="w-4 h-4 text-primary" />
-                <p className="text-xs font-semibold">
-                  Training snapshot
+                <p className="text-xs font-heading font-bold text-foreground">
+                  Biomechanical Velocity Assessment
                 </p>
               </div>
 
-              <p className="text-xs text-muted-foreground mt-2">
+              <p className="text-xs text-muted-foreground mt-2 leading-relaxed">
                 {analytics.totalWorkouts === 0
-                  ? 'Start logging workouts to build your performance history.'
+                  ? 'Start logging workouts to build your longitudinal performance baseline.'
                   : analytics.trend > 5
-                    ? 'Your recent training frequency is trending upward. Keep building consistently.'
+                    ? 'Training frequency is in progressive overload phase. Volume adaptation is progressing optimally.'
                     : analytics.trend < -5
-                      ? 'Your recent training frequency has dipped. Focus on getting back to your normal routine.'
-                      : 'Your recent training frequency is staying relatively consistent.'}
+                      ? 'Training cadence indicates deload or recovery. Prioritize active rest and baseline session restoration.'
+                      : 'Training frequency is stable within target operational parameters.'}
               </p>
             </div>
 
-            <div className="mt-4">
-              <p className="text-xs font-heading font-bold mb-3">
-                Recent workouts
+            <div className="mt-6">
+              <p className="text-xs font-mono uppercase tracking-wider text-muted-foreground mb-3 font-semibold">
+                Recent Training Sessions
               </p>
 
               {recentWorkouts.length > 0 ? (
                 <div className="space-y-2">
-                  {recentWorkouts.map(
-                    (workout, index) => (
-                      <div
-                        key={
-                          workout.id ||
-                          `${workout.date}-${index}`
-                        }
-                        className="flex items-center justify-between rounded-lg border px-3 py-2"
-                      >
-                        <div className="min-w-0">
-                          <p className="text-xs font-semibold truncate">
-                            {workout.name ||
-                              workout.workout_name ||
-                              workout.title ||
-                              'Workout'}
-                          </p>
-                          <p className="text-[10px] text-muted-foreground">
-                            {formatDate(
-                              workout.date
-                            )}
-                          </p>
-                        </div>
-
-                        <div className="text-right shrink-0">
-                          <p className="text-xs font-semibold">
-                            {Number(
-                              workout.duration_minutes ||
-                                0
-                            ) > 0
-                              ? `${Math.round(
-                                  Number(
-                                    workout.duration_minutes
-                                  )
-                                )} min`
-                              : 'Logged'}
-                          </p>
-                        </div>
+                  {recentWorkouts.map((workout, index) => (
+                    <div
+                      key={workout.id || `${workout.date}-${index}`}
+                      className="flex items-center justify-between rounded-2xl border border-border/60 bg-secondary/20 hover:bg-secondary/40 px-4 py-3 transition-colors"
+                    >
+                      <div className="min-w-0">
+                        <p className="text-xs sm:text-sm font-semibold truncate text-foreground">
+                          {workout.name || workout.workout_name || workout.title || 'Workout Session'}
+                        </p>
+                        <p className="text-[11px] font-mono text-muted-foreground mt-0.5">
+                          {formatDate(workout.date)}
+                        </p>
                       </div>
-                    )
-                  )}
+
+                      <div className="text-right shrink-0">
+                        <p className="text-xs font-mono font-semibold text-primary">
+                          {Number(workout.duration_minutes || 0) > 0
+                            ? `${Math.round(Number(workout.duration_minutes))} min`
+                            : 'Logged'}
+                        </p>
+                      </div>
+                    </div>
+                  ))}
                 </div>
               ) : (
-                <div className="rounded-lg border border-dashed p-4 text-center">
+                <div className="rounded-2xl border border-dashed border-border/70 p-6 text-center">
                   <p className="text-xs text-muted-foreground">
-                    Your recent workout history will appear here.
+                    Your recent session logs will appear here once recorded.
                   </p>
                 </div>
               )}
             </div>
           </>
         ) : (
-          <div className="rounded-lg border border-dashed p-5 text-center">
-            <Lock className="w-5 h-5 mx-auto mb-2 text-muted-foreground" />
-            <p className="font-heading font-bold text-sm">
-              Performance Analytics
+          <div className="rounded-2xl border border-dashed border-border/80 p-8 text-center bg-secondary/10">
+            <div className="w-10 h-10 rounded-2xl bg-secondary border border-border/80 flex items-center justify-center mx-auto mb-3 text-muted-foreground">
+              <Lock className="w-5 h-5" />
+            </div>
+            <p className="font-heading font-black text-base text-foreground">
+              Performance Analytics Locked
             </p>
-            <p className="text-xs text-muted-foreground mt-1">
-              Upgrade to Performance to unlock your
-              deeper workout analytics dashboard,
-              including training frequency, session
-              duration, consistency, trends, and
-              performance history.
+            <p className="text-xs text-muted-foreground mt-1 max-w-md mx-auto leading-relaxed">
+              Upgrade to Performance to unlock comprehensive longitudinal workout analytics, training cadence metrics, session duration telemetry, and cycle comparisons.
             </p>
           </div>
         )}

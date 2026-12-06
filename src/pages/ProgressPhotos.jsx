@@ -2560,10 +2560,7 @@ insights must contain personalized coaching analysis.
      ========================================================== */
 
   return (
-    <div className="
-      px-5
-      safe-bottom
-    ">
+    <div className="px-4 sm:px-6 pb-16 pt-2 max-w-6xl mx-auto space-y-6 animate-in fade-in duration-300">
 
       {/* =====================================================
           PHOTO LIGHTBOX (WITH LOWERED CLOSE BUTTON & DETAILS)
@@ -3052,242 +3049,99 @@ insights must contain personalized coaching analysis.
           ===================================================== */}
 
       <PageHeader
-        title="Progress Photos"
-        subtitle="Track your transformation visually"
+        title="Physique Studio & Progress"
+        subtitle="Longitudinal visual tracking, biomechanical alignment & AI body composition"
       />
-
-
-      <div className="mb-5" />
-
 
       {/* =====================================================
           PLAN BADGES
           ===================================================== */}
 
-      <div className="
-        flex
-        flex-wrap
-        gap-2
-        mb-5
-      ">
-
+      <div className="flex flex-wrap items-center gap-2 mb-2">
         <span
           className={cn(
-            `
-              text-[10px]
-              font-bold
-              px-2.5
-              py-1
-              rounded-full
-              border
-            `,
-
+            'text-[11px] font-mono uppercase tracking-wider font-bold px-3 py-1 rounded-full border transition-all',
             canCompare
-              ? `
-                border-primary/40
-                bg-primary/10
-                text-primary
-              `
-              : `
-                border-border
-                bg-muted
-                text-muted-foreground
-              `
+              ? 'border-primary/40 bg-primary/10 text-primary shadow-xs'
+              : 'border-border/80 bg-secondary/50 text-muted-foreground'
           )}
         >
-
-          {canCompare
-            ? '✓'
-            : '🔒'}{' '}
-
-          Compare photos —
-          Progress+
-
+          {canCompare ? '✓' : '🔒'} Side-by-Side Compare — Progress+
         </span>
-
 
         <span
           className={cn(
-            `
-              text-[10px]
-              font-bold
-              px-2.5
-              py-1
-              rounded-full
-              border
-            `,
-
+            'text-[11px] font-mono uppercase tracking-wider font-bold px-3 py-1 rounded-full border transition-all',
             canAnalyze
-              ? `
-                border-primary/40
-                bg-primary/10
-                text-primary
-              `
-              : `
-                border-border
-                bg-muted
-                text-muted-foreground
-              `
+              ? 'border-primary/40 bg-primary/10 text-primary shadow-xs'
+              : 'border-border/80 bg-secondary/50 text-muted-foreground'
           )}
         >
-
-          {canAnalyze
-            ? '✓'
-            : '🔒'}{' '}
-
-          AI Analysis —
-          Performance+
-
+          {canAnalyze ? '✓' : '🔒'} AI Body Composition — Performance+
         </span>
-
 
         <span
           className={cn(
-            `
-              text-[10px]
-              font-bold
-              px-2.5
-              py-1
-              rounded-full
-              border
-            `,
-
+            'text-[11px] font-mono uppercase tracking-wider font-bold px-3 py-1 rounded-full border transition-all',
             canSeeGraph
-              ? `
-                border-chart-4/40
-                bg-chart-4/10
-                text-chart-4
-              `
-              : `
-                border-border
-                bg-muted
-                text-muted-foreground
-              `
+              ? 'border-chart-4/40 bg-chart-4/10 text-chart-4 shadow-xs'
+              : 'border-border/80 bg-secondary/50 text-muted-foreground'
           )}
         >
-
-          {canSeeGraph
-            ? '✓'
-            : '🔒'}{' '}
-
-          Progress Graph —
-          Elite
-
+          {canSeeGraph ? '✓' : '🔒'} Telemetry Curves — Elite
         </span>
-
       </div>
-
 
       {/* =====================================================
           UPLOAD
           ===================================================== */}
 
-      <div className="mb-5">
-
+      <div>
         {uploading ? (
-
-          <div className="
-            flex
-            items-center
-            justify-center
-            gap-3
-            p-4
-            rounded-2xl
-            border-2
-            border-dashed
-            border-border
-            bg-card
-          ">
-
-            <Loader2 className="
-              w-5
-              h-5
-              animate-spin
-              text-primary
-            " />
-
-            <span className="
-              font-medium
-              text-sm
-            ">
-              Uploading…
+          <div className="flex items-center justify-center gap-3 p-8 rounded-3xl border border-dashed border-primary/50 bg-primary/[0.04]">
+            <Loader2 className="w-6 h-6 animate-spin text-primary" />
+            <span className="font-heading font-bold text-sm text-foreground">
+              Processing & encrypting physique capture…
             </span>
-
           </div>
-
         ) : (
-
-          <div className="
-            grid
-            grid-cols-2
-            gap-3
-          ">
-
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <button
               type="button"
-              className="
-                flex
-                flex-col
-                items-center
-                gap-2
-                p-4
-                rounded-2xl
-                border-2
-                border-dashed
-                border-border
-                bg-card
-                transition-colors
-                hover:border-primary/50
-                cursor-pointer
-              "
+              className="flex items-center gap-4 p-5 rounded-3xl border border-border/80 bg-card hover:border-primary/50 hover:shadow-xl hover:bg-secondary/20 transition-all cursor-pointer group text-left"
               onClick={() => cameraInputRef.current?.click()}
             >
-
-              <Camera className="w-5 h-5 text-primary" />
-
-              <span className="
-                font-medium
-                text-sm
-              ">
-                Take Photo
-              </span>
-
+              <div className="w-12 h-12 rounded-2xl bg-primary/10 border border-primary/20 flex items-center justify-center text-primary group-hover:scale-105 group-hover:bg-primary group-hover:text-primary-foreground transition-all shrink-0 shadow-xs">
+                <Camera className="w-6 h-6" />
+              </div>
+              <div className="min-w-0">
+                <span className="font-heading font-black text-base text-foreground block group-hover:text-primary transition-colors">
+                  Take Live Check-in
+                </span>
+                <span className="text-xs text-muted-foreground block mt-0.5">
+                  Launch camera for standardized pose capture
+                </span>
+              </div>
             </button>
-
 
             <button
               type="button"
-              className="
-                flex
-                flex-col
-                items-center
-                gap-2
-                p-4
-                rounded-2xl
-                border-2
-                border-dashed
-                border-border
-                bg-card
-                transition-colors
-                hover:border-accent/50
-                cursor-pointer
-              "
+              className="flex items-center gap-4 p-5 rounded-3xl border border-border/80 bg-card hover:border-accent/50 hover:shadow-xl hover:bg-secondary/20 transition-all cursor-pointer group text-left"
               onClick={() => galleryInputRef.current?.click()}
             >
-
-              <ImageIcon className="w-5 h-5 text-accent" />
-
-              <span className="
-                font-medium
-                text-sm
-              ">
-                Upload Photo
-              </span>
-
+              <div className="w-12 h-12 rounded-2xl bg-accent/10 border border-accent/20 flex items-center justify-center text-accent group-hover:scale-105 group-hover:bg-accent group-hover:text-accent-foreground transition-all shrink-0 shadow-xs">
+                <ImageIcon className="w-6 h-6" />
+              </div>
+              <div className="min-w-0">
+                <span className="font-heading font-black text-base text-foreground block group-hover:text-accent transition-colors">
+                  Upload From Gallery
+                </span>
+                <span className="text-xs text-muted-foreground block mt-0.5">
+                  Import high-res photos from device storage
+                </span>
+              </div>
             </button>
-
           </div>
-
         )}
 
 

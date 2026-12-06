@@ -2049,38 +2049,40 @@ export default function LiveWorkout() {
           title="Tap to scroll to top"
         >
           {/* Main Header Bar */}
-          <div className="px-4 sm:px-5 safe-top pb-2.5 flex items-center gap-3">
-            <Button
-              variant="ghost"
-              size="icon"
-              onClick={(e) => {
-                e.stopPropagation();
-                navigate('/program');
-              }}
-              aria-label="Back to program"
-              className="w-9 h-9 rounded-xl hover:bg-muted active:scale-95 transition-all shrink-0 cursor-pointer"
-            >
-              <ChevronLeft className="w-5 h-5 pointer-events-none" />
-            </Button>
+          <div className="px-4 sm:px-6 safe-top pb-3 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <Button
+                variant="ghost"
+                size="icon"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  navigate('/program');
+                }}
+                aria-label="Back to program"
+                className="w-10 h-10 rounded-2xl bg-secondary/60 hover:bg-secondary border border-border/60 active:scale-95 transition-all shrink-0 cursor-pointer"
+              >
+                <ChevronLeft className="w-5 h-5 pointer-events-none" />
+              </Button>
 
-            <div className="flex-1 min-w-0">
-              <h1 className="font-heading font-bold text-lg sm:text-xl truncate leading-tight">
-                Live Workout
-              </h1>
-
-              <p className="text-xs text-muted-foreground truncate leading-tight mt-0.5">
-                Week {currentWeekNum} ·{' '}
-                {program.program_name}
-              </p>
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <h1 className="font-heading font-black text-lg sm:text-xl truncate tracking-tight text-foreground">
+                    Live Session
+                  </h1>
+                  <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+                </div>
+                <p className="text-xs font-mono text-muted-foreground truncate leading-tight mt-0.5">
+                  Week {currentWeekNum} · {program.program_name}
+                </p>
+              </div>
             </div>
 
             <div
               onClick={(e) => e.stopPropagation()}
-              className="flex items-center gap-2 bg-card border border-border px-3 py-1.5 rounded-full shadow-2xs shrink-0"
+              className="flex items-center gap-2.5 bg-card/90 border border-primary/30 px-3.5 py-1.5 rounded-2xl shadow-[0_0_15px_rgba(37,99,235,0.15)] shrink-0"
             >
-              <Timer className="w-3.5 h-3.5 text-primary" />
-
-              <span className="font-heading font-bold text-sm tabular-nums">
+              <Timer className="w-4 h-4 text-primary animate-spin-slow" />
+              <span className="font-mono font-bold text-sm tracking-wider tabular-nums text-foreground">
                 {fmt(seconds)}
               </span>
             </div>
@@ -2089,21 +2091,21 @@ export default function LiveWorkout() {
           {/* Workout / My Maxes Tabs Bar */}
           <div
             onClick={(e) => e.stopPropagation()}
-            className="px-4 sm:px-5 pb-2.5 pt-0.5"
+            className="px-4 sm:px-6 pb-3 pt-0.5"
           >
-            <TabsList className="w-full bg-muted/60 dark:bg-muted/40">
+            <TabsList className="w-full bg-secondary/70 p-1 rounded-2xl border border-border/70 backdrop-blur-md">
               <TabsTrigger
                 value="workout"
-                className="flex-1 font-heading text-xs sm:text-sm font-semibold"
+                className="flex-1 font-heading text-xs sm:text-sm font-semibold rounded-xl data-[state=active]:bg-card data-[state=active]:text-primary data-[state=active]:shadow-sm transition-all"
               >
-                Workout
+                Active Workout
               </TabsTrigger>
 
               <TabsTrigger
                 value="baseline"
-                className="flex-1 font-heading text-xs sm:text-sm font-semibold"
+                className="flex-1 font-heading text-xs sm:text-sm font-semibold rounded-xl data-[state=active]:bg-card data-[state=active]:text-primary data-[state=active]:shadow-sm transition-all"
               >
-                My Maxes
+                My Maxes & Baseline
               </TabsTrigger>
             </TabsList>
           </div>
@@ -2117,10 +2119,10 @@ export default function LiveWorkout() {
         {/* ── WORKOUT TAB ── */}
         <TabsContent
           value="workout"
-          className="px-4 sm:px-5 py-4 space-y-4 safe-bottom m-0"
+          className="px-4 sm:px-6 py-4 space-y-6 safe-bottom m-0 max-w-4xl mx-auto w-full"
         >
           {/* Day selector */}
-          <div className="flex gap-2 overflow-x-auto pb-1">
+          <div className="flex gap-2 overflow-x-auto pb-2 scrollbar-none">
             {days.map((d, i) => (
               <button
                 key={i}
@@ -2133,10 +2135,10 @@ export default function LiveWorkout() {
                   }
                 }}
                 className={cn(
-                  'px-3 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap border transition-all flex-shrink-0',
+                  'px-4 py-2 rounded-2xl text-xs font-heading font-semibold whitespace-nowrap border transition-all flex-shrink-0 cursor-pointer',
                   i === dayIndex
-                    ? 'bg-primary text-primary-foreground border-primary'
-                    : 'bg-card border-border text-muted-foreground'
+                    ? 'bg-primary text-primary-foreground border-primary shadow-[0_0_15px_rgba(37,99,235,0.3)] scale-[1.02]'
+                    : 'bg-card/80 hover:bg-card border-border/80 text-muted-foreground hover:text-foreground'
                 )}
               >
                 {d.day_name}

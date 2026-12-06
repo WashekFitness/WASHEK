@@ -1955,105 +1955,93 @@ export default function FormLab() {
    */
 
   return (
-    <div ref={containerRef} className="px-5 safe-bottom pt-2 sm:pt-4">
+    <div ref={containerRef} className="px-4 sm:px-6 pb-12 max-w-5xl mx-auto space-y-6 animate-in fade-in duration-300">
 
-      {/* Header */}
-      <PageHeader
-        title="Form Analysis"
-        subtitle="AI form analysis · Elite feature"
-      />
+      {/* Header Studio Banner */}
+      <div className="relative overflow-hidden rounded-3xl bg-card border border-border/80 p-6 sm:p-8 shadow-2xl">
+        <div className="absolute top-0 right-0 w-80 h-80 bg-gradient-to-bl from-amber-500/15 via-primary/10 to-transparent rounded-full blur-3xl pointer-events-none" />
 
-      <p className="text-sm text-muted-foreground mb-5">
-        Record or upload any calisthenics or weightlifting movement.
-        Kael analyzes chronological frames from your
-        selected video section to assess your technique,
-        score your form, estimate reps or hold quality,
-        and identify corrective drills.
-      </p>
+        <div className="relative z-10 flex flex-col md:flex-row md:items-center md:justify-between gap-6">
+          <div className="space-y-2">
+            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-chart-4/15 border border-chart-4/30 text-xs font-semibold text-chart-4 font-heading tracking-wide uppercase">
+              <Crown className="w-3.5 h-3.5" />
+              Elite Form Lab · Computer Vision
+            </div>
 
+            <h1 className="font-heading text-3xl sm:text-4xl font-extrabold tracking-tight text-foreground">
+              Biomechanical Form Analysis
+            </h1>
+
+            <p className="text-sm text-muted-foreground max-w-xl leading-relaxed">
+              Frame-by-frame joint kinematics, velocity inflection points, and instant corrective coaching for calisthenics and free-weight movements.
+            </p>
+          </div>
+        </div>
+      </div>
 
       {/* Error */}
-
       {errorMessage && (
-        <Card className="mb-4 p-4 border-destructive/30 bg-destructive/5">
-
+        <Card className="p-4 border-destructive/30 bg-destructive/10 rounded-2xl">
           <div className="flex items-start gap-3">
-
             <AlertCircle className="w-5 h-5 text-destructive shrink-0 mt-0.5" />
-
             <div className="flex-1">
-
               <p className="font-heading font-bold text-sm text-destructive">
                 Form analysis couldn't be completed
               </p>
-
               <p className="text-xs text-muted-foreground mt-1 break-words">
-                {
-                  errorMessage
-                }
+                {errorMessage}
               </p>
-
               <Button
                 type="button"
                 variant="ghost"
                 size="sm"
-                className="px-0 mt-2 h-auto text-xs text-muted-foreground"
-                onClick={() =>
-                  setErrorMessage(
-                    ''
-                  )
-                }
+                className="px-0 mt-2 h-auto text-xs text-muted-foreground hover:text-foreground"
+                onClick={() => setErrorMessage('')}
               >
                 Dismiss
               </Button>
-
             </div>
-
           </div>
-
         </Card>
       )}
 
-
-      {/* Step 1 */}
-
-      {(step ===
-        'select' ||
-        !videoUrl) && (
-
-        <div className="space-y-4">
-
-          <Card className="p-4">
-
-            <p className="text-xs font-bold text-muted-foreground uppercase tracking-wider mb-2">
-              Step 1: What are you analyzing?
-            </p>
+      {/* Step 1 & 2 */}
+      {(step === 'select' || !videoUrl) && (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+          <Card className="p-6 rounded-3xl border border-border/80 bg-card shadow-xl flex flex-col justify-between space-y-4">
+            <div>
+              <div className="inline-flex items-center gap-2 px-2.5 py-0.5 rounded-md bg-secondary text-[11px] font-mono text-muted-foreground uppercase tracking-wider mb-3">
+                Phase 01 · Movement Identification
+              </div>
+              <h2 className="font-heading font-bold text-lg text-foreground mb-1">
+                Target Exercise
+              </h2>
+              <p className="text-xs text-muted-foreground mb-4">
+                Specify the exact exercise or movement pattern you are analyzing.
+              </p>
+            </div>
 
             <Input
-              value={
-                exercise
-              }
-              onChange={e =>
-                setExercise(
-                  e.target.value
-                )
-              }
+              value={exercise}
+              onChange={e => setExercise(e.target.value)}
               placeholder="e.g. Squat, Bench Press, Deadlift, Push-ups, Pull-ups, Handstand…"
-              className="h-12 text-base"
-              disabled={
-                uploading ||
-                analyzing
-              }
+              className="h-12 text-sm sm:text-base rounded-2xl border-border/80 bg-background/60 font-medium px-4"
+              disabled={uploading || analyzing}
             />
-
           </Card>
 
-
-          <Card className="p-4">
-
-            <p className="text-xs font-bold text-muted-foreground uppercase tracking-wider mb-3">
-              Step 2: Record or upload video
-            </p>
+          <Card className="p-6 rounded-3xl border border-border/80 bg-card shadow-xl flex flex-col justify-between space-y-4">
+            <div>
+              <div className="inline-flex items-center gap-2 px-2.5 py-0.5 rounded-md bg-secondary text-[11px] font-mono text-muted-foreground uppercase tracking-wider mb-3">
+                Phase 02 · Capture or Import
+              </div>
+              <h2 className="font-heading font-bold text-lg text-foreground mb-1">
+                Video Feed
+              </h2>
+              <p className="text-xs text-muted-foreground mb-4">
+                Upload or capture a clean side or 45-degree angle clip showing your full range of motion.
+              </p>
+            </div>
 
             <VideoInput
               onVideoSelected={
