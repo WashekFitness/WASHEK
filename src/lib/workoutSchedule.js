@@ -683,288 +683,12 @@ function hasPartInjury(text = '', partPattern) {
   return clauses.some((clause) => forward.test(clause) || backward.test(clause));
 }
 
-function parseEquipmentCapabilities(equipmentRaw = '', reqRaw = '') {
-  const equipmentText = String(equipmentRaw || '').toLowerCase().trim();
-  const reqText = String(reqRaw || '').toLowerCase();
-  const combined = `${equipmentText} ${reqText}`.trim();
-
-  const hasFullGym =
-    /\b(?:full\s+gym|commercial\s+gym|gym\s+access|full\s+equipment|everything|all\s+equipment|standard\s+gym|full\s+setup)\b/i.test(
-      equipmentText
-    );
-
-  const explicitNoBodyweightOnly =
-    /\b(?:no\s+equipment|bodyweight\s+only|just\s+bodyweight|only\s+bodyweight|none|nothing|floor\s+only|mat\s+only|yoga\s+mat\s+only|no\s+weights?\s+or\s+bars?)\b/i.test(
-      equipmentText
-    );
-
-  // Explicit negatives
-  const negBarbell = /\b(?:no|without)\s+(?:a\s+)?barbells?\b/i.test(combined);
-  const negDumbbell = /\b(?:no|without)\s+(?:any\s+)?dumbbells?\b/i.test(combined);
-  const negKettlebell = /\b(?:no|without)\s+(?:any\s+)?kettlebells?\b/i.test(combined);
-  const negBench = /\b(?:no|without)\s+(?:a\s+|weight\s+|incline\s+|flat\s+)?bench(?:es)?\b/i.test(combined);
-  const negCablesOrMachines =
-    /\b(?:no|without)\s+(?:any\s+)?cables?\b|\b(?:no|without)\s+(?:any\s+)?machines?\b|\bno\s+pulldown\b/i.test(
-      combined
-    );
-  const negPullupBar =
-    /\b(?:no|without)\s+(?:a\s+)?pull[\s-]?up\s+bar\b|\b(?:no|without)\s+chin[\s-]?up\s+bar\b/i.test(
-      combined
-    );
-  const negDipBars =
-    /\b(?:no|without)\s+(?:any\s+)?dip\s+bars?\b|\b(?:no|without)\s+parallel\s+bars?\b/i.test(
-      combined
-    );
-  const negRings = /\b(?:no|without)\s+(?:gymnastic\s+)?rings?\b/i.test(combined);
-  const negBands = /\b(?:no|without)\s+(?:resistance\s+)?bands?\b/i.test(combined);
-
-  // Strip negated phrases before testing positive equipment ownership
-  const strippedEquip = equipmentText
-    .replace(/\b(?:no|without)\s+(?:a\s+|any\s+|gymnastic\s+|resistance\s+|weight\s+|incline\s+|flat\s+)?[a-z\s-]{2,25}/gi, ' ')
-    .trim();
-
-  const isGenericHomeGym =
-    !hasFullGym && /\bhome\s+gym\b/i.test(strippedEquip) &&
-    !/\b(?:barbell|dumbbell|kettlebell|cable|machine|rack|pull[\s-]?up|dip|ring|band)\b/i.test(
-      strippedEquip.replace(/\bhome\s+gym\b/gi, '')
-    );
-
-  const hasExplicitList =
-    equipmentText.length > 0 && !hasFullGym && !isGenericHomeGym;
-
-  const hasBarbell =
-    !negBarbell &&
-    (hasFullGym ||
-      /\b(?:barbell|olympic\s+bar|ez[\s-]?bar|trap\s+bar|power\s+rack|squat\s+rack|smith\s+machine|weights?\s+and\s+bar|free\s+weights?)\b/i.test(
-        strippedEquip
-      ));
-  const hasDumbbells =
-    !negDumbbell &&
-    (hasFullGym ||
-      isGenericHomeGym ||
-      /\b(?:dumbbells?|\bdbs?\b|adjustable\s+dumbbells?|free\s+weights?)\b/i.test(strippedEquip));
-  const hasKettlebells =
-    !negKettlebell &&
-    (hasFullGym || /\b(?:kettlebells?|\bkbs?\b)\b/i.test(strippedEquip));
-  const hasBench =
-    !negBench &&
-    (hasFullGym ||
-      isGenericHomeGym ||
-      /\b(?:bench|weight\s+bench|adjustable\s+bench|incline\s+bench|flat\s+bench|bench\s+press\s+rack)\b/i.test(
-        strippedEquip
-      ));
-  const hasCablesOrMachines =
-    !negCablesOrMachines &&
-    (hasFullGym ||
-      /\b(?:cables?|cable\s+machine|machines?|pulldown|lat\s+pulldown|pec\s+deck|leg\s+press|leg\s+curl|leg\s+extension|smith\s+machine|functional\s+trainer)\b/i.test(
-        strippedEquip
-      ));
-  const hasRings =
-    !negRings &&
-    /\b(?:rings?|gymnastic\s+rings?|suspension\s+trainer|\btrx\b)\b/i.test(strippedEquip);
-  const hasParallettes =
-    /\b(?:parallettes?|push[\s-]?up\s+(?:bars?|handles?)|dip\s+handles?)\b/i.test(strippedEquip);
-  const hasPullupBar =
-    !negPullupBar &&
-    (hasFullGym ||
-      !hasExplicitList ||
-      /\b(?:pull[\s-]?up\s+bar|pullup\s+bar|chin[\s-]?up\s+bar|doorway\s+bar|power\s+tower|squat\s+rack|power\s+rack|calisthenics\s+park|street\s+workout|bars?|monkey\s+bars?|rig)\b/i.test(
-        strippedEquip
-      ) ||
-      hasRings);
-  const hasDipBars =
-    !negDipBars &&
-    (hasFullGym ||
-      !hasExplicitList ||
-      /\b(?:dip\s+bars?|parallel\s+bars?|p[\s-]?bars?|dip\s+station|power\s+tower|calisthenics\s+park|street\s+workout|bars?)\b/i.test(
-        strippedEquip
-      ));
-  const hasBands =
-    !negBands &&
-    (hasFullGym || /\b(?:bands?|resistance\s+bands?|pull[\s-]?up\s+bands?|loop\s+bands?)\b/i.test(strippedEquip));
-  const hasWeightVestOrBelt =
-    hasFullGym ||
-    /\b(?:dip\s+belt|weight\s+belt|weighted\s+vest|weight\s+vest|plates?|loading\s+pin)\b/i.test(
-      strippedEquip
-    );
-
-  // If the user explicitly enumerated equipment without full gym, ONLY permit what they actually have
-  const strictNoBarbell =
-    negBarbell ||
-    (hasExplicitList && !hasBarbell);
-  const strictNoDumbbells =
-    negDumbbell ||
-    (hasExplicitList && !hasDumbbells);
-  const strictNoKettlebells =
-    negKettlebell ||
-    (hasExplicitList && !hasKettlebells);
-  const strictNoBench =
-    negBench ||
-    (hasExplicitList && !hasBench);
-  const strictNoCablesOrMachines =
-    negCablesOrMachines ||
-    isGenericHomeGym ||
-    (hasExplicitList && !hasCablesOrMachines);
-  const strictNoPullupBar =
-    explicitNoBodyweightOnly ||
-    negPullupBar ||
-    (hasExplicitList && !hasPullupBar);
-  const strictNoDipBars =
-    explicitNoBodyweightOnly ||
-    negDipBars ||
-    (hasExplicitList && !hasDipBars);
-  const strictNoRings =
-    explicitNoBodyweightOnly ||
-    negRings ||
-    !hasRings;
-  const strictNoBands =
-    explicitNoBodyweightOnly ||
-    negBands ||
-    (hasExplicitList && !hasBands);
-
-  const anyExternalResistance =
-    !explicitNoBodyweightOnly &&
-    (hasBarbell || hasDumbbells || hasKettlebells || hasCablesOrMachines || hasWeightVestOrBelt);
-
-  const bodyweightOnly =
-    explicitNoBodyweightOnly ||
-    (hasExplicitList && !anyExternalResistance && !hasBands);
-
-  return {
-    hasFullGym,
-    bodyweightOnly,
-    hasExplicitList,
-    hasBarbell: !strictNoBarbell,
-    hasDumbbells: !strictNoDumbbells,
-    hasKettlebells: !strictNoKettlebells,
-    hasBench: !strictNoBench,
-    hasCablesOrMachines: !strictNoCablesOrMachines,
-    hasPullupBar: !strictNoPullupBar,
-    hasDipBars: !strictNoDipBars,
-    hasRings,
-    hasParallettes,
-    hasBands: !strictNoBands,
-    hasWeightVestOrBelt,
-    noBarbell: strictNoBarbell || explicitNoBodyweightOnly,
-    noDumbbells: strictNoDumbbells || explicitNoBodyweightOnly,
-    noKettlebells: strictNoKettlebells || explicitNoBodyweightOnly,
-    noBench: strictNoBench || explicitNoBodyweightOnly,
-    noCablesOrMachines: strictNoCablesOrMachines || explicitNoBodyweightOnly,
-    noPullupBar: strictNoPullupBar,
-    noDipBars: strictNoDipBars,
-    noRings: strictNoRings,
-    noBands: strictNoBands,
-  };
-}
-
-/**
- * Extracts structured representation of EVERY fitness/weight/performance goal provided by the athlete.
- */
-export function extractAthleteGoalsProfile(options = {}) {
-  const fitnessGoals = Array.isArray(options.fitnessGoals)
-    ? options.fitnessGoals
-    : Array.isArray(options.fitness_goals)
-      ? options.fitness_goals
-      : typeof options.fitness_goals === 'string' && options.fitness_goals.trim()
-        ? options.fitness_goals.split(',').map((s) => s.trim())
-        : [];
-  const weightGoals = Array.isArray(options.weightGoals)
-    ? options.weightGoals
-    : Array.isArray(options.weight_goals)
-      ? options.weight_goals
-      : typeof options.weight_goals === 'string' && options.weight_goals.trim()
-        ? options.weight_goals.split(',').map((s) => s.trim())
-        : [];
-
-  const combinedText = [
-    ...fitnessGoals,
-    ...weightGoals,
-    options.goalDescription,
-    options.primary_goal,
-    options.goal,
-    options.requirements,
-    options.training_requirements,
-  ]
-    .filter(Boolean)
-    .join(' ')
-    .toLowerCase();
-
-  const rawTextNoNeg = combinedText.replace(
-    /\b(?:no|not|avoid|skip|without|don'?t\s+(?:want|do|include))\s+(?:[a-z]+\s+){0,2}[a-z]+\b/g,
-    ' '
-  );
-
-  const gainMuscle = /\b(?:gain_muscle|muscle_growth|aesthetics|build\s+muscle|gain\s+muscle|muscle\s+mass|hypertrophy|size|physique|sculpt|toned)\b/i.test(
-    rawTextNoNeg
-  );
-  const gainStrength = /\b(?:get_stronger|gain_strength|strength|stronger|power|max\s+lift|heavy\s+lift)\b/i.test(
-    rawTextNoNeg
-  );
-  const loseWeight = /\b(?:lose_weight|fat_loss|lose\s+weight|lose\s+fat|fat\s+loss|cut|cutting|shred|lean\s+out|slim\s+down)\b/i.test(
-    rawTextNoNeg
-  );
-  const recomp =
-    /\b(?:body_recomp|recomp|recomposition)\b/i.test(rawTextNoNeg) ||
-    (gainMuscle && loseWeight);
-  const improveEndurance = /\b(?:improve_endurance|endurance|stamina|conditioning|cardio|work\s+capacity|aerobic|vo2)\b/i.test(
-    rawTextNoNeg
-  );
-  const generalHealth = /\b(?:general_health|health|longevity|wellness|feel\s+better|functional\s+fitness)\b/i.test(
-    rawTextNoNeg
-  );
-  const coreStrength = /\b(?:core|abs?|abdominals?|six[\s-]?pack|trunk\s+strength|trunk\s+stability|hollow\s+body|dragon\s+flag)\b/i.test(
-    rawTextNoNeg
-  );
-
-  const skillTargets = {
-    muscleUp: /\bmuscle[\s-]*ups?\b/i.test(rawTextNoNeg),
-    handstand: /\bhandstands?\b|\bhspu\b|press\s+to\s+handstand/i.test(rawTextNoNeg),
-    frontLever: /\bfront[\s-]*lever\b/i.test(rawTextNoNeg),
-    planche: /\bplanche\b/i.test(rawTextNoNeg),
-    lsit: /\b[lv][\s-]*sits?\b|manna/i.test(rawTextNoNeg),
-    humanFlag: /\bhuman[\s-]*flag\b/i.test(rawTextNoNeg),
-    pistolSquat: /\bpistol\s+squats?\b/i.test(rawTextNoNeg),
-  };
-
-  const activeLabels = [];
-  if (gainMuscle) activeLabels.push('Build Muscle / Hypertrophy');
-  if (gainStrength) activeLabels.push('Increase Strength');
-  if (recomp && !loseWeight && !gainMuscle) activeLabels.push('Body Recomposition');
-  else if (loseWeight) activeLabels.push('Fat Loss / Conditioning');
-  if (improveEndurance) activeLabels.push('Endurance & Work Capacity');
-  if (generalHealth) activeLabels.push('General Health & Mobility');
-  if (coreStrength) activeLabels.push('Core Strength & Trunk Stability');
-  if (skillTargets.muscleUp) activeLabels.push('Skill: Muscle-Up');
-  if (skillTargets.handstand) activeLabels.push('Skill: Handstand / HSPU');
-  if (skillTargets.frontLever) activeLabels.push('Skill: Front Lever');
-  if (skillTargets.planche) activeLabels.push('Skill: Planche');
-  if (skillTargets.lsit) activeLabels.push('Skill: L-Sit / Compression');
-  if (skillTargets.humanFlag) activeLabels.push('Skill: Human Flag');
-  if (skillTargets.pistolSquat) activeLabels.push('Skill: Pistol Squat');
-
-  return {
-    fitnessGoals,
-    weightGoals,
-    gainMuscle,
-    gainStrength,
-    loseWeight,
-    recomp,
-    improveEndurance,
-    generalHealth,
-    coreStrength,
-    skillTargets,
-    activeLabels,
-    isFatLossOrEndurance: loseWeight || improveEndurance,
-  };
-}
-
 /**
  * Extracts structured training preferences (session duration, equipment constraints,
  * focus muscle priorities, and injury flags) from free-text onboarding responses.
  */
 export function parseOnboardingPreferences(options = {}) {
-  const equipmentRaw = options.equipment || options.available_equipment || '';
-  const equipmentText = String(equipmentRaw).toLowerCase();
+  const equipmentText = String(options.equipment || options.available_equipment || '').toLowerCase();
   const reqText = [
     options.requirements,
     options.training_requirements,
@@ -993,7 +717,36 @@ export function parseOnboardingPreferences(options = {}) {
       : null;
   const sessionMinutes = explicitMinutes ?? textMinutes;
 
-  const equipmentConstraints = parseEquipmentCapabilities(equipmentRaw, reqText);
+  // Equipment capabilities
+  const hasFullGym = /\bfull\s+gym|commercial\s+gym|gym\s+access|full\s+equipment|everything\b/.test(
+    equipmentText
+  );
+  const bodyweightOnly =
+    /\b(?:no\s+equipment|bodyweight\s+only|none|floor\s+only|nothing|calisthenics\s+only)\b/.test(
+      equipmentText
+    );
+  const noBarbell =
+    bodyweightOnly ||
+    /\b(?:no\s+barbell|dumbbells?\s+only|home\s+gym.*dumbbells?|only\s+dumbbells?)\b/.test(
+      equipmentText
+    ) ||
+    (!hasFullGym &&
+      equipmentText.trim().length > 0 &&
+      /\bdumbbells?\b/.test(equipmentText) &&
+      !/\bbarbell|squat\s+rack|bench\s+press\s+rack\b/.test(equipmentText));
+  const noCablesOrMachines =
+    bodyweightOnly ||
+    /\b(?:no\s+cables?|no\s+machines?|dumbbells?\s+only|home\s+gym)\b/.test(equipmentText) ||
+    (!hasFullGym &&
+      equipmentText.trim().length > 0 &&
+      !/\bcable|machine|lat\s+pulldown|pulldown\b/.test(equipmentText));
+  const noPullupBar =
+    /\bno\s+pull[\s-]?up\s+bar|without\s+pull[\s-]?up\s+bar\b/.test(equipmentText + ' ' + reqText) ||
+    bodyweightOnly;
+  const noDipBars =
+    /\bno\s+dip\s+bars?\b/.test(equipmentText + ' ' + reqText) || bodyweightOnly;
+  const hasRings = /\brings?|gymnastic\s+rings?\b/.test(equipmentText);
+  const hasBands = /\bbands?|resistance\s+bands?\b/.test(equipmentText);
 
   // Comprehensive injury / joint precaution detection
   const shoulderSensitive =
@@ -1049,11 +802,20 @@ export function parseOnboardingPreferences(options = {}) {
     !/\bno\s+legs?\b/.test(reqText) &&
     !kneeSensitive &&
     /\b(?:legs?|quads?|glutes?|hamstrings?|calves?)\b/.test(reqText);
-  const focusCore = /\b(?:core|abs?|abdominals?|six[\s-]?pack|midsection|trunk)\b/.test(reqText);
+  const focusCore = /\b(?:core|abs?|abdominals?|six[\s-]?pack|midsection)\b/.test(reqText);
 
   return {
     sessionMinutes,
-    equipmentConstraints,
+    equipmentConstraints: {
+      hasFullGym,
+      bodyweightOnly,
+      noBarbell,
+      noCablesOrMachines,
+      noPullupBar,
+      noDipBars,
+      hasRings,
+      hasBands,
+    },
     injuries: {
       shoulderSensitive,
       lowerBackSensitive,

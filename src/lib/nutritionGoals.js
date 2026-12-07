@@ -86,10 +86,10 @@ function getHeightCm(user) {
   return 70 * CM_PER_INCH;
 }
 
-function stripNegatedAndInjuryPhrases(text = '') {
+function stripNegatedPhrases(text = '') {
   return String(text || '')
     .toLowerCase()
-    .replace(/\b(?:don'?t|do\s+not|not\s+trying\s+to|avoid|no|never|without|skip|exclude)\s+(?:want\s+to\s+)?[a-z\s-]{1,28}/g, ' ');
+    .replace(/\b(?:don'?t|do\s+not|not\s+trying\s+to|avoid|no|never|without)\s+(?:want\s+to\s+)?[a-z\s]{1,28}/g, ' ');
 }
 
 function parseTimeframeWeeks(rawTimeframe = '') {
@@ -123,19 +123,11 @@ function resolveNutritionGoalProfile(user, trainingType = 'calisthenics') {
     else if (typeof val === 'string' && val.trim()) structuredTokens.push(...val.split(','));
   };
   pushTokens(merged.fitness_goals);
-  pushTokens(merged.fitness_goal);
   pushTokens(merged.weight_goals);
 
   const structuredStr = structuredTokens.map((g) => String(g || '').toLowerCase()).join(' ');
-  const freeGoalText = stripNegatedAndInjuryPhrases(
-    [
-      merged.primary_goal,
-      merged.goal_description,
-      merged.goal,
-      merged.training_requirements,
-    ]
-      .filter(Boolean)
-      .join(' ')
+  const freeGoalText = stripNegatedPhrases(
+    [merged.primary_goal, merged.goal_description, merged.goal].filter(Boolean).join(' ')
   );
   const combinedStr = `${structuredStr} ${freeGoalText}`.trim();
 
@@ -153,7 +145,7 @@ function resolveNutritionGoalProfile(user, trainingType = 'calisthenics') {
   const wantsSkills = /\b(?:learn_skills|muscle[\s-]*up|handstand|planche|front\s*lever|back\s*lever|human\s*flag)\b/.test(
     combinedStr
   );
-  const wantsEndurance = /\b(?:improve_endurance|endurance|stamina|cardio|conditioning|marathon|aerobic|work\s+capacity)\b/.test(
+  const wantsEndurance = /\b(?:improve_endurance|endurance|stamina|cardio|conditioning|marathon|aerobic)\b/.test(
     combinedStr
   );
 
@@ -164,14 +156,10 @@ function resolveNutritionGoalProfile(user, trainingType = 'calisthenics') {
     const dualCutGain = wantsLose && wantsGain;
     return {
       key: 'recomp',
-      label: wantsEndurance
-        ? 'Athletic Recomp & Conditioning'
-        : dualCutGain
-          ? 'Fat-Loss & Muscle Recomp'
-          : 'Body Recomposition',
-      goalMultiplier: dualCutGain ? (wantsEndurance ? 0.95 : 0.93) : 0.96,
-      proteinPerLb: wantsEndurance ? 1.10 : 1.12,
-      fatPercentage: wantsEndurance ? 0.22 : 0.25,
+      label: dualCutGain ? 'Fat-Loss & Muscle Recomp' : 'Body Recomposition',
+      goalMultiplier: dualCutGain ? 0.93 : 0.96,
+      proteinPerLb: 1.12,
+      fatPercentage: wantsEndurance ? 0.23 : 0.25,
       wantsLose,
       wantsGain,
       wantsEndurance,
@@ -180,20 +168,20 @@ function resolveNutritionGoalProfile(user, trainingType = 'calisthenics') {
     };
   }
 
-  // 2. Fat Loss / Cutting (protect lean mass + fueling when combined with endurance/strength)
+  // 2. Fat Loss / Cutting
   if (wantsLose) {
-    let goalMultiplier = wantsEndurance ? 0.84 : 0.82;
+    let goalMultiplier = 0.82;
     if (timeframeWeeks > 0 && timeframeWeeks <= 10) {
-      goalMultiplier = wantsEndurance ? 0.82 : 0.80;
+      goalMultiplier = 0.80;
     } else if (timeframeWeeks >= 20) {
-      goalMultiplier = wantsEndurance ? 0.88 : 0.86;
+      goalMultiplier = 0.86;
     }
     return {
       key: 'lose',
       label: wantsEndurance ? 'Athletic Fat Loss' : 'Fat Loss',
       goalMultiplier,
       proteinPerLb: wantsEndurance ? 1.08 : 1.12,
-      fatPercentage: wantsEndurance ? 0.22 : wantsStrength ? 0.23 : 0.25,
+      fatPercentage: wantsEndurance || wantsStrength ? 0.23 : 0.25,
       wantsLose: true,
       wantsGain: false,
       wantsEndurance,
@@ -202,30 +190,20 @@ function resolveNutritionGoalProfile(user, trainingType = 'calisthenics') {
     };
   }
 
-  // 3. Muscle Gain / Hypertrophy (account for Endurance, Strength, and Relative-Strength Skills synergy)
+  // 3. Muscle Gain / Hypertrophy
   if (wantsGain) {
     let goalMultiplier = 1.11;
-    if (wantsEndurance && wantsStrength) {
-      goalMultiplier = 1.13;
-    } else if (wantsEndurance) {
-      goalMultiplier = 1.13;
-    } else if (wantsAesthetics || wantsSkills || trainingType === 'calisthenics' || timeframeWeeks >= 24) {
+    if (wantsAesthetics || wantsSkills || trainingType === 'calisthenics' || timeframeWeeks >= 24) {
       goalMultiplier = 1.08; // Clean lean surplus preserving relative bodyweight strength & aesthetics
     } else if (timeframeWeeks > 0 && timeframeWeeks <= 10) {
       goalMultiplier = 1.14;
     }
     return {
       key: 'gain',
-      label: wantsEndurance
-        ? 'Hypertrophy & Endurance Fuel'
-        : wantsStrength
-          ? 'Muscle & Strength Growth'
-          : goalMultiplier <= 1.09
-            ? 'Lean Muscle Growth'
-            : 'Muscle & Mass Growth',
+      label: goalMultiplier <= 1.09 ? 'Lean Muscle Growth' : 'Muscle & Mass Growth',
       goalMultiplier,
-      proteinPerLb: wantsStrength ? 1.05 : 1.00,
-      fatPercentage: wantsEndurance ? 0.21 : 0.25,
+      proteinPerLb: wantsStrength ? 1.04 : 1.00,
+      fatPercentage: wantsEndurance ? 0.22 : 0.25,
       wantsLose: false,
       wantsGain: true,
       wantsEndurance,
@@ -250,14 +228,14 @@ function resolveNutritionGoalProfile(user, trainingType = 'calisthenics') {
     };
   }
 
-  // 5. Endurance & Conditioning (optionally paired with Strength/Skills)
+  // 5. Endurance & Conditioning
   if (wantsEndurance) {
     return {
       key: 'endurance',
-      label: wantsStrength || wantsSkills ? 'Endurance & Performance Fuel' : 'Endurance & Work Capacity',
-      goalMultiplier: wantsStrength ? 1.06 : 1.05,
-      proteinPerLb: wantsStrength ? 1.00 : 0.96,
-      fatPercentage: 0.21,
+      label: 'Endurance & Work Capacity',
+      goalMultiplier: 1.05,
+      proteinPerLb: 0.96,
+      fatPercentage: 0.22,
       wantsLose: false,
       wantsGain: false,
       wantsEndurance: true,
@@ -331,16 +309,6 @@ function resolvePlannedWorkload(mergedUser, program, currentWeek, trainingType, 
 
   let primarySessions = workoutDays.length;
   let lowCnsSessions = 0;
-  let plannedWeeklySets = 0;
-  let plannedZone2Minutes = 0;
-
-  const isDeloadOrAssessmentWeek = Boolean(
-    activeWeekCycle &&
-      (/deload|consolidation|recovery|taper|assessment/i.test(String(activeWeekCycle.week_type || '')) ||
-        activeWeekCycle.overload === 'recovery' ||
-        activeWeekCycle.overload === 'taper_assessment' ||
-        activeWeekCycle.overload === 'taper_pr')
-  );
 
   if (activeWeekCycle && Array.isArray(activeWeekCycle.days) && activeWeekCycle.days.length > 0) {
     let pCount = 0;
@@ -356,16 +324,6 @@ function resolvePlannedWorkload(mergedUser, program, currentWeek, trainingType, 
         );
       if (isLow) rCount++;
       else pCount++;
-
-      for (const ex of day.exercises) {
-        const repText = String(ex?.reps || '');
-        const minMatch = repText.match(/(\d+)\s*min/i);
-        if (minMatch) {
-          plannedZone2Minutes += Number(minMatch[1]) || 0;
-        } else {
-          plannedWeeklySets += Math.max(1, Number(ex?.sets) || 3);
-        }
-      }
     }
     if (pCount + rCount > 0) {
       primarySessions = pCount;
@@ -396,15 +354,8 @@ function resolvePlannedWorkload(mergedUser, program, currentWeek, trainingType, 
   const recoveryLoadPerDay =
     Math.min(sessionMinutes, 90) * 0.0028 + Math.max(0, sessionMinutes - 90) * 0.0020;
 
-  let weeklyTrainingLoad =
+  const weeklyTrainingLoad =
     primarySessions * primaryLoadPerDay + lowCnsSessions * recoveryLoadPerDay;
-
-  if (plannedZone2Minutes > 0) {
-    weeklyTrainingLoad += Math.min(0.8, plannedZone2Minutes * 0.0032);
-  }
-  if (isDeloadOrAssessmentWeek) {
-    weeklyTrainingLoad *= 0.80;
-  }
 
   const hasExplicitSchedule =
     Boolean(program) ||
@@ -413,7 +364,7 @@ function resolvePlannedWorkload(mergedUser, program, currentWeek, trainingType, 
 
   let activityMultiplier;
   if (hasExplicitSchedule) {
-    activityMultiplier = Math.min(1.92, Math.max(1.30, 1.32 + weeklyTrainingLoad / 7));
+    activityMultiplier = Math.min(1.92, Math.max(1.32, 1.32 + weeklyTrainingLoad / 7));
   } else {
     let fallback = 1.48;
     if (trainingType === 'weights') fallback = 1.55;
@@ -433,9 +384,6 @@ function resolvePlannedWorkload(mergedUser, program, currentWeek, trainingType, 
     lowCnsSessions,
     sessionMinutes,
     weeklyTrainingMinutes,
-    plannedWeeklySets,
-    plannedZone2Minutes,
-    isDeloadOrAssessmentWeek,
     activityMultiplier,
     hasExplicitSchedule,
   };
@@ -763,16 +711,8 @@ export function calcWaterGoal(user) {
 
   const gender = String(merged?.gender || 'male').toLowerCase();
 
-  const normalizeGoalTokens = (raw) =>
-    Array.isArray(raw)
-      ? raw.map((g) => String(g || '').toLowerCase())
-      : typeof raw === 'string' && raw.trim()
-        ? raw.split(',').map((g) => g.trim().toLowerCase())
-        : [];
-
-  const goals = normalizeGoalTokens(merged?.fitness_goals);
-  const weightGoals = normalizeGoalTokens(merged?.weight_goals);
-  const goalText = `${goals.join(' ')} ${weightGoals.join(' ')} ${merged?.primary_goal || ''} ${merged?.goal_description || ''}`.toLowerCase();
+  const goals = Array.isArray(merged?.fitness_goals) ? merged.fitness_goals : [];
+  const weightGoals = Array.isArray(merged?.weight_goals) ? merged.weight_goals : [];
   const country = merged?.country || 'US';
 
   let mlPerKg = gender === 'female' ? 31 : 35;
@@ -785,13 +725,6 @@ export function calcWaterGoal(user) {
   const isActive = goals.length > 0 || weightGoals.length > 0 || !!merged?.training_type;
   if (isActive) {
     base += 500;
-  }
-
-  const trainingDaysCount = Array.isArray(merged?.training_days) ? merged.training_days.length : 0;
-  if (trainingDaysCount >= 6) {
-    base += 300;
-  } else if (trainingDaysCount >= 4) {
-    base += 150;
   }
 
   const sessionMins = Number(merged?.session_minutes) || 0;
@@ -810,11 +743,11 @@ export function calcWaterGoal(user) {
     base += 300;
   }
 
-  if (/\b(?:improve_endurance|endurance|cardio|conditioning)\b/.test(goalText)) {
-    base += 250;
+  if (goals.includes('improve_endurance') || weightGoals.includes('improve_endurance')) {
+    base += 200;
   }
 
-  if (/\b(?:lose_weight|fat_loss|lose\s+weight)\b/.test(goalText)) {
+  if (goals.includes('lose_weight') || weightGoals.includes('lose_weight')) {
     base = Math.max(base - 100, 2000);
   }
 

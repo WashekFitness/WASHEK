@@ -635,38 +635,71 @@ export default function Profile() {
 
 
   return (
-    <div className="relative z-0 w-full px-4 sm:px-6 max-w-6xl mx-auto pb-16 pt-2 space-y-6 animate-in fade-in duration-300">
+    <div
+      className="
+        relative
+        z-0
+        w-full
+        px-5
+        safe-bottom
+        space-y-4
+        pt-2
+      "
+    >
+
       {/* ====================================================
           PROFILE HEADER
           ==================================================== */}
-      <div className="relative z-[80] flex items-center justify-between min-h-12 pointer-events-auto">
-        <div>
-          <div className="flex items-center gap-2">
-            <h1 className="font-heading font-black text-2xl sm:text-3xl tracking-tight text-foreground">
-              Athlete Profile & Credentials
-            </h1>
-            <span className="text-[10px] font-mono uppercase tracking-wider font-bold text-primary bg-primary/10 px-2.5 py-0.5 rounded-full border border-primary/25">
-              Verified
-            </span>
-          </div>
-          <p className="text-xs sm:text-sm text-muted-foreground mt-0.5">
-            Biometric credentials, active protocol & subscription access
-          </p>
-        </div>
 
-        <div className="relative z-[90] flex items-center pointer-events-auto">
+      <div
+        className="
+          relative
+          z-[80]
+          flex
+          items-center
+          justify-between
+          min-h-12
+          pointer-events-auto
+        "
+      >
+
+        <h1
+          className="
+            relative
+            z-10
+            font-heading
+            text-2xl
+            font-bold
+          "
+        >
+          Profile
+        </h1>
+
+
+        <div
+          className="
+            relative
+            z-[90]
+            flex
+            items-center
+            pointer-events-auto
+          "
+        >
           <AppSettingsModal />
         </div>
+
       </div>
 
+
       {/* ====================================================
-          USER EXECUTIVE MEMBERSHIP CARD
+          USER CARD
           ==================================================== */}
-      <Card className="relative z-0 p-6 sm:p-7 rounded-3xl bg-gradient-to-br from-card via-card to-primary/[0.05] border border-border/80 shadow-2xl overflow-hidden backdrop-blur-xl">
-        {/* Subtle executive watermark */}
-        <div className="absolute -right-4 -bottom-6 font-heading font-black text-[80px] sm:text-[110px] text-foreground/[0.02] select-none pointer-events-none tracking-tighter">
-          WASHEK
-        </div>
+
+      <Card className="
+        relative
+        z-0
+        p-5
+      ">
 
         <div className="
           flex
@@ -1045,101 +1078,225 @@ export default function Profile() {
           TRAINING PROFILE
           ==================================================== */}
 
-      {/* ====================================================
-          TRAINING PROFILE
-          ==================================================== */}
-      <Card className="relative z-0 p-6 sm:p-7 rounded-3xl bg-card border border-border/80 shadow-xl">
-        <h3 className="font-heading font-black text-base text-foreground mb-4">
-          Biomechanical Baseline & Protocol
+      <Card className="
+        relative
+        z-0
+        p-4
+      ">
+
+        <h3 className="
+          font-heading
+          font-bold
+          text-sm
+          mb-3
+          text-muted-foreground
+          uppercase
+          tracking-wider
+        ">
+          Training Profile
         </h3>
 
-        <div className="space-y-4">
-          <div className="flex items-center justify-between p-3 rounded-2xl bg-secondary/30 border border-border/60">
-            <div className="flex items-center gap-2.5">
-              <div className="w-8 h-8 rounded-xl bg-primary/10 border border-primary/20 flex items-center justify-center text-primary">
-                <Dumbbell className="w-4 h-4" />
-              </div>
-              <span className="text-xs font-mono uppercase tracking-wider text-muted-foreground font-semibold">
-                Fitness Tier
+
+        <div className="
+          space-y-3
+        ">
+
+          <div className="
+            flex
+            items-center
+            justify-between
+          ">
+
+            <div className="
+              flex
+              items-center
+              gap-2
+            ">
+
+              <Dumbbell className="
+                w-4
+                h-4
+                text-muted-foreground
+              " />
+
+              <span className="text-sm">
+                Level
               </span>
+
             </div>
-            <span className="text-xs sm:text-sm font-heading font-bold text-foreground capitalize">
+
+
+            <span className="
+              text-sm
+              font-medium
+              capitalize
+            ">
               {user.fitness_level || '—'}
             </span>
+
           </div>
 
-          <div className="p-3.5 rounded-2xl bg-secondary/30 border border-border/60 space-y-1.5">
-            <div className="flex items-center gap-2.5">
-              <div className="w-8 h-8 rounded-xl bg-accent/10 border border-accent/20 flex items-center justify-center text-accent">
-                <Target className="w-4 h-4" />
-              </div>
-              <span className="text-xs font-mono uppercase tracking-wider text-muted-foreground font-semibold">
-                Primary Directive
+
+          <div className="
+            flex
+            flex-col
+            gap-1
+          ">
+
+            <div className="
+              flex
+              items-center
+              gap-2
+            ">
+
+              <Target className="
+                w-4
+                h-4
+                text-muted-foreground
+              " />
+
+              <span className="text-sm">
+                Primary Goal
               </span>
+
             </div>
-            <div className="pl-10">
+
+
+            <div className="pl-6">
+
               <ExpandableText
-                text={user.primary_goal}
+                text={
+                  user.primary_goal
+                }
                 limit={80}
-                className="text-xs sm:text-sm font-medium text-foreground leading-relaxed"
+                className="
+                  text-sm
+                  font-medium
+                  text-foreground/80
+                "
               />
+
             </div>
+
           </div>
 
-          <div className="flex items-center justify-between p-3 rounded-2xl bg-secondary/30 border border-border/60">
-            <div className="flex items-center gap-2.5">
-              <div className="w-8 h-8 rounded-xl bg-chart-4/10 border border-chart-4/20 flex items-center justify-center text-chart-4">
-                <Zap className="w-4 h-4" />
-              </div>
-              <span className="text-xs font-mono uppercase tracking-wider text-muted-foreground font-semibold">
-                Sessions Executed
+
+          <div className="
+            flex
+            items-center
+            justify-between
+          ">
+
+            <div className="
+              flex
+              items-center
+              gap-2
+            ">
+
+              <Zap className="
+                w-4
+                h-4
+                text-muted-foreground
+              " />
+
+              <span className="text-sm">
+                Total Workouts
               </span>
+
             </div>
-            <span className="text-xs sm:text-sm font-heading font-bold text-foreground">
-              {logs.length} logged
+
+
+            <span className="
+              text-sm
+              font-medium
+            ">
+              {logs.length}
             </span>
+
           </div>
+
         </div>
+
       </Card>
+
 
       {/* ====================================================
           ACTIVE PROGRAM
           ==================================================== */}
-      {activeProgram && (
-        <Card className="relative z-0 p-6 sm:p-7 rounded-3xl bg-card border border-border/80 shadow-xl">
-          <div className="flex items-center justify-between mb-4">
-            <div>
-              <h3 className="font-heading font-black text-base text-foreground">
-                Active Protocol
-              </h3>
-              <p className="text-[11px] font-mono text-muted-foreground uppercase tracking-wider mt-0.5">
-                Current periodized cycle
-              </p>
-            </div>
-            <span className="text-[10px] font-mono font-bold text-primary bg-primary/10 px-2.5 py-1 rounded-full border border-primary/25">
-              In Overload
-            </span>
-          </div>
 
-          <p className="font-heading font-black text-lg text-foreground">
+      {activeProgram && (
+        <Card className="
+          relative
+          z-0
+          p-4
+        ">
+
+          <h3 className="
+            font-heading
+            font-bold
+            text-sm
+            mb-3
+            text-muted-foreground
+            uppercase
+            tracking-wider
+          ">
+            Active Program
+          </h3>
+
+
+          <p className="
+            font-heading
+            font-bold
+          ">
             {activeProgram.program_name}
           </p>
 
-          <p className="text-xs font-mono text-muted-foreground mt-1">
-            Week {activeProgram.current_week || 1} of {activeProgram.duration_weeks || 12}
+
+          <p className="
+            text-sm
+            text-muted-foreground
+            mt-1
+          ">
+            Week {activeProgram.current_week || 1} of{' '}
+            {activeProgram.duration_weeks || 12}
           </p>
 
-          <div className="w-full h-2.5 bg-secondary rounded-full mt-4 overflow-hidden">
+
+          <div className="
+            w-full
+            h-2
+            bg-muted
+            rounded-full
+            mt-3
+            overflow-hidden
+          ">
+
             <div
-              className="h-full bg-gradient-to-r from-primary to-accent rounded-full transition-all duration-500"
+              className="
+                h-full
+                bg-primary
+                rounded-full
+              "
               style={{
-                width: `${(
-                  (activeProgram.current_week || 1) /
-                  (activeProgram.duration_weeks || 12)
-                ) * 100}%`,
+                width:
+                  `${
+                    (
+                      (
+                        activeProgram.current_week ||
+                        1
+                      ) /
+                      (
+                        activeProgram.duration_weeks ||
+                        12
+                      )
+                    ) *
+                    100
+                  }%`,
               }}
             />
+
           </div>
+
         </Card>
       )}
 

@@ -93,32 +93,18 @@ export function hasLearnSkillsGoal(options = {}) {
     options?.fitnessGoals ?? options?.fitness_goals
   );
 
-  if (goals.some((g) => g === 'learn_skills' || g === 'learn skills')) {
-    return true;
+  if (goals.length > 0) {
+    return goals.some(
+      (g) => g === 'learn_skills' || g === 'learn skills'
+    );
   }
 
-  // Also honor explicitly typed skill goals in goalDescription/requirements (Section 3: every stated goal must be addressed)
-  const positiveGoalText = [
-    options?.goalDescription,
-    options?.primary_goal,
-    options?.goal,
-    options?.requirements,
-    options?.training_requirements,
-  ]
-    .filter(Boolean)
-    .join(' ')
-    .toLowerCase()
-    .replace(/\b(?:no|not|avoid|skip|without|don'?t\s+(?:want|do|include))\s+(?:any\s+)?(?:[a-z]+\s+){0,2}[a-z]+\b/g, ' ');
+  // Fallback when fitnessGoals array is empty/absent (e.g. legacy profiles)
+  const goalText = String(
+    options?.goalDescription || options?.primary_goal || options?.goal || ''
+  ).toLowerCase();
 
-  if (
-    /\b(?:learn[\s_]+skills?|muscle[\s-]*ups?|front[\s-]*lever|back[\s-]*lever|planche|handstands?|\bhspu\b|human[\s-]*flag|manna)\b/.test(
-      positiveGoalText
-    )
-  ) {
-    return true;
-  }
-
-  return false;
+  return /\blearn[\s_]+skills?\b/.test(goalText);
 }
 
 export function isCalisthenicsSkillExercise(name = '') {
@@ -417,54 +403,15 @@ export function isExerciseUnsafeForAthlete(name = '', exclusions = {}, prefs = {
     }
   }
 
-  // Strict Equipment Compliance (Section 6: only use listed equipment)
-  if (
-    eq.bodyweightOnly &&
-    /\b(?:barbell|dumbbell|dumbbells|kettlebell|kettlebells|cable|machine|pulldown|leg\s+press|goblet|arnold\s+press|pec\s+deck|hip\s+thrust|face\s+pull|pushdown|rdl)\b/.test(
-      lower
-    )
-  ) {
-    return true;
-  }
-  if (eq.noBarbell && /\b(?:barbells?|pendlay|ez[\s-]?bar|trap\s+bar)\b/.test(lower)) return true;
-  if (eq.noDumbbells && /\b(?:dumbbells?|\bdbs?\b|goblet|arnold\s+press(?:es)?|hammer\s+curls?)\b/.test(lower)) return true;
-  if (eq.noKettlebells && /\b(?:kettlebells?|\bkbs?\b)\b/.test(lower)) return true;
-  if (
-    eq.noBench &&
-    /\b(?:bench\s+press(?:es)?|bench\s+dips?|chest[\s-]?supported|pec\s+deck|incline\s+(?:dumbbell|barbell|chest\s+fly)|flat\s+dumbbell|hip\s+thrusts?)\b/.test(
-      lower
-    )
-  ) {
-    return true;
-  }
-  if (
-    eq.noCablesOrMachines &&
-    /\b(?:cables?|machines?|lat\s+pulldowns?|pulldowns?|leg\s+press(?:es)?|leg\s+extensions?|seated.*leg\s+curls?|lying.*leg\s+curls?|pec\s+deck|face\s+pulls?|pushdowns?|pallof)\b/.test(
-      lower
-    )
-  ) {
-    return true;
-  }
-  if (
-    eq.noPullupBar &&
-    /\b(?:pull[\s-]?ups?|pullup|chin[\s-]?ups?|muscle[\s-]?ups?|front[\s-]?lever|scapular\s+pull|hanging|dead\s+hang|toes[\s-]?to[\s-]?bar|australian\s+pull[\s-]?up)\b/.test(
-      lower
-    )
-  ) {
-    return true;
-  }
-  if (
-    eq.noDipBars &&
-    /\b(?:parallel\s+bar\s+dips?|weighted\s+(?:parallel\s+bar\s+)?dips?|straight\s+bar\s+dips?|dips?\b)\b/.test(lower) &&
-    !/\b(?:bench|chair|step|ring)\s+dips?\b/.test(lower)
-  ) {
-    return true;
-  }
-  if (eq.noRings && /\b(?:rings?|pelican)\b/.test(lower)) return true;
-  if (eq.noBands && /\bbands?\b|\bband[\s-]?assisted\b|\bpull[\s-]?aparts?\b/.test(lower)) return true;
+  // Equipment constraints
+  if (eq.bodyweightOnly && /barbell|dumbbell|cable|machine|pulldown|leg\s+press|goblet/.test(lower)) return true;
+  if (eq.noBarbell && /\bbarbell\b/.test(lower)) return true;
+  if (eq.noCablesOrMachines && /\b(?:cable|machine|lat\s+pulldown|leg\s+press|face\s+pull|pushdown)\b/.test(lower)) return true;
+  if (eq.noPullupBar && /\bpull[\s-]?up|chin[\s-]?up|hanging|dead\s+hang\b/.test(lower)) return true;
+  if (eq.noDipBars && /\bparallel\s+bar\s+dips?|weighted\s+(?:parallel\s+bar\s+)?dips?\b/.test(lower)) return true;
 
   // Injury / pain biomechanical safeguards
-  if (inj.shoulderSensitive && /\bdips?\b|behind-the-neck|upright\s+row|overhead\s+press|military\s+press|shoulder\s+press|arnold\s+press|pike\s+push|handstand|hspu|planche|bench\s+press|lateral\s+raise|overhead.*triceps/.test(lower)) {
+  if (inj.shoulderSensitive && /\bdips?\b|behind-the-neck|upright\s+row|overhead\s+press|military\s+press|shoulder\s+press|pike\s+push|handstand|hspu|planche|bench\s+press|lateral\s+raise/.test(lower)) {
     return true;
   }
   if (inj.lowerBackSensitive && /deadlift|rdl\b|good\s+morning|bent-over\s+row|barbell\s+row|back\s+squat|superman|arch\s+body/.test(lower)) {
@@ -504,54 +451,6 @@ export function isExerciseUnsafeForAthlete(name = '', exclusions = {}, prefs = {
  */
 export const PREMIER_UPPER_WEIGHTS = [
   {
-    name: 'Neutral-Grip Dumbbell Floor Press',
-    sets: 3,
-    reps: '8-12',
-    rest_seconds: 90,
-    notes: 'Shoulder-friendly horizontal press requiring no weight bench (1-2 RIR).',
-    activation_cue: 'Pin shoulder blades to floor and keep elbows at 45 degrees.',
-  },
-  {
-    name: 'Single-Arm Dumbbell Row',
-    sets: 3,
-    reps: '8-12 each arm',
-    rest_seconds: 90,
-    notes: 'Controlled unilateral row with neutral spine and full scapular squeeze (1-2 RIR).',
-    activation_cue: 'Pull elbow toward hip pocket without twisting torso.',
-  },
-  {
-    name: 'Standing Dumbbell Lateral Raises',
-    sets: 3,
-    reps: '12-15',
-    rest_seconds: 60,
-    notes: 'Lead with elbows in scapular plane, pause briefly at parallel.',
-    activation_cue: 'Depress traps and isolate medial deltoids.',
-  },
-  {
-    name: 'Standing Dumbbell Bicep Curl',
-    sets: 3,
-    reps: '10-12',
-    rest_seconds: 60,
-    notes: 'Strict full extension at bottom and controlled supination at top (1-2 RIR).',
-    activation_cue: 'Keep elbows pinned firmly beside ribcage.',
-  },
-  {
-    name: 'Overhead Dumbbell Triceps Extension',
-    sets: 3,
-    reps: '10-12',
-    rest_seconds: 60,
-    notes: 'Deep long-head triceps stretch with smooth lockout.',
-    activation_cue: 'Keep upper arms perpendicular and ribcage braced.',
-  },
-  {
-    name: 'Dumbbell Prone Rear Delt Fly',
-    sets: 3,
-    reps: '12-15',
-    rest_seconds: 60,
-    notes: 'Postural upper-back balance and shoulder health with zero machine dependency.',
-    activation_cue: 'Lead wide with thumbs outward and keep neck relaxed.',
-  },
-  {
     name: 'Incline Dumbbell Bench Press',
     sets: 3,
     reps: '8-10',
@@ -566,6 +465,22 @@ export const PREMIER_UPPER_WEIGHTS = [
     rest_seconds: 90,
     notes: 'Prone on 30-degree incline. Drive elbows back without lumbar strain.',
     activation_cue: 'Initiate pull through scapular retraction.',
+  },
+  {
+    name: 'Standing Dumbbell Lateral Raises',
+    sets: 3,
+    reps: '12-15',
+    rest_seconds: 60,
+    notes: 'Lead with elbows in scapular plane, pause briefly at parallel.',
+    activation_cue: 'Depress traps and isolate medial deltoids.',
+  },
+  {
+    name: 'Standing Incline Dumbbell Bicep Curl',
+    sets: 3,
+    reps: '10-12',
+    rest_seconds: 60,
+    notes: 'Deep stretch at bottom, supinate wrists at top for peak bicep contraction.',
+    activation_cue: 'Keep upper arms strictly perpendicular to floor.',
   },
   {
     name: 'Triceps Cable Rope Pushdowns',
@@ -619,11 +534,11 @@ export const PREMIER_UPPER_CALISTHENICS = [
     activation_cue: 'Depress shoulder blades; do not shrug.',
   },
   {
-    name: 'Inverted Horizontal Rows (Under Bar or Sturdy Table)',
+    name: 'Inverted Australian Pull-ups',
     sets: 3,
-    reps: '8-12',
+    reps: '8-10',
     rest_seconds: 75,
-    notes: 'Straight body plank, pull chest smoothly toward bar or table edge.',
+    notes: 'Straight body plank, pull lower chest to bar or rings.',
     activation_cue: 'Squeeze shoulder blades together at apex.',
   },
   {
@@ -663,16 +578,8 @@ export const PREMIER_UPPER_CALISTHENICS = [
     sets: 3,
     reps: '12-15',
     rest_seconds: 60,
-    notes: 'Strengthen mid-back, rear delts, and rotator cuff with zero equipment or joint strain.',
+    notes: 'Strengthen mid-back, rear delts, and rotator cuff with zero elbow/wrist strain.',
     activation_cue: 'Pull shoulder blades down away from ears.',
-  },
-  {
-    name: 'Arch Body (Superman) Scapular Pulls',
-    sets: 3,
-    reps: '12-15',
-    rest_seconds: 60,
-    notes: 'Posterior chain & mid-back activation on floor with zero bar required.',
-    activation_cue: 'Squeeze shoulder blades down toward hips as chest lifts.',
   },
 ];
 
@@ -690,7 +597,7 @@ const SAFE_CORE_FALLBACK = {
  * 1. Leg exclusion if typed by user
  * 2. Leg inclusion if NOT excluded by user
  * 3. Specific exercise exclusions & "can't do" statements
- * 4. Comprehensive injury / pain safeguards & strict equipment inventory compliance
+ * 4. Comprehensive injury / pain safeguards
  * 5. Premier, safe exercise replacements (never swapping into another unsafe exercise)
  */
 export function sanitizeMicrocycleExclusions(microcycle, options = {}) {
@@ -772,30 +679,18 @@ export function sanitizeMicrocycleExclusions(microcycle, options = {}) {
     if (/squat|leg\s+press|lunge|split\s+squat|step-up|calf|jump/.test(lower)) {
       if (!exclusions.noLegs) {
         if (allowWeightsHere && !inj.lowerBackSensitive && !exclusions.noDeadlifts) {
-          if (!eq.noDumbbells) {
-            candidates.push({
-              name: 'Dumbbell Romanian Deadlift (RDL)',
-              sets,
-              reps: '8-10',
-              rest_seconds: 90,
-              notes: 'Joint-friendly hip hinge loading hamstrings and glutes cleanly.',
-              activation_cue: 'Push hips straight back while keeping lats packed.',
-            });
-          }
-          if (!eq.noBarbell) {
-            candidates.push({
-              name: 'Barbell Romanian Deadlift (RDL)',
-              sets,
-              reps: '8-10',
-              rest_seconds: 120,
-              notes: 'Joint-friendly barbell hinge loading hamstrings and glutes cleanly.',
-              activation_cue: 'Push hips straight back while keeping lats packed.',
-            });
-          }
-        }
-        if (allowWeightsHere && !eq.noBench) {
           candidates.push({
-            name: eq.noBarbell ? 'Glute Bridges' : 'Barbell Hip Thrusts',
+            name: eq.noBarbell ? 'Dumbbell Romanian Deadlift (RDL)' : 'Romanian Deadlift (RDL)',
+            sets,
+            reps: '8-10',
+            rest_seconds: 90,
+            notes: 'Joint-friendly hip hinge loading hamstrings and glutes cleanly.',
+            activation_cue: 'Push hips straight back while keeping lats packed.',
+          });
+        }
+        if (allowWeightsHere) {
+          candidates.push({
+            name: 'Glute Bridges / Hip Thrusts',
             sets,
             reps: '12-15',
             rest_seconds: 75,
@@ -833,19 +728,17 @@ export function sanitizeMicrocycleExclusions(microcycle, options = {}) {
         });
       }
     } else if (/deadlift|rdl\b|good\s+morning|superman|arch\s+body/.test(lower)) {
-      if (allowWeightsHere && !eq.noDumbbells) {
-        candidates.push({
-          name: eq.noBench ? 'Single-Arm Dumbbell Row' : 'Chest-Supported Dumbbell Row',
-          sets,
-          reps: '10-12',
-          rest_seconds: 75,
-          notes: 'Upper back strength without lower-back shear.',
-          activation_cue: 'Squeeze shoulder blades together gently.',
-        });
-      }
+      candidates.push({
+        name: allowWeightsHere ? 'Chest-Supported Dumbbell Row' : 'Inverted Bodyweight Rows',
+        sets,
+        reps: '10-12',
+        rest_seconds: 75,
+        notes: 'Zero lower-back shear while strengthening upper back & posture.',
+        activation_cue: 'Squeeze shoulder blades together gently.',
+      });
       if (!exclusions.noLegs) {
         candidates.push({
-          name: 'Single-Leg Glute Bridges',
+          name: allowWeightsHere ? 'Glute Bridges / Hip Thrusts' : 'Single-Leg Glute Bridges',
           sets,
           reps: '12-15',
           rest_seconds: 75,
@@ -853,62 +746,16 @@ export function sanitizeMicrocycleExclusions(microcycle, options = {}) {
           activation_cue: 'Tuck pelvis at top rather than hyperextending lumbar spine.',
         });
       }
-      candidates.push({
-        name: 'Prone Y-T-W Scapular Raises',
-        sets,
-        reps: '12-15',
-        rest_seconds: 60,
-        notes: 'Mid-back and posture endurance with minimal spinal compression.',
-        activation_cue: 'Pull shoulders away from ears gently.',
-      });
     } else if (/bench\s+press|push[\s-]?up|\bdips?\b|overhead|military|shoulder\s+press|pike\s+push|handstand|hspu|fly/.test(lower)) {
       if (!inj.chestPecSensitive && !inj.wristSensitive && !inj.shoulderSensitive) {
-        if (allowWeightsHere && !eq.noDumbbells) {
-          candidates.push({
-            name: 'Neutral-Grip Dumbbell Floor Press',
-            sets,
-            reps: '8-12',
-            rest_seconds: 90,
-            notes: 'Joint-friendly pressing variation requiring zero bench.',
-            activation_cue: 'Keep elbows tucked at 45 degrees and shoulder blades packed.',
-          });
-        } else if (allowWeightsHere && !eq.noBarbell && !eq.noBench) {
-          candidates.push({
-            name: 'Standing Barbell Overhead Press',
-            sets,
-            reps: '8-10',
-            rest_seconds: 90,
-            notes: 'Controlled barbell vertical press at 1-2 RIR.',
-            activation_cue: 'Brace core and squeeze glutes.',
-          });
-        } else if (/\bdips?\b/.test(lower) && !eq.noDipBars) {
-          candidates.push({
-            name: 'Strict Parallel Bar Dips',
-            sets,
-            reps: '6-10',
-            rest_seconds: 90,
-            notes: 'Controlled depth parallel bar dips replacing ring/bench dips (1-2 RIR).',
-            activation_cue: 'Depress shoulder blades and maintain upright torso.',
-          });
-        } else if (['elite', 'advanced'].includes(options.level) && /push[\s-]?up|dip/.test(lower)) {
-          candidates.push({
-            name: 'Archer & Decline Deficit Push-ups',
-            sets,
-            reps: '8-10',
-            rest_seconds: 90,
-            notes: 'High-tension unilateral pressing variation respecting equipment constraints.',
-            activation_cue: 'Keep elbows tucked cleanly and brace hollow core.',
-          });
-        } else {
-          candidates.push({
-            name: 'Incline Push-ups (Hands Elevated)',
-            sets,
-            reps: '8-12',
-            rest_seconds: 75,
-            notes: 'Joint-friendly pressing variation controlling anterior capsule tension.',
-            activation_cue: 'Keep elbows tucked at 45 degrees and shoulder blades packed.',
-          });
-        }
+        candidates.push({
+          name: !allowWeightsHere ? 'Incline Push-ups (Hands Elevated)' : 'Neutral-Grip Dumbbell Floor Press',
+          sets,
+          reps: '8-12',
+          rest_seconds: 75,
+          notes: 'Joint-friendly pressing variation controlling anterior capsule tension.',
+          activation_cue: 'Keep elbows tucked at 45 degrees and shoulder blades packed.',
+        });
       }
       if (allowWeightsHere && !inj.shoulderSensitive && !inj.elbowSensitive && !eq.noCablesOrMachines) {
         candidates.push({
@@ -920,138 +767,34 @@ export function sanitizeMicrocycleExclusions(microcycle, options = {}) {
           activation_cue: 'Draw thumbs back smoothly with relaxed upper traps.',
         });
       }
-      if (allowWeightsHere && !eq.noDumbbells) {
+      candidates.push({
+        name: allowWeightsHere ? 'Chest-Supported Dumbbell Row' : 'Inverted Bodyweight Rows',
+        sets,
+        reps: '10-12',
+        rest_seconds: 75,
+        notes: 'Balanced upper-body strength avoiding irritated pushing joints.',
+        activation_cue: 'Depress shoulder blades away from ears.',
+      });
+    } else if (/pull[\s-]?up|chin[\s-]?up|\brow\b|pulldown|curl|skullcrusher|triceps/.test(lower)) {
+      if (allowWeightsHere && !inj.lowerBackSensitive) {
         candidates.push({
-          name: eq.noBench ? 'Single-Arm Dumbbell Row' : 'Chest-Supported Dumbbell Row',
-          sets,
-          reps: '10-12',
-          rest_seconds: 90,
-          notes: 'Balanced upper-body strength avoiding irritated pushing joints.',
-          activation_cue: 'Depress shoulder blades away from ears.',
-        });
-        if (!inj.lowerBackSensitive) {
-          candidates.push({
-            name: 'Bent-Over Two-Arm Dumbbell Row',
-            sets,
-            reps: '8-12',
-            rest_seconds: 90,
-            notes: 'Joint-friendly upper-back loading avoiding overhead shoulder strain.',
-            activation_cue: 'Keep torso hinged cleanly and drive elbows back.',
-          });
-        }
-        if (!inj.elbowSensitive) {
-          candidates.push({
-            name: 'Dumbbell Floor Skullcrusher (Neutral Grip)',
-            sets,
-            reps: '10-12',
-            rest_seconds: 60,
-            notes: 'Controlled triceps loading keeping shoulders neutral on floor.',
-            activation_cue: 'Lock upper arms vertically while hinging elbows.',
-          });
-        }
-        candidates.push({
-          name: 'Bent-Over Dumbbell Rear Delt Fly',
-          sets,
-          reps: '12-15',
-          rest_seconds: 60,
-          notes: 'Posterior deltoid & scapular health balancing pressing volume.',
-          activation_cue: 'Sweep elbows wide with minimal torso swing.',
-        });
-      }
-      if (!allowWeightsHere || eq.noDumbbells) {
-        candidates.push({
-          name: eq.noPullupBar ? 'Prone Y-T-W Scapular Raises' : 'Inverted Bodyweight Rows',
-          sets,
-          reps: '10-12',
-          rest_seconds: 90,
-          notes: 'Balanced upper-body strength avoiding irritated pushing joints.',
-          activation_cue: 'Depress shoulder blades away from ears.',
-        });
-      }
-    } else if (/pull[\s-]?up|chin[\s-]?up|\brow\b|pulldown|curl|skullcrusher|triceps|ring|band/.test(lower)) {
-      if (allowWeightsHere && !inj.lowerBackSensitive && !eq.noDumbbells) {
-        candidates.push({
-          name: eq.noBench ? 'Single-Arm Dumbbell Row' : 'Chest-Supported Dumbbell Row',
+          name: 'Chest-Supported Dumbbell Row',
           sets,
           reps: '8-12',
-          rest_seconds: 90,
+          rest_seconds: 75,
           notes: 'Joint-friendly upper back strength with full scapular control.',
           activation_cue: 'Retract shoulder blades before driving elbows back.',
         });
-        candidates.push({
-          name: 'Bent-Over Two-Arm Dumbbell Row',
-          sets,
-          reps: '8-12',
-          rest_seconds: 90,
-          notes: 'Heavy dumbbell horizontal pull respecting equipment setup.',
-          activation_cue: 'Brace core and pull dumbbells smoothly toward lower ribs.',
-        });
-      }
-      if (allowWeightsHere && !eq.noDumbbells) {
-        candidates.push({
-          name: 'Dumbbell Hammer Curls',
-          sets,
-          reps: '10-12',
-          rest_seconds: 60,
-          notes: 'Direct brachialis & arm work avoiding irritated joints.',
-          activation_cue: 'Keep elbows pinned cleanly beside ribs.',
-        });
-        candidates.push({
-          name: 'Bent-Over Dumbbell Rear Delt Fly',
-          sets,
-          reps: '12-15',
-          rest_seconds: 60,
-          notes: 'Posterior shoulder stability using available dumbbells.',
-          activation_cue: 'Lead with thumbs wide and squeeze upper back.',
-        });
-      }
-      if (allowWeightsHere && !eq.noCablesOrMachines) {
-        candidates.push({
-          name: 'Neutral-Grip Lat Pulldown',
-          sets,
-          reps: '10-12',
-          rest_seconds: 90,
-          notes: 'Smooth vertical pull respecting equipment & joint comfort.',
-          activation_cue: 'Lead with elbows and depress shoulder blades.',
-        });
-      }
-      if (!eq.noPullupBar && (!allowWeightsHere || eq.noDumbbells)) {
-        candidates.push({
-          name: 'Strict Pull-ups',
-          sets,
-          reps: '6-8',
-          rest_seconds: 90,
-          notes: 'Clean vertical pull using available pull-up bar.',
-          activation_cue: 'Depress scapulae and drive elbows to ribs.',
-        });
-      }
-      if (!eq.noBands) {
-        candidates.push({
-          name: 'Resistance Band Lat Pulldown / Seated Rows',
-          sets,
-          reps: '12-15',
-          rest_seconds: 60,
-          notes: 'Controlled horizontal/vertical pulling tension with bands.',
-          activation_cue: 'Retract shoulder blades before bending elbows.',
-        });
-      }
-      if (!allowWeightsHere || eq.noDumbbells) {
-        candidates.push({
-          name: 'Inverted Horizontal Rows (Under Bar or Sturdy Table)',
-          sets,
-          reps: '10-12',
-          rest_seconds: 90,
-          notes: 'Horizontal pulling progression respecting equipment constraints.',
-          activation_cue: 'Squeeze shoulder blades cleanly at top.',
-        });
       }
       candidates.push({
-        name: 'Prone Y-T-W Scapular Raises',
+        name: allowWeightsHere && !eq.noCablesOrMachines
+          ? 'Neutral-Grip Lat Pulldown'
+          : 'Inverted Australian Pull-ups',
         sets,
-        reps: '12-15',
-        rest_seconds: 60,
-        notes: 'Posterior shoulder & mid-back activation requiring no bars or weights.',
-        activation_cue: 'Pull shoulders downward away from ears.',
+        reps: '10-12',
+        rest_seconds: 75,
+        notes: 'Smooth vertical/scapular pull respecting discipline & joint comfort.',
+        activation_cue: 'Lead with elbows and depress shoulder blades.',
       });
     }
 
@@ -1066,12 +809,11 @@ export function sanitizeMicrocycleExclusions(microcycle, options = {}) {
     const sets = Number(exercise?.sets) || 3;
     const isWeighted = trainingType === 'weighted_calisthenics';
     const isHybrid = trainingType === 'hybrid';
-    const eq = prefs.equipmentConstraints;
 
     const candidates = [];
 
     if (/hand[\s-]?stand|hspu/.test(lower)) {
-      if (isHybrid && !eq.noDumbbells) {
+      if (isHybrid) {
         candidates.push({
           name: 'Dumbbell Overhead Press',
           sets,
@@ -1100,11 +842,11 @@ export function sanitizeMicrocycleExclusions(microcycle, options = {}) {
       });
     } else if (/front\s+lever|back\s+lever|skin\s+the\s+cat|ice\s+cream|lever/.test(lower)) {
       candidates.push({
-        name: isHybrid && !eq.noDumbbells && !eq.noBench ? 'Chest-Supported Dumbbell Row' : 'Inverted Horizontal Rows (Under Bar or Sturdy Table)',
+        name: isHybrid ? 'Chest-Supported Dumbbell Row' : 'Inverted Bodyweight Rows',
         sets,
         reps: '8-12',
         rest_seconds: 90,
-        notes: 'Maintain rigid plank posture, pull chest smoothly, 1-2 RIR.',
+        notes: 'Maintain rigid plank posture, pull chest to bar/rings, 1-2 RIR.',
         activation_cue: 'Squeeze shoulder blades together at peak contraction.',
       });
     } else if (/planche|frog\s+stand|crow|crane|90[\s-]?degree|iron\s+cross|maltese/.test(lower)) {
@@ -1281,8 +1023,8 @@ export function sanitizeMicrocycleExclusions(microcycle, options = {}) {
       day.exercises.some((ex) => isLegExercise(ex.name))
     );
 
-    if (!hasAnyLegs && updatedDays.length >= 2) {
-      const legDayIndex = Math.min(updatedDays.length >= 3 ? 2 : 1, updatedDays.length - 1);
+    if (!hasAnyLegs && updatedDays.length >= 3) {
+      const legDayIndex = Math.min(2, updatedDays.length - 1);
       const targetDay = updatedDays[legDayIndex];
       const scheduledDays = resolveWorkoutDays(options);
       const weekdayPrefix =
@@ -1312,15 +1054,15 @@ export function sanitizeMicrocycleExclusions(microcycle, options = {}) {
                 activation_cue: 'Keep load tight against legs and lats engaged.',
               },
               {
-                name: prefs.equipmentConstraints.noBench ? 'Dumbbell Reverse Lunges' : 'Bulgarian Split Squats',
+                name: 'Bulgarian Split Squats',
                 sets: 3,
-                reps: '8-10 each leg',
+                reps: '8-10',
                 rest_seconds: 90,
-                notes: 'Control descent slowly with upright torso and balanced knee tracking.',
+                notes: 'Rear foot elevated on bench, drop back knee straight down with control.',
                 activation_cue: 'Load front heel and glute continuously.',
               },
               {
-                name: prefs.equipmentConstraints.noBench ? 'Single-Leg Glute Bridges' : 'Barbell Hip Thrusts',
+                name: 'Glute Bridges / Hip Thrusts',
                 sets: 3,
                 reps: '10-12',
                 rest_seconds: 90,
@@ -1348,8 +1090,8 @@ export function sanitizeMicrocycleExclusions(microcycle, options = {}) {
               {
                 name:
                   trainingType === 'weighted_calisthenics'
-                    ? 'Weighted Split Squats'
-                    : 'Bodyweight Deep Squats',
+                    ? 'Weighted Pistol Squats (or Elevated Split Squats)'
+                    : 'Bodyweight Deep Squats / Pistol Progression',
                 sets: 4,
                 reps: '10-15',
                 rest_seconds: 75,
@@ -1359,15 +1101,15 @@ export function sanitizeMicrocycleExclusions(microcycle, options = {}) {
               {
                 name: 'Bulgarian Split Squats',
                 sets: 3,
-                reps: '8-10 each leg',
+                reps: '8-10',
                 rest_seconds: 75,
-                notes: 'Elevate rear foot on step or bench, control descent with upright torso.',
+                notes: 'Elevate rear foot, control descent with upright torso.',
                 activation_cue: 'Keep chest lifted and load front glute.',
               },
               {
                 name: 'Single-Leg Glute Bridges',
                 sets: 3,
-                reps: '12-15 each leg',
+                reps: '12-15',
                 rest_seconds: 60,
                 notes: 'Pause 1s at top lockout for full hamstring & glute engagement.',
                 activation_cue: 'Drive through heel with pelvis tucked.',

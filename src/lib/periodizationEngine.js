@@ -24,7 +24,6 @@ import {
   applyWorkoutDayNames,
   computeSessionVolumeTarget,
   estimateDayDurationMinutes,
-  extractAthleteGoalsProfile,
   extractWeekdayFromDayName,
   parseOnboardingPreferences,
   parseSessionMinutesFromText,
@@ -119,18 +118,13 @@ export function progressRepsForPhase(baseReps, phase, overload = 'baseline') {
   const parsed = parseRepRange(baseReps);
   if (parsed.min === null) return baseReps;
 
-  const isAssessmentTaper = overload === 'taper_assessment' || overload === 'taper_pr';
-
-  // Timed holds (e.g. planks, hangs: 30s -> 35s -> 40s; safe W12 submax assessment compares clean hold)
+  // Timed holds (e.g. planks, hangs: 30s -> 35s -> 40s)
   if (parsed.unit && parsed.unit.toLowerCase().startsWith('s')) {
     if (phase === 2) {
       return overload === 'phase2_peak' ? `${parsed.min + 10}s` : `${parsed.min + 5}s`;
     }
     if (phase === 3) {
-      if (isAssessmentTaper) {
-        return formatRepRange(parsed.min, Math.max(parsed.max, parsed.min + 5), 's');
-      }
-      return `${parsed.min + 10}s`;
+      return overload === 'taper_pr' ? `Max Hold` : `${parsed.min + 15}s`;
     }
     return `${parsed.min}s`;
   }
@@ -138,27 +132,26 @@ export function progressRepsForPhase(baseReps, phase, overload = 'baseline') {
   // Rep ranges for strength / hypertrophy (e.g. 8-10)
   if (parsed.isRange) {
     if (phase === 2) {
-      const newMin = Math.max(4, parsed.min - 1);
-      const newMax = Math.max(newMin + 2, parsed.max - 1);
+      const newMin = Math.max(4, parsed.min - 2);
+      const newMax = Math.max(newMin + 2, parsed.max - 2);
       return formatRepRange(newMin, newMax);
     }
     if (phase === 3) {
-      if (isAssessmentTaper) {
-        // Safe Week 12 submaximal benchmark comparison at 2 RIR (no failure PR grinding)
-        return formatRepRange(parsed.min, parsed.max);
+      if (overload === 'taper_pr') {
+        return 'PR Test / Max Reps';
       }
-      const newMin = Math.max(4, parsed.min - 2);
-      const newMax = Math.max(newMin + 2, parsed.max - 2);
+      const newMin = Math.max(3, parsed.min - 4);
+      const newMax = Math.max(newMin + 2, parsed.max - 4);
       return formatRepRange(newMin, newMax);
     }
     return formatRepRange(parsed.min, parsed.max);
   }
 
-  // Single number reps (e.g. 8 reps -> 7 in phase 2 -> 6 in phase 3; W12 submax comparison)
+  // Single number reps (e.g. 8 reps -> 6-8 in phase 2 -> 3-5 in phase 3)
   if (phase === 2) return `${Math.max(4, parsed.min - 1)}`;
   if (phase === 3) {
-    if (isAssessmentTaper) return `${parsed.min}`;
-    return `${Math.max(4, parsed.min - 2)}`;
+    if (overload === 'taper_pr') return 'PR Test / Max';
+    return `${Math.max(3, parsed.min - 2)}`;
   }
   return `${parsed.min}`;
 }
@@ -166,18 +159,18 @@ export function progressRepsForPhase(baseReps, phase, overload = 'baseline') {
 export const PHASE_METADATA = [
   {
     mesoIndex: 0,
-    name: 'Foundation & Calibration',
-    focus: 'Establish baseline mechanics, movement quality, technique, and sustainable training volume (Weeks 1-3 + W4 Consolidation).',
+    name: 'Foundation & Capacity',
+    focus: 'Build movement mechanics, tendon tolerance, work capacity, and baseline volume.',
   },
   {
     mesoIndex: 1,
-    name: 'Progressive Development & Consolidation',
-    focus: 'Build systematically via readiness-based progression in load, reps, and skill variations (Weeks 5-7 + W8 Recovery).',
+    name: 'Intensification & Overload',
+    focus: 'Drive progressive overload, higher mechanical tension, and explosive force production.',
   },
   {
     mesoIndex: 2,
-    name: 'Goal-Specific Development & Assessment',
-    focus: 'Sharpen training toward every stated goal at 1-2 RIR and evaluate clean submaximal progress vs Week 1 (Weeks 9-11 + W12 Assessment).',
+    name: 'Peak Mastery & PRs',
+    focus: 'Maximal motor unit recruitment, peak performance expression, and benchmark PR testing.',
   },
 ];
 
@@ -188,7 +181,7 @@ export const WEEK_CONFIGS = [
     phase: 1,
     weekType: 'Foundation',
     overload: 'baseline',
-    predicted_focus: 'Foundation & Calibration: Establish movement quality, clean tempo & Week 1 baseline.',
+    predicted_focus: 'Movement Baseline: Establish movement mechanics, cadence & base capacity.',
     target_rir: '2-3 RIR',
     volume_delta: 'Baseline (100%)',
   },
@@ -196,49 +189,49 @@ export const WEEK_CONFIGS = [
     weekNumber: 2,
     mesoIndex: 0,
     phase: 1,
-    weekType: 'Calibration & Accumulation',
+    weekType: 'Accumulation',
     overload: 'volume',
-    predicted_focus: 'Calibration & Accumulation: Add +1 clean set on primary work only when form & 2-3 RIR hold.',
+    predicted_focus: 'Volume Accumulation: +1 set on primary lifts (~+20% work capacity) with crisp execution.',
     target_rir: '2-3 RIR',
-    volume_delta: '+15% volume (readiness-gated)',
+    volume_delta: '+20% volume',
   },
   {
     weekNumber: 3,
     mesoIndex: 0,
     phase: 1,
-    weekType: 'Calibration & Accumulation',
+    weekType: 'Intensification',
     overload: 'intensity',
-    predicted_focus: 'Foundation Progression: Build +1-2 clean reps per set with full control before Week 4 consolidation.',
-    target_rir: '2 RIR',
-    volume_delta: 'Controlled density (2 RIR)',
+    predicted_focus: 'Phase 1 Intensification: Target +1-2 reps per set, driving towards 1-2 RIR.',
+    target_rir: '1-2 RIR',
+    volume_delta: 'High volume density',
   },
   {
     weekNumber: 4,
     mesoIndex: 0,
     phase: 1,
-    weekType: 'Consolidation (Deload)',
+    weekType: 'Deload',
     overload: 'recovery',
-    predicted_focus: 'Consolidation Deload: -35 to -40% volume reduction to cement technique, clear fatigue & review response.',
-    target_rir: '3-4 RIR (Consolidation)',
+    predicted_focus: 'Active Deload: -40% volume reduction to dissipate systemic fatigue and trigger supercompensation.',
+    target_rir: '3-4 RIR (Recovery)',
     volume_delta: '-40% volume',
   },
   {
     weekNumber: 5,
     mesoIndex: 1,
     phase: 2,
-    weekType: 'Progressive Development',
+    weekType: 'Accumulation',
     overload: 'phase2_base',
-    predicted_focus: 'Progressive Development: Advance load (+2.5-5 lbs) or variation only where W1-3 targets were hit cleanly.',
+    predicted_focus: 'Mesocycle 2 Kickoff: Heavier mechanical tension, strict 3s eccentric tempo, or next progression tier.',
     target_rir: '2 RIR',
-    volume_delta: 'Readiness progression',
+    volume_delta: 'Heavy tension threshold',
   },
   {
     weekNumber: 6,
     mesoIndex: 1,
     phase: 2,
-    weekType: 'Progressive Development',
+    weekType: 'Accumulation',
     overload: 'phase2_volume',
-    predicted_focus: 'Progressive Overload: Expand controlled sets/reps cleanly at 1-2 RIR with zero form breakdown.',
+    predicted_focus: 'Volume Overload: Expand sets under heavier loading bracket (+15% volume threshold).',
     target_rir: '1-2 RIR',
     volume_delta: '+15% Phase 2 volume',
   },
@@ -246,61 +239,61 @@ export const WEEK_CONFIGS = [
     weekNumber: 7,
     mesoIndex: 1,
     phase: 2,
-    weekType: 'Progressive Development',
+    weekType: 'Intensification',
     overload: 'phase2_peak',
-    predicted_focus: 'Development Peak Quality: Consolidate upper-bracket quality at 1-2 RIR prior to Week 8 recovery.',
-    target_rir: '1-2 RIR',
-    volume_delta: 'High quality density',
+    predicted_focus: 'Phase 2 Peak: Maximum controlled loading, pushing upper threshold before recovery.',
+    target_rir: '1 RIR',
+    volume_delta: 'Peak density',
   },
   {
     weekNumber: 8,
     mesoIndex: 1,
     phase: 2,
-    weekType: 'Recovery (Deload)',
+    weekType: 'Deload',
     overload: 'recovery',
-    predicted_focus: 'Mid-Cycle Recovery Deload: Clear accumulated fatigue, support tendons & adjust to training response.',
-    target_rir: '3-4 RIR (Recovery)',
+    predicted_focus: 'Mid-Cycle Deload: Connective tissue restoration and CNS recovery.',
+    target_rir: '3-4 RIR',
     volume_delta: '-40% volume',
   },
   {
     weekNumber: 9,
     mesoIndex: 2,
     phase: 3,
-    weekType: 'Goal-Specific Development',
+    weekType: 'Intensification',
     overload: 'phase3_base',
-    predicted_focus: 'Goal-Specific Development: Explosive concentric speed & targeted goal specificity at 1-2 RIR.',
+    predicted_focus: 'Mesocycle 3 Peak Power: Explosive concentric speed, lower rep brackets, maximal motor recruitment.',
     target_rir: '1-2 RIR',
-    volume_delta: 'Goal-specific focus',
+    volume_delta: 'High neural intensity',
   },
   {
     weekNumber: 10,
     mesoIndex: 2,
     phase: 3,
-    weekType: 'Goal-Specific Development',
+    weekType: 'Peak',
     overload: 'phase3_overload',
-    predicted_focus: 'Goal-Specific Overload: Crisp heavy/skill quality with full 120-180s rest recovery (1-2 RIR).',
-    target_rir: '1-2 RIR',
-    volume_delta: 'High quality load (1-2 RIR)',
+    predicted_focus: 'Neural Overload: Heavy compound strength with full 90-120s recovery intervals.',
+    target_rir: '0-1 RIR',
+    volume_delta: 'Maximal compound load',
   },
   {
     weekNumber: 11,
     mesoIndex: 2,
     phase: 3,
-    weekType: 'Goal-Specific Development',
+    weekType: 'Peak',
     overload: 'phase3_climax',
-    predicted_focus: 'Cycle Refinement: Sharpen every stated goal cleanly at 1-2 RIR ceiling without failure grinding.',
-    target_rir: '1-2 RIR',
-    volume_delta: 'Peak specificity (1-2 RIR)',
+    predicted_focus: 'Cycle Climax: Final high-intensity overload session testing near-maximal capacity.',
+    target_rir: '0-1 RIR',
+    volume_delta: 'Peak capacity',
   },
   {
     weekNumber: 12,
     mesoIndex: 2,
     phase: 3,
-    weekType: 'Assessment (Taper)',
-    overload: 'taper_assessment',
-    predicted_focus: 'Consolidation & Assessment: Compare clean reps, hold control & working loads at 2 RIR vs Week 1 baseline.',
-    target_rir: '2 RIR (Submax Assess)',
-    volume_delta: 'Low volume (Safe Assessment)',
+    weekType: 'Taper',
+    overload: 'taper_pr',
+    predicted_focus: 'Taper & PR Testing: Low volume taper and official benchmark personal record (PR) testing.',
+    target_rir: 'Max Effort / PR Test',
+    volume_delta: 'Low volume (PR test)',
   },
 ];
 
@@ -338,21 +331,19 @@ function calculateExerciseProgression({
   const isTimedAerobicBlock = /\bmin(?:utes?)?\b/i.test(baseReps);
 
   if (isTimedAerobicBlock) {
-    const isDeloadOrTaper =
-      overload === 'recovery' || overload === 'taper_assessment' || overload === 'taper_pr';
+    const isDeloadOrTaper = overload === 'recovery' || overload === 'taper_pr';
     targetSets = 1;
     targetReps = isDeloadOrTaper ? '12-15 min easy' : baseReps;
     targetRest = 30;
     effectiveTargetRir = isDeloadOrTaper ? '4 RIR (Recovery)' : '3 RIR (Aerobic)';
     predictedProgress = isDeloadOrTaper
-      ? 'Reduced aerobic flush preserving freshness for consolidation & assessment'
-      : 'Steady aerobic Zone-2 capacity building endurance & work tolerance';
+      ? 'Reduced aerobic flush preserving freshness for peak performance'
+      : 'Steady aerobic Zone-2 capacity building recovery & work tolerance';
     periodizationNote = isDeloadOrTaper
       ? 'Keep aerobic pace extra conversational to clear residual fatigue.'
       : 'Steady nasal-breathing Zone 2 cadence without accumulating soreness.';
   } else if (isRecoveryDay) {
-    const isDeloadWeek =
-      overload === 'recovery' || overload === 'taper_assessment' || overload === 'taper_pr';
+    const isDeloadWeek = overload === 'recovery' || overload === 'taper_pr';
     targetSets = isDeloadWeek ? Math.max(2, baseSets - 1) : Math.min(3, baseSets);
     targetReps =
       overload === 'baseline' || isDeloadWeek
@@ -361,10 +352,10 @@ function calculateExerciseProgression({
     targetRest = Math.min(90, baseRest);
     effectiveTargetRir = isDeloadWeek ? '3-4 RIR (Recovery)' : '2-3 RIR (Fatigue-Managed)';
     predictedProgress = isDeloadWeek
-      ? 'Active consolidation & joint mobility: flush fatigue and restore connective tissue (3-4 RIR)'
+      ? 'Active deload & joint mobility: flush fatigue and restore connective tissue (3-4 RIR)'
       : 'Recovery-modulated day: crisp technique, blood flow & core/joint care without CNS strain (2-3 RIR)';
     periodizationNote = isDeloadWeek
-      ? 'Consolidation recovery day: easy 3-4 RIR pace to clear residual fatigue.'
+      ? 'Deload recovery day: easy 3-4 RIR pace to clear residual fatigue.'
       : 'Fatigue-managed low-CNS session: stop 2-3 reps shy of failure to keep performance high on primary lift days.';
   } else {
     switch (overload) {
@@ -372,8 +363,8 @@ function calculateExerciseProgression({
         targetSets = baseSets;
         targetReps = baseReps;
         targetRest = baseRest;
-        predictedProgress = 'Foundation baseline: establish clean tempo, 2 RIR control, and sustainable mechanics';
-        periodizationNote = 'Baseline: 2 RIR, establish clean cadence and solid movement mechanics.';
+        predictedProgress = 'Movement baseline: establish clean tempo, 1-2 RIR, and manage fatigue';
+        periodizationNote = 'Baseline: 1-2 RIR, manage fatigue, and establish clean cadence.';
         break;
 
       case 'volume':
@@ -382,11 +373,11 @@ function calculateExerciseProgression({
         targetRest = baseRest;
         predictedProgress =
           isCompound && !isEveryDay
-            ? 'Readiness-gated +1 set volume only when Week 1 reps finish cleanly at 2 RIR'
-            : 'Readiness-gated +1 rep progression when form stays crisp (2 RIR)';
+            ? 'Projected +1 set volume (+25% work capacity, 1-2 RIR)'
+            : 'Projected +1 rep progressive overload (fatigue-managed volume)';
         periodizationNote = isEveryDay
-          ? 'Daily fatigue-managed calibration: +1 rep only if last session felt smooth (2 RIR).'
-          : 'Calibration & accumulation: +1 set if ready with crisp form and 2 RIR.';
+          ? 'Daily fatigue-managed accumulation: +1 rep progression while capping sets to protect recovery.'
+          : 'Volume accumulation: +1 set on primary lifts, +1 rep on accessories (1-2 RIR).';
         break;
 
       case 'intensity':
@@ -394,17 +385,17 @@ function calculateExerciseProgression({
         targetReps = bumpRepString(baseReps, isCompound ? 1 : 2, isCompound ? 5 : 10);
         targetRest = baseRest + 15;
         predictedProgress = isWeights
-          ? 'Readiness target: +2.5-5 lbs or +1-2 crisp reps (1-2 RIR, zero joint pain)'
-          : 'Readiness target: +1-2 crisp reps with full ROM (1-2 RIR, zero form breakdown)';
-        periodizationNote = 'Phase 1 calibration: progress +1-2 reps only while holding 2 RIR.';
+          ? 'Projected +2.5-5 lbs load or +1-2 reps per set (1-2 RIR)'
+          : 'Projected +1-2 reps per set with full range of motion (1-2 RIR)';
+        periodizationNote = 'Phase 1 peak: +1-2 reps overload pushing toward 1-2 RIR.';
         break;
 
       case 'recovery':
         targetSets = Math.max(2, baseSets - 1);
         targetReps = baseReps;
         targetRest = baseRest;
-        predictedProgress = 'Consolidation Deload: -40% volume to cement technique and clear fatigue';
-        periodizationNote = 'Consolidation deload: reduced volume clears systemic fatigue before progressing.';
+        predictedProgress = 'Deload target: -40% volume to supercompensate for next phase';
+        periodizationNote = 'Active deload: reduced volume clears systemic fatigue and primes muscle recovery.';
         break;
 
       case 'phase2_base':
@@ -414,9 +405,9 @@ function calculateExerciseProgression({
           : progressRepsForPhase(baseReps, 2, overload);
         targetRest = baseRest + 15;
         predictedProgress = isCalisthenics
-          ? 'Phase 2 Development: Stricter 3s eccentric or next leverage progression when ready (1-2 RIR)'
-          : 'Phase 2 Development: +2.5-5% working load when all Week 1-3 targets were met cleanly (1-2 RIR)';
-        periodizationNote = 'Progressive development: advance only after completing prior targets cleanly at 1-2 RIR.';
+          ? 'Phase 2: Stricter 3-0-1-0 eccentric tempo or elevated progression leverage (1-2 RIR)'
+          : 'Phase 2: Heavier resistance threshold (~+5-8% load) with strict control (1-2 RIR)';
+        periodizationNote = 'Phase 2 base: heavier resistance threshold, 1-2 RIR, focused mechanical tension.';
         break;
 
       case 'phase2_volume':
@@ -425,31 +416,37 @@ function calculateExerciseProgression({
           ? progressRepsForPhase(baseReps, 2, overload)
           : bumpRepString(progressRepsForPhase(baseReps, 2, overload), 1, 5);
         targetRest = baseRest + 15;
-        predictedProgress = 'Readiness overload: +15% volume under controlled Phase 2 tension (1-2 RIR)';
-        periodizationNote = 'Controlled progressive overload: 3s eccentric, stop 1-2 reps shy of failure.';
+        predictedProgress = 'Projected +15% tonnage under stricter Phase 2 tension';
+        periodizationNote = 'Volume overload: 3s eccentric, progressive tension with controlled RIR.';
         break;
 
       case 'phase2_peak':
         targetSets = isCompound && !isEveryDay ? baseSets + 1 : baseSets;
         targetReps = bumpRepString(progressRepsForPhase(baseReps, 2, overload), 1, 5);
-        targetRest = baseRest + 15;
-        effectiveTargetRir = '1-2 RIR';
-        predictedProgress = 'Development consolidation: crisp top-of-bracket quality at 1-2 RIR before recovery';
-        periodizationNote = 'Hold 1-2 RIR ceiling; repeat load/reps rather than grinding if fatigued.';
+        targetRest = baseRest + 30;
+        if (isHighFrequency) {
+          effectiveTargetRir = '1-2 RIR (CNS-Managed)';
+        }
+        predictedProgress = isHighFrequency
+          ? 'Phase 2 peak intensity: heavier loading with 1-2 RIR to preserve daily recovery'
+          : 'Phase 2 peak intensity: +1 rep at heavier Phase 2 loading (1 RIR)';
+        periodizationNote = isHighFrequency
+          ? 'Phase 2 peak (high-frequency): crisp heavy reps stopping 1-2 reps short of failure.'
+          : 'Phase 2 peak: maximum controlled loading pushing upper rep threshold.';
         break;
 
       case 'phase3_base':
         targetSets = baseSets;
         targetReps = isCalisthenics && !isCompound
-          ? bumpRepString(baseReps, 2, 10)
+          ? bumpRepString(baseReps, 3, 15)
           : progressRepsForPhase(baseReps, 3, overload);
-        targetRest = baseRest + 15;
+        targetRest = baseRest + 30;
         predictedProgress = isCalisthenics
           ? wantsSkills
-            ? 'Goal-Specific Development: Explosive concentric speed & higher skill quality (1-2 RIR)'
-            : 'Goal-Specific Development: Explosive concentric intent & progression mastery (1-2 RIR)'
-          : 'Goal-Specific Development: High-quality compound tension (1-2 RIR, zero grinding)';
-        periodizationNote = 'Goal-specific phase: explosive concentric speed, 1-2 RIR, full rest restoration.';
+            ? 'Phase 3: Explosive concentric power / advanced skill tier (1-2 RIR)'
+            : 'Phase 3: Explosive concentric power / advanced bodyweight progression (1-2 RIR)'
+          : 'Phase 3: Heavy power recruitment (85%+ 1RM equivalent, 1-2 RIR)';
+        periodizationNote = 'Phase 3 power: explosive intent on concentric phase, 1-2 RIR, full rest recovery.';
         break;
 
       case 'phase3_overload':
@@ -458,28 +455,30 @@ function calculateExerciseProgression({
           ? progressRepsForPhase(baseReps, 3, overload)
           : bumpRepString(progressRepsForPhase(baseReps, 3, overload), 1, 5);
         targetRest = baseRest + 30;
-        effectiveTargetRir = '1-2 RIR';
-        predictedProgress = 'Goal-Specific Overload: Crisp heavy/skill capacity with full rest recovery (1-2 RIR)';
-        periodizationNote = 'High-specificity loading: keep 1-2 RIR ceiling with full recovery between sets.';
+        if (isHighFrequency) {
+          effectiveTargetRir = '1-2 RIR (CNS-Managed)';
+        }
+        predictedProgress = 'Projected top-end strength capacity with controlled neural fatigue';
+        periodizationNote = 'Peak capacity: heavy compound work with full 120-180s recovery between sets.';
         break;
 
       case 'phase3_climax':
         targetSets = baseSets;
         targetReps = bumpRepString(progressRepsForPhase(baseReps, 3, overload), 1, 5);
-        targetRest = baseRest + 30;
-        effectiveTargetRir = '1-2 RIR';
-        predictedProgress = 'Cycle Refinement: Clean peak quality across all goals before Week 12 assessment (1-2 RIR)';
-        periodizationNote = 'Maintain 1-2 RIR ceiling cleanly; prioritize movement quality over ego reps.';
+        targetRest = baseRest + 45;
+        if (isHighFrequency) {
+          effectiveTargetRir = '1-2 RIR (CNS-Managed)';
+        }
+        predictedProgress = 'Cycle climax: Near-maximal threshold (+1 rep peak expression) before taper';
+        periodizationNote = 'Cycle climax: express accumulated adaptations across all key movements with fatigue managed.';
         break;
 
-      case 'taper_assessment':
       case 'taper_pr':
         targetSets = Math.max(2, baseSets - 1);
         targetReps = progressRepsForPhase(baseReps, 3, overload);
-        targetRest = Math.max(baseRest + 15, baseRest);
-        effectiveTargetRir = '2 RIR (Submax Assess)';
-        predictedProgress = 'Safe Week 12 Assessment: Compare clean reps, load & hold control at 2 RIR vs Week 1 baseline';
-        periodizationNote = 'Consolidation & assessment: reduced volume; evaluate clean reps/control at 2 RIR (no failure/1RM grinding).';
+        targetRest = baseRest + 30;
+        predictedProgress = 'Benchmark PR testing: Establish all-time personal records!';
+        periodizationNote = 'Taper & test: lower volume, test benchmark personal records, and celebrate gains!';
         break;
 
       default:
@@ -494,11 +493,11 @@ function calculateExerciseProgression({
 
     if (isMicroExpress) {
       targetSets = Math.min(3, targetSets);
-      targetRest = Math.min(isCompound ? 90 : 60, targetRest);
-      periodizationNote = `${periodizationNote} Dense 20-25 min pace (pair antagonist moves or rest 75-90s cleanly).`;
+      targetRest = Math.min(75, targetRest);
+      periodizationNote = `${periodizationNote} Keep crisp 60–75s rests or pair as antagonist supersets to finish inside 20 minutes.`;
     } else if (isExpress) {
       targetSets = Math.min(isCompound ? 4 : 3, targetSets);
-      targetRest = Math.min(isCompound ? 120 : 75, targetRest);
+      targetRest = Math.min(90, targetRest);
     }
 
     if (isEveryDay) {
@@ -645,13 +644,13 @@ export function buildSingleWeekMicrocycle(baseWeek1, config, options = {}) {
     let workoutType = day.workout_type || 'Strength & Conditioning';
 
     if (overload === 'recovery') {
-      workoutType = `${workoutType} (Consolidation Deload)`;
+      workoutType = `${workoutType} (Deload & Recovery)`;
     } else if (isRecoveryDay) {
       workoutType = `${workoutType}`;
     } else if (overload === 'phase3_climax' || overload === 'phase3_overload') {
-      workoutType = `${workoutType} (Goal-Specific Peak)`;
-    } else if (overload === 'taper_assessment' || overload === 'taper_pr') {
-      workoutType = `${workoutType} (Assessment & Consolidation)`;
+      workoutType = `${workoutType} (Peak Intensity)`;
+    } else if (overload === 'taper_pr') {
+      workoutType = `${workoutType} (Benchmark & Taper)`;
     }
 
     const periodizedExercises = exercises.map((ex, exIndex) =>
@@ -1904,10 +1903,8 @@ function buildDurationAccessoryPool({
     pushItem({
       name:
         isFatLossOrEndurance || allowWeights
-          ? eq.noCablesOrMachines
-            ? 'Zone 2 Brisk Walk / Low-Impact Conditioning Finisher'
-            : 'Zone 2 Incline Walk / Bike / Conditioning Finisher'
-          : 'Shadow Conditioning / Mobility Cooldown Flow',
+          ? 'Zone 2 Incline Walk / Bike / Conditioning Finisher'
+          : 'Shadow Conditioning / Jump Rope / Mobility Cooldown',
       sets: 1,
       reps: cardioDurationLabel,
       rest_seconds: 30,
@@ -1989,17 +1986,17 @@ export function calibrateMicrocycleToSessionDuration(microcycle, options = {}) {
     const isRecovery = isLowCnsDayMeta(day);
     let exercises = Array.isArray(day?.exercises) ? day.exercises.map((e) => ({ ...e })) : [];
 
-    // 1. Express & compact session density trim (preserve compound performance rest intervals!)
+    // 1. Express & compact session density trim + rest pacing
     if (prefs.sessionMinutes && prefs.sessionMinutes <= 25) {
       if (exercises.length > 3) exercises = exercises.slice(0, 3);
       if (!isRecovery) {
         exercises = exercises.map((ex, idx) => ({
           ...ex,
           sets: Math.min(3, Math.max(2, Number(ex.sets) || 3)),
-          rest_seconds: Math.max(idx === 0 ? 75 : 60, Math.min(idx === 0 ? 90 : 75, Number(ex.rest_seconds) || 75)),
+          rest_seconds: Math.min(idx === 0 ? 75 : 60, Math.max(45, Number(ex.rest_seconds) || 60)),
           notes:
             idx < 2 && !String(ex.notes || '').toLowerCase().includes('superset')
-              ? `${ex.notes ? `${ex.notes} ` : ''}High-density 20-25 min pace (antagonist alternating sets or crisp 75-90s rest).`.trim()
+              ? `${ex.notes ? `${ex.notes} ` : ''}High-density 20-min pace (alternate cleanly or rest 60–75s).`.trim()
               : ex.notes,
         }));
       }
@@ -2009,7 +2006,7 @@ export function calibrateMicrocycleToSessionDuration(microcycle, options = {}) {
         exercises = exercises.map((ex, idx) => ({
           ...ex,
           sets: Math.min(idx === 0 ? 4 : 3, Math.max(2, Number(ex.sets) || 3)),
-          rest_seconds: Math.max(idx < 2 ? 90 : 60, Math.min(idx < 2 ? 120 : 75, Number(ex.rest_seconds) || 90)),
+          rest_seconds: Math.min(idx < 2 ? 90 : 60, Math.max(45, Number(ex.rest_seconds) || 60)),
         }));
       }
     } else if (prefs.sessionMinutes && prefs.sessionMinutes <= 48) {
@@ -2374,10 +2371,7 @@ function tailorDaysToScheduleAndGoals(days, options = {}, prefs = {}) {
   const focusAreas = prefs.focusAreas || {};
   const exclusions = prefs.exclusions || {};
 
-  const eq = prefs.equipmentConstraints || {};
-
   // Adjust rep/rest cadence and caps cleanly to reflect goals, age, and frequency fatigue
-  // CRITICAL: NEVER slash rest periods on heavy compounds or skills for fat-loss/endurance goals!
   let tunedDays = days.map((day) => ({
     ...day,
     exercises: (day.exercises || []).map((ex, idx) => {
@@ -2389,8 +2383,10 @@ function tailorDaysToScheduleAndGoals(days, options = {}, prefs = {}) {
         const cap = idx < 2 ? scheduleFatigue.maxSetsPerCompound : scheduleFatigue.maxSetsPerAccessory;
         updated.sets = Math.min(cap, Math.max(2, Number(updated.sets) || 3));
       }
-      if (!String(ex.reps || '').includes('min') && idx < 2) {
-        updated.rest_seconds = Math.max(Number(ex.rest_seconds) || 120, isStrengthFocused ? 150 : 120);
+      if (isFatLossOrEndurance && !String(ex.reps || '').includes('s')) {
+        updated.rest_seconds = Math.max(45, Math.round((Number(ex.rest_seconds) || 75) * 0.8));
+      } else if (isStrengthFocused && !String(ex.reps || '').includes('s') && idx < 2) {
+        updated.rest_seconds = Math.max(Number(ex.rest_seconds) || 90, 120);
       }
       if (isMasters) {
         updated.notes = `${updated.notes || ''} Smooth joint control (2-3 RIR).`.trim();
@@ -2401,48 +2397,32 @@ function tailorDaysToScheduleAndGoals(days, options = {}, prefs = {}) {
 
   const calibration = parseAthleteSkillAndStrengthCalibration(options);
 
-  // Inject EVERY requested skill progression into fresh slots (never hiding Muscle-Up behind Front Lever, etc.)
-  if (
-    wantsSkills &&
-    (skillGoals.muscleUp || skillGoals.handstand || skillGoals.frontLever || skillGoals.planche)
-  ) {
+  // Inject calibrated skill progression into Day 1/2/3 while fresh (NEVER regressing below mastered level)
+  if (wantsSkills && (skillGoals.muscleUp || skillGoals.handstand || skillGoals.frontLever || skillGoals.planche)) {
     const pushDayIdx = 0;
     const pullDayIdx = trainingType === 'calisthenics' ? 2 : 1;
-    const skillDayIdx = 3;
 
     if (skillGoals.handstand && tunedDays[pushDayIdx]?.exercises?.[0]) {
-      const calibratedHs = selectCalibratedSkillExercise('handstand', calibration, scheduleFatigue.isEveryDay, eq);
+      const calibratedHs = selectCalibratedSkillExercise('handstand', calibration, scheduleFatigue.isEveryDay);
       if (calibratedHs) {
         tunedDays[pushDayIdx].exercises[0] = calibratedHs;
       }
-    }
-    if (skillGoals.planche && tunedDays[pushDayIdx]?.exercises) {
-      const calibratedPlanche = selectCalibratedSkillExercise('planche', calibration, scheduleFatigue.isEveryDay, eq);
+    } else if (skillGoals.planche && tunedDays[pushDayIdx]?.exercises?.[0]) {
+      const calibratedPlanche = selectCalibratedSkillExercise('planche', calibration, scheduleFatigue.isEveryDay);
       if (calibratedPlanche) {
-        if (!skillGoals.handstand) {
-          tunedDays[pushDayIdx].exercises[0] = calibratedPlanche;
-        } else if (tunedDays[skillDayIdx]?.exercises?.[0]) {
-          tunedDays[skillDayIdx].exercises[0] = calibratedPlanche;
-        } else {
-          tunedDays[pushDayIdx].exercises.splice(1, 0, calibratedPlanche);
-        }
+        tunedDays[pushDayIdx].exercises[0] = calibratedPlanche;
       }
     }
 
     if (skillGoals.frontLever && tunedDays[pullDayIdx]?.exercises?.[0]) {
-      const calibratedFl = selectCalibratedSkillExercise('frontLever', calibration, scheduleFatigue.isEveryDay, eq);
+      const calibratedFl = selectCalibratedSkillExercise('frontLever', calibration, scheduleFatigue.isEveryDay);
       if (calibratedFl) {
         tunedDays[pullDayIdx].exercises[0] = calibratedFl;
       }
-    }
-    if (skillGoals.muscleUp && tunedDays[pullDayIdx]?.exercises) {
-      const calibratedMu = selectCalibratedSkillExercise('muscleUp', calibration, scheduleFatigue.isEveryDay, eq);
+    } else if (skillGoals.muscleUp && tunedDays[pullDayIdx]?.exercises?.[0]) {
+      const calibratedMu = selectCalibratedSkillExercise('muscleUp', calibration, scheduleFatigue.isEveryDay);
       if (calibratedMu) {
-        if (!skillGoals.frontLever) {
-          tunedDays[pullDayIdx].exercises[0] = calibratedMu;
-        } else {
-          tunedDays[pullDayIdx].exercises.splice(1, 0, calibratedMu);
-        }
+        tunedDays[pullDayIdx].exercises[0] = calibratedMu;
       }
     }
   }
@@ -2831,11 +2811,10 @@ export function buildScientificBaselineWeekOne(options = {}) {
       ],
     };
   } else if (trainingType === 'weighted_calisthenics') {
-    const eq = prefs.equipmentConstraints || {};
-    const hsExercise = wantsSkills ? selectCalibratedSkillExercise('handstand', calibration, false, eq) : null;
-    const flExercise = wantsSkills && (calibration.wantsFrontLever || isAdvanced) ? selectCalibratedSkillExercise('frontLever', calibration, false, eq) : null;
-    const plancheExercise = wantsSkills && calibration.wantsPlanche ? selectCalibratedSkillExercise('planche', calibration, false, eq) : null;
-    const muExercise = wantsSkills && (calibration.wantsMuscleUp || isAdvanced) ? selectCalibratedSkillExercise('muscleUp', calibration, false, eq) : null;
+    const hsExercise = wantsSkills ? selectCalibratedSkillExercise('handstand', calibration, false) : null;
+    const flExercise = wantsSkills && (calibration.wantsFrontLever || isAdvanced) ? selectCalibratedSkillExercise('frontLever', calibration, false) : null;
+    const plancheExercise = wantsSkills && calibration.wantsPlanche ? selectCalibratedSkillExercise('planche', calibration, false) : null;
+    const muExercise = wantsSkills && (calibration.wantsMuscleUp || isAdvanced) ? selectCalibratedSkillExercise('muscleUp', calibration, false) : null;
 
     baseWeek = {
       week_number: 1,
@@ -3060,11 +3039,10 @@ export function buildScientificBaselineWeekOne(options = {}) {
       ],
     };
   } else if (trainingType === 'hybrid') {
-    const eq = prefs.equipmentConstraints || {};
-    const hsExercise = wantsSkills ? selectCalibratedSkillExercise('handstand', calibration, false, eq) : null;
-    const flExercise = wantsSkills && (calibration.wantsFrontLever || isAdvanced) ? selectCalibratedSkillExercise('frontLever', calibration, false, eq) : null;
-    const plancheExercise = wantsSkills && calibration.wantsPlanche ? selectCalibratedSkillExercise('planche', calibration, false, eq) : null;
-    const muExercise = wantsSkills && (calibration.wantsMuscleUp || isAdvanced) ? selectCalibratedSkillExercise('muscleUp', calibration, false, eq) : null;
+    const hsExercise = wantsSkills ? selectCalibratedSkillExercise('handstand', calibration, false) : null;
+    const flExercise = wantsSkills && (calibration.wantsFrontLever || isAdvanced) ? selectCalibratedSkillExercise('frontLever', calibration, false) : null;
+    const plancheExercise = wantsSkills && calibration.wantsPlanche ? selectCalibratedSkillExercise('planche', calibration, false) : null;
+    const muExercise = wantsSkills && (calibration.wantsMuscleUp || isAdvanced) ? selectCalibratedSkillExercise('muscleUp', calibration, false) : null;
 
     baseWeek = {
       week_number: 1,
@@ -3246,19 +3224,18 @@ export function buildScientificBaselineWeekOne(options = {}) {
       ],
     };
   } else {
-    // Default: Pure Calisthenics — deeply calibrated to athlete level, equipment & mastered skills
-    const eq = prefs.equipmentConstraints || {};
+    // Default: Pure Calisthenics — deeply calibrated to athlete level & mastered skills
     const hsExercise = wantsSkills
-      ? selectCalibratedSkillExercise('handstand', calibration, false, eq)
+      ? selectCalibratedSkillExercise('handstand', calibration, false)
       : null;
     const flExercise = wantsSkills && (calibration.wantsFrontLever || isAdvanced)
-      ? selectCalibratedSkillExercise('frontLever', calibration, false, eq)
+      ? selectCalibratedSkillExercise('frontLever', calibration, false)
       : null;
     const plancheExercise = wantsSkills && calibration.wantsPlanche
-      ? selectCalibratedSkillExercise('planche', calibration, false, eq)
+      ? selectCalibratedSkillExercise('planche', calibration, false)
       : null;
     const muExercise = wantsSkills && (calibration.wantsMuscleUp || isAdvanced)
-      ? selectCalibratedSkillExercise('muscleUp', calibration, false, eq)
+      ? selectCalibratedSkillExercise('muscleUp', calibration, false)
       : null;
 
     baseWeek = {
@@ -3285,22 +3262,16 @@ export function buildScientificBaselineWeekOne(options = {}) {
                   }
                 : isElite
                   ? {
-                      name: prefs.equipmentConstraints?.noRings
-                        ? 'Archer & Pseudo-Planche Push-ups (Slow Tempo)'
-                        : 'Ring / Deficit Archer & Pseudo-Planche Push-ups',
+                      name: 'Ring / Deficit Archer & Pseudo-Planche Push-ups',
                       sets: 4,
                       reps: '6-8',
                       rest_seconds: 120,
                       notes: 'Elite straight-arm protraction & unilateral pressing tension, 1-2 RIR.',
-                      activation_cue: prefs.equipmentConstraints?.noRings
-                        ? 'Lean shoulders ahead of wrists while maintaining hollow line.'
-                        : 'Turn rings out / lean forward over wrists while keeping hollow line.',
+                      activation_cue: 'Turn rings out / lean forward over wrists while keeping hollow line.',
                     }
                   : isAdvanced
                     ? {
-                        name: prefs.equipmentConstraints?.noRings
-                          ? 'Archer & Decline Deficit Push-ups'
-                          : 'Ring Dips / Archer Push-ups',
+                        name: 'Ring Dips / Archer Push-ups',
                         sets: 4,
                         reps: '8-10',
                         rest_seconds: 120,
@@ -3317,24 +3288,12 @@ export function buildScientificBaselineWeekOne(options = {}) {
                       }),
             {
               name: isBeginner
-                ? prefs.equipmentConstraints?.noDipBars
-                  ? 'Diamond / Close-Grip Push-ups'
-                  : 'Band-Assisted Parallel Bar Dips'
+                ? 'Bench Dips'
                 : isElite
-                  ? !prefs.equipmentConstraints?.noRings
-                    ? 'Bulgarian Ring Dips (Deep Stretch + Turnout)'
-                    : prefs.equipmentConstraints?.noDipBars
-                      ? 'Pseudo-Planche Push-ups (Slow Eccentric)'
-                      : 'Korean Dips / Deep Parallel Bar Dips (Slow Tempo)'
+                  ? 'Bulgarian Ring Dips (Deep Stretch + Turnout)'
                   : isAdvanced
-                    ? !prefs.equipmentConstraints?.noRings
-                      ? 'Strict Ring Dips (Full Depth)'
-                      : prefs.equipmentConstraints?.noDipBars
-                        ? 'Decline Diamond Push-ups'
-                        : 'Strict Parallel Bar Dips (Full Depth)'
-                    : prefs.equipmentConstraints?.noDipBars
-                      ? 'Decline Push-ups'
-                      : 'Parallel Bar Dips',
+                    ? 'Strict Ring Dips (Full Depth)'
+                    : 'Parallel Bar Dips',
               sets: isAdvanced ? 4 : 3,
               reps: isBeginner ? '8-10' : isAdvanced ? '6-8' : '8-10',
               rest_seconds: isAdvanced ? 120 : 90,
@@ -3455,29 +3414,19 @@ export function buildScientificBaselineWeekOne(options = {}) {
                 ? 'Typewriter / L-Sit Pull-ups (Strict Slow Eccentric)'
                 : isAdvanced
                   ? 'L-Sit Strict Chin-ups'
-                  : (isBeginner || calibration.prerequisites?.needsPullupFoundation)
-                    ? prefs.equipmentConstraints?.noPullupBar
-                      ? 'Inverted Australian Rows (Elevated Feet)'
-                      : !prefs.equipmentConstraints?.noBands
-                        ? 'Band-Assisted Neutral-Grip Chin-ups'
-                        : 'Slow Eccentric Chin-up Negatives (5s Lower)'
-                    : 'Neutral-Grip Chin-ups (or Horizontal Rows)',
+                  : 'Neutral-Grip Chin-ups (or Horizontal Rows)',
               sets: 3,
-              reps: (isBeginner || calibration.prerequisites?.needsPullupFoundation) ? '5-8' : '6-8',
+              reps: isAdvanced ? '6-8' : '6-8',
               rest_seconds: 90,
               notes: 'Drive elbows down and back, 3s controlled lowering phase (1-2 RIR).',
               activation_cue: 'Keep lats packed and ribcage steady.',
             },
             {
-              name: isAdvanced
-                ? prefs.equipmentConstraints?.noRings
-                  ? 'Feet-Elevated Tuck Front Lever / Archer Inverted Rows'
-                  : 'Feet-Elevated Ring / Pelican-Prep Inverted Rows'
-                : 'Inverted Bodyweight Rows (Under Table or Bar)',
+              name: isAdvanced ? 'Feet-Elevated Ring / Pelican-Prep Inverted Rows' : 'Inverted Bodyweight Rows (Under Table or Bar)',
               sets: 3,
               reps: '10-12',
-              rest_seconds: 90,
-              notes: 'Straight body plank, pull chest cleanly to bar.',
+              rest_seconds: 75,
+              notes: 'Straight body plank, pull chest cleanly to rings/bar.',
               activation_cue: 'Squeeze shoulder blades together at apex.',
             },
             {
@@ -3674,30 +3623,25 @@ function getDayMuscleVolume(day = {}) {
   return { counts, hasHeavyAxial, totalHardSets };
 }
 
-function makeSpineFriendlyReplacement(exercise = {}, trainingType = 'calisthenics', eq = {}) {
+function makeSpineFriendlyReplacement(exercise = {}, trainingType = 'calisthenics') {
   const lower = String(exercise?.name || '').toLowerCase();
   const safeSets = Math.min(3, Math.max(2, Number(exercise?.sets) || 3));
   if (/row/.test(lower)) {
     return {
       ...exercise,
-      name:
-        trainingType === 'calisthenics'
-          ? 'Inverted Horizontal Rows'
-          : eq?.noBench
-            ? 'Single-Arm Dumbbell Row'
-            : 'Chest-Supported Dumbbell Row',
+      name: trainingType === 'calisthenics' ? 'Inverted Horizontal Rows' : 'Chest-Supported Dumbbell Row',
       sets: safeSets,
-      rest_seconds: Math.max(90, Number(exercise?.rest_seconds) || 90),
+      rest_seconds: Math.min(90, Number(exercise?.rest_seconds) || 90),
       notes: `${exercise?.notes ? `${exercise.notes} • ` : ''}Spine-friendly horizontal pull variation preventing consecutive-day spinal overload.`,
     };
   }
   if (/squat/.test(lower)) {
     return {
       ...exercise,
-      name: eq?.noBench ? 'Dumbbell / Bodyweight Reverse Lunges (Controlled 2 RIR)' : 'Bulgarian Split Squats (Controlled 2 RIR)',
+      name: 'Bulgarian Split Squats (Controlled 2 RIR)',
       sets: safeSets,
       reps: /each/.test(String(exercise?.reps || '')) ? exercise.reps : '8-10 each leg',
-      rest_seconds: Math.max(90, Number(exercise?.rest_seconds) || 90),
+      rest_seconds: Math.min(90, Number(exercise?.rest_seconds) || 90),
       notes: `${exercise?.notes ? `${exercise.notes} • ` : ''}Unilateral leg variation avoiding consecutive-day axial spine compression.`,
     };
   }
@@ -3706,307 +3650,9 @@ function makeSpineFriendlyReplacement(exercise = {}, trainingType = 'calisthenic
     name: trainingType === 'calisthenics' ? 'Nordic Hamstring Curl Negatives / Single-Leg Glute Bridge' : 'Single-Leg Glute Bridge / Hip Thrust',
     sets: safeSets,
     reps: '10-12',
-    rest_seconds: Math.max(90, Number(exercise?.rest_seconds) || 90),
+    rest_seconds: Math.min(90, Number(exercise?.rest_seconds) || 75),
     notes: `${exercise?.notes ? `${exercise.notes} • ` : ''}Low-spinal-fatigue posterior chain stimulus ensuring safe recovery.`,
   };
-}
-
-/**
- * Guarantees rest intervals ALWAYS maximize training performance (ATP-PCr & CNS restoration):
- * - High-skill calisthenics / explosive work: 150-180s (120s on tighter windows, never rushed)
- * - Heavy primary compounds: 120-180s (never cut below performance floors even for fat-loss/endurance!)
- * - Secondary compounds: 90-120s
- * - Hypertrophy isolations, prehab & core: 60-90s
- * - Timed Zone-2 / aerobic conditioning blocks: 30s
- */
-export function calibrateOptimalRestIntervals(days = [], { targetMinutes = 60, isStrengthFocused = false, effectiveLevel = 'intermediate' } = {}) {
-  const mins = Number(targetMinutes) || 60;
-  const isMicroExpress = mins > 0 && mins <= 25;
-  const isExpress = mins > 0 && mins <= 35;
-  const isShort = mins > 0 && mins <= 48;
-  const isLong = mins >= 105;
-
-  return days.map((day) => {
-    if (day?.is_rest_day || !Array.isArray(day?.exercises)) return day;
-    const isRecovery = isLowCnsDayMeta(day);
-
-    const exercises = day.exercises.map((ex, idx) => {
-      const name = String(ex?.name || '');
-      const reps = String(ex?.reps || '');
-      const curRest = Math.max(30, Number(ex?.rest_seconds) || 60);
-      const meta = classifyExercisePattern(ex);
-
-      if (/\bmin(?:utes?)?\b/i.test(reps) || meta.isCardioOrZone2) {
-        return { ...ex, rest_seconds: 30 };
-      }
-
-      if (isRecovery) {
-        const recRest = /stretch|mobility|90|thoracic|world|wrist|dead\s*bug|plank|arch/i.test(name)
-          ? 45
-          : 60;
-        return { ...ex, rest_seconds: recRest };
-      }
-
-      const isSkillOrExplosive =
-        /front\s*lever|planche|handstand|\bhspu\b|90[\s-]*degree|muscle[\s-]*up|human\s*flag|explosive|victorian|maltese|oap|one[\s-]*arm\s*pull/i.test(
-          name
-        );
-
-      const isHeavyPrimary =
-        !meta.isMobilityOrPrehabOrCore &&
-        (idx < 2 ||
-          /\b(?:back\s*squats?|front\s*squats?|deadlifts?|\brdl\b|bench\s*press(?:es)?|floor\s*press(?:es)?|overhead.*press(?:es)?|barbell.*rows?|pendlay.*rows?|weighted.*pull[\s-]*ups?|weighted.*dips?|pistol\s*squats?)\b/i.test(
-            name
-          ));
-
-      const isSecondaryCompound =
-        !meta.isMobilityOrPrehabOrCore &&
-        /\b(?:incline|dips?|push[\s-]*ups?|pull[\s-]*ups?|chin[\s-]*ups?|rows?|pulldowns?|split\s*squats?|lunges?|step[\s-]*ups?|hip\s*thrusts?|glute\s*bridges?|nordic|pike|arnold)\b/i.test(
-          name
-        );
-
-      let optimalRest = curRest;
-      if (isSkillOrExplosive) {
-        if (isMicroExpress) optimalRest = 90;
-        else if (isExpress) optimalRest = 120;
-        else if (isShort) optimalRest = 135;
-        else optimalRest = isLong || effectiveLevel === 'elite' || effectiveLevel === 'advanced' ? 180 : 150;
-      } else if (isHeavyPrimary) {
-        if (isMicroExpress) {
-          optimalRest = Math.max(75, Math.min(90, curRest));
-        } else if (isExpress) {
-          optimalRest = Math.max(105, Math.min(120, curRest));
-        } else if (isShort) {
-          optimalRest = Math.max(120, Math.min(150, curRest));
-        } else {
-          const isMaxDemand =
-            /squat|deadlift|weighted|barbell\s*bench|overhead.*press/i.test(name) ||
-            isStrengthFocused ||
-            isLong ||
-            effectiveLevel === 'elite';
-          const floor = isMaxDemand ? 150 : 120;
-          optimalRest = Math.max(floor, Math.min(180, Math.max(curRest, floor)));
-        }
-      } else if (isSecondaryCompound) {
-        if (isMicroExpress) optimalRest = 60;
-        else if (isExpress) optimalRest = Math.max(75, Math.min(90, curRest));
-        else optimalRest = Math.max(90, Math.min(120, curRest));
-      } else {
-        // Isolations, direct high-tension core & prehab
-        if (/ab\s*wheel|toes[\s-]*to[\s-]*bar|hanging\s*leg|dragon\s*flag|nordic/i.test(name)) {
-          optimalRest = isMicroExpress ? 60 : Math.max(75, Math.min(90, curRest));
-        } else if (meta.isMobilityOrPrehabOrCore) {
-          optimalRest = Math.max(45, Math.min(60, curRest));
-        } else {
-          optimalRest = Math.max(60, Math.min(90, curRest));
-        }
-      }
-
-      return {
-        ...ex,
-        rest_seconds: optimalRest,
-      };
-    });
-
-    return { ...day, exercises };
-  });
-}
-
-/**
- * Guarantees EVERY stated goal (skills, strength, muscle, core, endurance/fat-loss) has active,
- * equipment-compatible exercise representation across the week — adding calibrated prerequisite
- * pathways whenever a goal exceeds current ability.
- */
-function ensureMultiGoalCoverage(days = [], options = {}, meta = {}) {
-  const {
-    calibration,
-    prefs = {},
-    exclusions = {},
-    trainingType = 'calisthenics',
-    wantsSkills = false,
-    volumeTarget = {},
-    isDeloadOrTaper = false,
-  } = meta;
-  const goalsProfile = extractAthleteGoalsProfile(options);
-  const eq = prefs.equipmentConstraints || {};
-  const isPureWeights = trainingType === 'weights';
-  const nextDays = days.map((d) => ({
-    ...d,
-    exercises: Array.isArray(d?.exercises) ? d.exercises.map((e) => ({ ...e })) : [],
-  }));
-
-  const activeIndices = nextDays
-    .map((d, i) => (!d?.is_rest_day && !isLowCnsDayMeta(d) && d?.exercises?.length > 0 ? i : -1))
-    .filter((i) => i >= 0);
-  if (activeIndices.length === 0) return nextDays;
-
-  const isSafe = (name) =>
-    Boolean(name) && !isExerciseUnsafeForAthlete(name, exclusions, { ...prefs, trainingType });
-
-  const allExerciseText = () =>
-    nextDays
-      .flatMap((d) => (d?.exercises || []).map((e) => String(e?.name || '')))
-      .join(' | ')
-      .toLowerCase();
-
-  // 1. Verify EVERY requested skill goal has active progression / prerequisite work
-  if (wantsSkills && !isPureWeights) {
-    const skillChecks = [
-      {
-        active: goalsProfile.skillTargets.frontLever,
-        key: 'frontLever',
-        pattern: /front\s*lever|scapular\s*pull|tuck\s*hollow\s*hang|floor\s*lat\s*pullover/i,
-        preferredCat: 'pull',
-      },
-      {
-        active: goalsProfile.skillTargets.muscleUp,
-        key: 'muscleUp',
-        pattern: /muscle[\s-]*up|high\s*pull|chest[\s-]*to[\s-]*bar|band[\s-]*assisted.*pull|pull[\s-]*up\s*negative|explosive\s*lat\s*pullover/i,
-        preferredCat: 'pull',
-      },
-      {
-        active: goalsProfile.skillTargets.handstand,
-        key: 'handstand',
-        pattern: /handstand|\bhspu\b|90[\s-]*degree|box\s*pike|wall\s*shoulder\s*tap/i,
-        preferredCat: 'push',
-      },
-      {
-        active: goalsProfile.skillTargets.planche,
-        key: 'planche',
-        pattern: /planche|protraction\s*plank/i,
-        preferredCat: 'push',
-      },
-      {
-        active: goalsProfile.skillTargets.humanFlag,
-        key: 'humanFlag',
-        pattern: /human\s*flag|side\s*plank\s*scapular/i,
-        preferredCat: 'pull',
-      },
-    ];
-
-    for (const check of skillChecks) {
-      if (!check.active) continue;
-      if (check.pattern.test(allExerciseText())) continue;
-
-      const skillEx = selectCalibratedSkillExercise(check.key, calibration, false, eq);
-      if (!skillEx || !isSafe(skillEx.name)) continue;
-
-      const matchIdx =
-        activeIndices.find((idx) => classifyDayCategory(nextDays[idx], exclusions.noLegs) === check.preferredCat) ??
-        activeIndices.find((idx) => classifyDayCategory(nextDays[idx], exclusions.noLegs) === 'upper') ??
-        activeIndices[0];
-
-      const dayExercises = nextDays[matchIdx].exercises;
-      const firstIsDifferentSkill = skillChecks.some(
-        (sc) => sc.key !== check.key && sc.pattern.test(String(dayExercises[0]?.name || '').toLowerCase())
-      );
-      const insertPos = firstIsDifferentSkill ? Math.min(1, dayExercises.length) : 0;
-      dayExercises.splice(insertPos, 0, skillEx);
-
-      const cap = (volumeTarget.maxExercises || 6) + 1;
-      if (dayExercises.length > cap) {
-        dayExercises.pop();
-      }
-    }
-  }
-
-  // 2. Verify Core Strength goal is actively trained
-  if (goalsProfile.coreStrength || wantsSkills) {
-    const coreRegex = /hollow\s*body|dead\s*bug|ab\s*wheel|leg\s*raise|toes[\s-]*to[\s-]*bar|dragon\s*flag|plank|pallof|crunch|\b[lv][\s-]*sit/i;
-    if (!coreRegex.test(allExerciseText())) {
-      const targetIdx = activeIndices[activeIndices.length - 1];
-      const coreCandidate = isSafe('Hollow Body Hold')
-        ? {
-            name: 'Hollow Body Hold',
-            sets: 3,
-            reps: '25-35s',
-            rest_seconds: 60,
-            notes: 'Direct core & anti-extension strength supporting every compound and skill (2 RIR).',
-            activation_cue: 'Pin lower back flat and tuck ribs toward pelvis.',
-          }
-        : {
-            name: 'Dead Bug Core Control',
-            sets: 3,
-            reps: '12-16 total',
-            rest_seconds: 60,
-            notes: 'Spine-safe trunk stability building direct core strength (2 RIR).',
-            activation_cue: 'Exhale calmly while maintaining lumbar contact.',
-          };
-      nextDays[targetIdx].exercises.push(coreCandidate);
-    }
-  }
-
-  // 3. Verify Endurance / Fat-Loss conditioning has active representation without starving compound rests
-  if (!isDeloadOrTaper && (goalsProfile.improveEndurance || goalsProfile.loseWeight)) {
-    const hasConditioning = nextDays.some((d) =>
-      (d?.exercises || []).some(
-        (ex) =>
-          /\bmin(?:utes?)?\b/i.test(String(ex?.reps || '')) ||
-          /zone\s*2|conditioning|carry|kettlebell|brisk\s*walk|bike/i.test(String(ex?.name || ''))
-      )
-    );
-    if (!hasConditioning) {
-      const targetIdx =
-        activeIndices.reduce(
-          (best, idx) =>
-            nextDays[idx].exercises.length < nextDays[best].exercises.length ? idx : best,
-          activeIndices[activeIndices.length - 1]
-        ) ?? activeIndices[0];
-      const mins = Number(volumeTarget.targetMinutes) || 60;
-      nextDays[targetIdx].exercises.push({
-        name: 'Low-Impact Zone 2 Brisk Walk / Conditioning Finisher',
-        sets: 1,
-        reps: mins <= 35 ? '10 min steady' : '15-20 min steady',
-        rest_seconds: 30,
-        notes: 'Dedicated aerobic endurance & energy expenditure block that builds stamina without impairing strength rest times.',
-        activation_cue: 'Maintain smooth conversational nasal breathing pace.',
-      });
-    }
-  }
-
-  return nextDays;
-}
-
-/**
- * Attaches concise, session-specific, non-exhausting warm-up & ramp-set guidance to each workout day
- * cleanly without inflating working sets or breaking Exercise 1 formatting.
- */
-function attachSessionWarmupProtocols(days = [], prefs = {}, exclusions = {}) {
-  const eq = prefs.equipmentConstraints || {};
-  return days.map((day) => {
-    if (day?.is_rest_day || !Array.isArray(day?.exercises) || day.exercises.length === 0) {
-      return day;
-    }
-    const category = classifyDayCategory(day, exclusions.noLegs);
-    const bandFreeUpper = eq?.noBands
-      ? 'arm circles, scapular push-ups & thoracic turns'
-      : 'band pull-aparts, scapular push-ups & shoulder openers';
-    let warmupStr = '';
-    if (category === 'recovery') {
-      warmupStr = 'Warm-up (5m): Gentle nasal breathing, neck/shoulder rolls & hip circles.';
-    } else if (category === 'legs') {
-      warmupStr = 'Warm-up (5-8m): Hip 90/90s, ankle rocks, glute bridges + 2 crisp submax ramp sets (never to fatigue).';
-    } else if (category === 'pull') {
-      warmupStr = 'Warm-up (5-8m): Thoracic rotations, scapular shrugs/rows + 2 crisp submax ramp sets (never to fatigue).';
-    } else if (category === 'push') {
-      warmupStr = `Warm-up (5-8m): Wrist/shoulder prep, ${bandFreeUpper} + 2 light ramp sets (never to fatigue).`;
-    } else {
-      warmupStr = `Warm-up (5-8m): Full-body joint prep, ${bandFreeUpper} + 2 light ramp sets (never to fatigue).`;
-    }
-
-    const first = { ...day.exercises[0] };
-    const cleanedExisting = String(first.notes || '')
-      .replace(/^Warm-up\s*\([^)]+\):[^•]*•?\s*/i, '')
-      .trim();
-    first.notes = cleanedExisting ? `${warmupStr} • ${cleanedExisting}` : warmupStr;
-
-    const exercises = [first, ...day.exercises.slice(1)];
-    return {
-      ...day,
-      warmup_protocol: warmupStr,
-      exercises,
-    };
-  });
 }
 
 /**
@@ -4014,7 +3660,7 @@ function attachSessionWarmupProtocols(days = [], prefs = {}, exclusions = {}) {
  * 1. Guarantees 2 non-consecutive Low-CNS Active Recovery days on 7-day schedules (and >= 1 on 6-day / 5+ consecutive).
  * 2. Prevents heavy primary muscle overlap AND consecutive heavy axial spine loading on adjacent calendar days (including Sunday -> Monday wrap-around).
  * 3. Enforces level-appropriate weekly per-muscle MRV ceilings and daily hard-set ceilings (no overtraining even at 3h x 7d).
- * 4. Guarantees minimum effective stimulus (MEV), active multi-goal coverage, performance-optimal rest intervals, and session warm-up protocols.
+ * 4. Guarantees minimum effective stimulus (MEV) on non-deload primary days without junk failure volume.
  */
 export function enforceRecoveryAndStimulusBalance(microcycle, options = {}) {
   if (!microcycle || !Array.isArray(microcycle.days) || microcycle.days.length === 0) {
@@ -4041,24 +3687,7 @@ export function enforceRecoveryAndStimulusBalance(microcycle, options = {}) {
   ]
     .join(' ')
     .toLowerCase();
-  const exclusions = detectUserExclusions(
-    [
-      options.requirements,
-      options.training_requirements,
-      options.goalDescription,
-      options.primary_goal,
-      options.goal,
-      options.equipment,
-      options.available_equipment,
-      options.currentSkills,
-      options.current_skills,
-      options.notes,
-    ]
-      .filter(Boolean)
-      .join(' ')
-  );
   const isFatLossOrEndurance = /lose_weight|improve_endurance|endurance|fat\s*loss|cut|lean/.test(goalsText);
-  const isStrengthFocused = /get_stronger|gain_strength|strength|power/.test(goalsText);
   const skillGoals = {
     muscleUp: /muscle[\s-]*up/.test(goalsText),
     handstand: /handstand|\bhspu\b/.test(goalsText),
@@ -4068,9 +3697,8 @@ export function enforceRecoveryAndStimulusBalance(microcycle, options = {}) {
 
   const isDeloadOrTaper =
     options?.weekConfig?.overload === 'recovery' ||
-    options?.weekConfig?.overload === 'taper_assessment' ||
     options?.weekConfig?.overload === 'taper_pr' ||
-    /deload|taper|consolidation|assessment/i.test(String(microcycle?.week_type || ''));
+    /deload|taper/i.test(String(microcycle?.week_type || ''));
 
   let days = microcycle.days.map((d) => ({
     ...d,
@@ -4224,7 +3852,7 @@ export function enforceRecoveryAndStimulusBalance(microcycle, options = {}) {
         nextExercisesB = nextExercisesB.map((ex) => {
           const meta = classifyExercisePattern(ex);
           if (meta.isHeavyAxialSpine) {
-            return makeSpineFriendlyReplacement(ex, trainingType, prefs.equipmentConstraints);
+            return makeSpineFriendlyReplacement(ex, trainingType);
           }
           return ex;
         });
@@ -4452,42 +4080,8 @@ export function enforceRecoveryAndStimulusBalance(microcycle, options = {}) {
     if (!reduced) break;
   }
 
-  // 5. Guarantee active coverage for EVERY stated goal (skills + prerequisites, core, endurance/fat-loss)
-  days = ensureMultiGoalCoverage(days, options, {
-    calibration,
-    prefs,
-    exclusions,
-    trainingType,
-    wantsSkills,
-    volumeTarget,
-    isDeloadOrTaper,
-  });
-
-  // 6. Re-verify safety/equipment/injury exclusions on any newly injected goal coverage items
-  const reSanitized = sanitizeMicrocycleExclusions(
-    {
-      ...microcycle,
-      days,
-    },
-    {
-      ...options,
-      skipDayRenaming: true,
-    }
-  );
-  days = reSanitized.days || days;
-
-  // 7. Enforce performance-optimal rest intervals across all exercises (never undercut compound/skill rest)
-  days = calibrateOptimalRestIntervals(days, {
-    targetMinutes: volumeTarget.targetMinutes,
-    isStrengthFocused,
-    effectiveLevel: calibration.effectiveLevel,
-  });
-
-  // 8. Attach concise session-specific non-exhausting warm-up & ramp prep guidance on Exercise 1
-  days = attachSessionWarmupProtocols(days, prefs, exclusions);
-
   return {
-    ...reSanitized,
+    ...microcycle,
     days,
   };
 }

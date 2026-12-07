@@ -1017,17 +1017,7 @@ async function generateOneWeek(
 
       week_type:
         microcycle.week_type ||
-        (weekNumber === 4
-          ? 'Consolidation (Deload)'
-          : weekNumber === 8
-            ? 'Recovery (Deload)'
-            : weekNumber === 12
-              ? 'Assessment (Taper)'
-              : weekNumber <= 3
-                ? 'Foundation & Calibration'
-                : weekNumber <= 7
-                  ? 'Progressive Development'
-                  : 'Goal-Specific Development'),
+        (weekNumber % 4 === 0 ? 'Deload' : 'Progression'),
     },
     calibrationOptions
   );

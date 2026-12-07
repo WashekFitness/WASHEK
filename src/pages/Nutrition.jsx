@@ -890,56 +890,62 @@ function getSmartDefaultMeal() {
    */
 
   return (
-    <div className="px-4 sm:px-6 pb-12 max-w-6xl mx-auto space-y-6 animate-in fade-in duration-300">
+    <div className="
+        px-5
+        pb-4
+      ">
 
-      <PageHeader
-        title="Nutrition & Fueling"
-        subtitle="Adaptive energy intake & macronutrient bio-tracking"
-      />
+        <PageHeader
+          title="Nutrition"
+          subtitle="Track your fuel"
+        />
 
-      {/* Subpage Navigation Tabs */}
-      <div className="flex items-center gap-2 p-1.5 bg-secondary/60 dark:bg-card/60 rounded-2xl border border-border/80 dark:border-white/[0.08] backdrop-blur-md shadow-xs">
-        <button
-          type="button"
-          onClick={(e) => {
-            e.preventDefault();
-            handleTabChange('log');
-          }}
-          className={`
-            flex-1 flex items-center justify-center py-2.5 px-4 rounded-xl text-xs sm:text-sm font-heading font-semibold transition-all cursor-pointer touch-manipulation select-none text-center
-            ${
-              activeTab === 'log'
-                ? 'bg-card text-primary shadow-sm border border-border/80 dark:border-white/10'
-                : 'text-muted-foreground hover:text-foreground hover:bg-muted/40'
-            }
-          `}
-        >
-          <span>Daily Macro Log</span>
-        </button>
 
-        <button
-          type="button"
-          onClick={(e) => {
-            e.preventDefault();
-            handleTabChange('saved');
-          }}
-          className={`
-            flex-1 flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl text-xs sm:text-sm font-heading font-semibold transition-all cursor-pointer touch-manipulation select-none text-center
-            ${
-              activeTab === 'saved'
-                ? 'bg-card text-primary shadow-sm border border-border/80 dark:border-white/10'
-                : 'text-muted-foreground hover:text-foreground hover:bg-muted/40'
-            }
-          `}
-        >
-          <span>Saved Meals & Formulas</span>
-          {savedMeals.length > 0 && (
-            <span className="px-2 py-0.5 rounded-full text-[10px] sm:text-xs bg-amber-500/15 border border-amber-500/25 text-amber-500 font-bold leading-none font-mono">
-              {savedMeals.length}
-            </span>
-          )}
-        </button>
-      </div>
+        {/* ====================================================
+            SUBPAGE NAVIGATION TABS
+            ==================================================== */}
+        <div className="flex items-center gap-1.5 my-4 p-1 bg-muted/60 dark:bg-muted/30 rounded-2xl border border-border/80 dark:border-white/[0.08] shadow-2xs">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.preventDefault();
+              handleTabChange('log');
+            }}
+            className={`
+              flex-1 flex items-center justify-center py-2.5 px-3 rounded-xl text-xs sm:text-sm font-semibold transition-all cursor-pointer touch-manipulation select-none text-center
+              ${
+                activeTab === 'log'
+                  ? 'bg-card text-foreground shadow-xs border border-border/80 dark:border-white/10'
+                  : 'text-muted-foreground hover:text-foreground hover:bg-muted/40'
+              }
+            `}
+          >
+            <span>Daily Log</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={(e) => {
+              e.preventDefault();
+              handleTabChange('saved');
+            }}
+            className={`
+              flex-1 flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl text-xs sm:text-sm font-semibold transition-all cursor-pointer touch-manipulation select-none text-center
+              ${
+                activeTab === 'saved'
+                  ? 'bg-card text-foreground shadow-xs border border-border/80 dark:border-white/10'
+                  : 'text-muted-foreground hover:text-foreground hover:bg-muted/40'
+              }
+            `}
+          >
+            <span>Saved Meals & Snacks</span>
+            {savedMeals.length > 0 && (
+              <span className="px-1.5 py-0.5 rounded-full text-[10px] sm:text-xs bg-amber-500/15 border border-amber-500/25 text-amber-600 dark:text-amber-400 font-bold leading-none">
+                {savedMeals.length}
+              </span>
+            )}
+          </button>
+        </div>
 
         {activeTab === 'saved' ? (
           <div className="pt-1">

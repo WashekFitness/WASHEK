@@ -597,29 +597,29 @@ export default function Onboarding() {
 
       const mesocycles = [
         {
-          name: 'Foundation & Calibration',
+          name: 'Foundation & Capacity',
           focus:
-            'Establish baseline mechanics, movement quality, technique, and sustainable training volume (Weeks 1-3 + W4 Consolidation).',
+            'Build movement mechanics, tendon tolerance, work capacity, and baseline volume.',
           weeks: 4,
-          intensity: 'moderate (2-3 RIR)',
+          intensity: 'moderate',
           week_start: 1,
           week_end: 4,
         },
         {
-          name: 'Progressive Development & Consolidation',
+          name: 'Intensification & Overload',
           focus:
-            'Build systematically via readiness-based progression in load, reps, and skill variations (Weeks 5-7 + W8 Recovery).',
+            'Progress strength, mechanical tension, training quality, and goal-specific capacity.',
           weeks: 4,
-          intensity: 'moderate-high (1-2 RIR)',
+          intensity: 'moderate-high',
           week_start: 5,
           week_end: 8,
         },
         {
-          name: 'Goal-Specific Development & Assessment',
+          name: 'Peak Mastery & PRs',
           focus:
-            'Sharpen training toward every stated goal at 1-2 RIR and evaluate clean submaximal progress vs Week 1 (Weeks 9-11 + W12 Assessment).',
+            'Maximal motor unit recruitment, peak performance expression, and benchmark PR testing.',
           weeks: 4,
-          intensity: 'high specificity & safe assessment',
+          intensity: 'high',
           week_start: 9,
           week_end: 12,
         },
@@ -787,18 +787,11 @@ export default function Onboarding() {
           weekNumber: w,
           mesoIndex: Math.floor((w - 1) / 4),
           phase: Math.min(3, Math.floor((w - 1) / 4) + 1),
-          weekType:
-            w === 4
-              ? 'Consolidation (Deload)'
-              : w === 8
-                ? 'Recovery (Deload)'
-                : w === 12
-                  ? 'Assessment (Taper)'
-                  : 'Progressive Development',
-          overload: w === 4 || w === 8 ? 'recovery' : w === 12 ? 'taper_assessment' : 'volume',
+          weekType: w === 4 || w === 8 || w === 12 ? 'Deload' : 'Progression',
+          overload: w === 4 || w === 8 ? 'recovery' : 'volume',
           predicted_focus: `Week ${w} planned progression`,
-          target_rir: w === 12 ? '2 RIR (Submax Assess)' : '1-2 RIR',
-          volume_delta: w === 4 || w === 8 ? '-40% volume' : w === 12 ? 'Low volume (Safe Assessment)' : '+10%',
+          target_rir: '1-2 RIR',
+          volume_delta: '+10%',
         };
 
         // Calculate scientific periodized microcycle for week w
@@ -839,7 +832,7 @@ export default function Onboarding() {
         ? `A tailored 12-week daily (${resolvedWorkoutDays.length}-day) periodized program integrating ${profileData.primary_goal || 'your goals'} with built-in CNS fatigue management, 48h muscle spacing, and active recovery modulation.`
         : scheduleFatigue.isHighFrequency
           ? `A tailored 12-week (${resolvedWorkoutDays.length}-day) periodized program uniting ${profileData.primary_goal || 'your goals'} with structured recovery modulation and progressive overload.`
-          : `A comprehensive 12-week periodized program tailored to ${profileData.primary_goal || 'your goals'} across Foundation & Calibration, Progressive Development, and Goal-Specific Assessment phases with active fatigue management.`;
+          : `A comprehensive 12-week periodized program tailored to ${profileData.primary_goal || 'your goals'} across Foundation, Intensification, and Peak phases with active fatigue management.`;
 
       const programPayload = {
         user_id: validUserId,

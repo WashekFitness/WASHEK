@@ -249,86 +249,213 @@ export default function Program() {
    * ==========================================================
    */
   return (
-    <div className="px-4 sm:px-6 pb-12 max-w-6xl mx-auto space-y-6 animate-in fade-in duration-300">
+    <div className="px-5 pb-4">
 
-      {/* Program Master Banner */}
-      <div className="relative overflow-hidden rounded-3xl bg-card border border-border/80 p-6 sm:p-8 shadow-2xl">
-        <div className="absolute top-0 right-0 w-80 h-80 bg-gradient-to-bl from-primary/15 via-blue-500/10 to-transparent rounded-full blur-3xl pointer-events-none" />
+        {/* -------------------------------------------------- */}
+        {/* HEADER */}
+        {/* -------------------------------------------------- */}
 
-        <div className="relative z-10 flex flex-col md:flex-row md:items-center md:justify-between gap-6">
-          <div className="space-y-2">
-            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-primary/10 border border-primary/25 text-xs font-semibold text-primary font-heading tracking-wide uppercase">
-              <Dumbbell className="w-3.5 h-3.5" />
-              12-Week Adaptive Periodization
-            </div>
+        <div
+          className="
+            relative
+            z-0
+            mb-5
+            flex
+            items-start
+            justify-between
+            gap-3
+          "
+        >
 
-            <h1 className="font-heading text-3xl sm:text-4xl font-extrabold tracking-tight text-foreground">
-              {program.program_name || 'My Workout Program'}
+          {/* Program information */}
+
+          <div className="min-w-0 flex-1">
+
+            <h1 className="font-heading text-2xl font-bold break-words">
+              {program.program_name ||
+                'My Workout Program'}
             </h1>
 
-            <div className="flex flex-wrap items-center gap-2 text-xs sm:text-sm text-muted-foreground pt-1">
-              <span className="font-medium text-foreground">{program.duration_weeks || 12} Weeks</span>
-              <span>·</span>
-              <span className="capitalize">{program.fitness_level ? `${program.fitness_level} Level` : 'Calibrated Level'}</span>
-              {program.goal && (
-                <>
-                  <span>·</span>
-                  <span className="text-primary font-medium">{program.goal}</span>
-                </>
-              )}
-            </div>
+            <p className="text-sm text-muted-foreground mt-1">
+
+              {program.duration_weeks ||
+                12}{' '}
+
+              weeks
+
+              {program.fitness_level
+                ? ` · ${program.fitness_level} level`
+                : ''}
+
+            </p>
+
+            {program.goal && (
+              <p className="text-xs text-muted-foreground mt-1">
+                Goal: {program.goal}
+              </p>
+            )}
+
           </div>
 
-          {/* Quick Actions & Live Workout CTA */}
-          <div className="flex items-center gap-3 shrink-0">
+          {/*
+           * ==================================================
+           * LIVE WORKOUT BUTTON
+           * ==================================================
+           *
+           * The entire right-side wrapper is now its own
+           * isolated stacking context.
+           *
+           * The touch target is larger than the visible button,
+           * so the whole visible control is guaranteed to be
+           * inside the clickable area.
+           */}
+
+          <div
+            className="
+              relative
+              z-[9999]
+              isolate
+              shrink-0
+              pointer-events-auto
+              touch-manipulation
+            "
+            style={{
+              position: 'relative',
+              zIndex: 999999,
+              pointerEvents: 'auto',
+              touchAction: 'manipulation',
+            }}
+          >
+
             <Link
               to="/live-workout"
-              aria-label="Launch Live Workout"
-              className="inline-flex h-12 px-6 items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-primary via-blue-600 to-indigo-600 text-white font-heading font-bold text-sm shadow-[0_0_25px_rgba(37,99,235,0.45)] hover:shadow-[0_0_35px_rgba(37,99,235,0.65)] hover:scale-[1.02] active:scale-[0.98] transition-all"
+              aria-label="Open Live Workout"
+              className="
+                relative
+                z-[9999]
+                flex
+                min-h-[44px]
+                min-w-[64px]
+                items-center
+                justify-center
+                rounded-xl
+                p-1
+                pointer-events-auto
+                touch-manipulation
+                cursor-pointer
+                select-none
+              "
+              style={{
+                position: 'relative',
+                zIndex: 999999,
+                pointerEvents: 'auto',
+                touchAction: 'manipulation',
+                WebkitTapHighlightColor:
+                  'transparent',
+              }}
             >
-              <Play className="w-4 h-4 fill-white shrink-0" />
-              <span>Launch Live Workout</span>
-            </Link>
-          </div>
-        </div>
-      </div>
 
-      {/* Tabs Layout */}
-      <Tabs defaultValue="weekly" className="w-full">
-        <div className="flex items-center justify-between mb-6">
-          <TabsList className="bg-secondary/60 p-1 rounded-2xl border border-border/80 backdrop-blur-md">
+              <span
+                className="
+                  inline-flex
+                  h-8
+                  items-center
+                  justify-center
+                  gap-1.5
+                  rounded-xl
+                  bg-primary
+                  px-3
+                  text-xs
+                  font-heading
+                  font-semibold
+                  text-primary-foreground
+                  shadow-[0_0_15px_rgba(37,99,235,0.45)]
+                  border
+                  border-primary/30
+                  pointer-events-none
+                "
+              >
+
+                <Play
+                  className="
+                    w-3.5
+                    h-3.5
+                    shrink-0
+                  "
+                />
+
+                <span>
+                  Live
+                </span>
+
+              </span>
+
+            </Link>
+
+          </div>
+
+        </div>
+
+        {/* -------------------------------------------------- */}
+        {/* TABS */}
+        {/* -------------------------------------------------- */}
+
+        <Tabs
+          defaultValue="weekly"
+          className="w-full"
+        >
+
+          <TabsList className="w-full mb-4 bg-muted/50">
+
             <TabsTrigger
               value="weekly"
-              className="px-6 py-2.5 rounded-xl font-heading font-semibold text-xs sm:text-sm data-[state=active]:bg-card data-[state=active]:text-primary data-[state=active]:shadow-md transition-all"
+              className="flex-1 font-heading"
             >
-              Weekly Schedule
+              Weekly Plan
             </TabsTrigger>
+
             <TabsTrigger
               value="overview"
-              className="px-6 py-2.5 rounded-xl font-heading font-semibold text-xs sm:text-sm data-[state=active]:bg-card data-[state=active]:text-primary data-[state=active]:shadow-md transition-all"
+              className="flex-1 font-heading"
             >
-              12-Week Macrocycle
+              Cycles
             </TabsTrigger>
+
           </TabsList>
-        </div>
 
-        <TabsContent value="weekly" className="mt-0 focus-visible:outline-none">
-          <WeeklyPlan
-            program={program}
-            onLogWorkout={data =>
-              logMutation.mutate({
-                ...data,
-                program_id: program.id,
-              })
-            }
-          />
-        </TabsContent>
+          <TabsContent value="weekly">
 
-        <TabsContent value="overview" className="mt-0 focus-visible:outline-none">
-          <CycleOverview program={program} />
-        </TabsContent>
-      </Tabs>
+            <WeeklyPlan
+              program={
+                program
+              }
 
-    </div>
+              onLogWorkout={data =>
+                logMutation.mutate(
+                  {
+                    ...data,
+
+                    program_id:
+                      program.id,
+                  }
+                )
+              }
+            />
+
+          </TabsContent>
+
+          <TabsContent value="overview">
+
+            <CycleOverview
+              program={
+                program
+              }
+            />
+
+          </TabsContent>
+
+        </Tabs>
+
+      </div>
   );
 }
