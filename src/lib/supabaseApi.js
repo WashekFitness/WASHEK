@@ -503,93 +503,17 @@ export function invalidateCurrentUserCache() {
 }
 
 export function resetClientAccountState(options = {}) {
-  const preservePhotos = Boolean(options?.preservePhotos);
+  // Preserve workouts, Kael chats, food logs, progress photos, and saved data across logout/login.
+  // Only clear transient auth session tokens.
   if (typeof localStorage !== 'undefined') {
     try {
-      const exactKeys = new Set([
-        'washek_active_program',
-        'washek_active_meal',
-        'washek_workout_logs',
-        'washek_nutrition_entries',
-        'washek_saved_meals',
-        'washek_permanent_saved_meals',
-        'washek_deleted_saved_meal_ids',
-        'washek_food_memory',
-        'washek_last_program_generated_at',
-        'washek_collapsed_photo_analyses',
-        'washek_avatar_explicitly_removed',
-        'washek_custom_avatar',
-        'washek_subscription_plan',
-        'washek_subscription_status',
-        'washek_subscription_grace_until',
-        'washek_subscription_cancelled_at',
-        'washek_just_canceled',
-        'washek_has_used_trial',
-        'washek_redirect_upgrade_receipt',
-        'washek_recent_upgrade',
-        'washek_pending_checkout_plan',
-        'washek_pending_checkout_session_id',
-        'washek_pending_checkout_started_at',
-        'washek_subscription_success_event',
-        'washek_quick_start_pending',
-        'washek_quick_start_ready',
-        'washek_quick_start_completed',
-        'washek_signup_onboarding_pending',
+      const authKeysToRemove = [
         'washek_user',
         'washek_auth_token',
         'washek_refresh_token',
         'washek_srv_session',
-        ...(preservePhotos ? [] : ['washek_deleted_progress_photo_ids', 'washek_last_photo_owner']),
-      ]);
-      const prefixKeys = [
-        'washek_entity_',
-        'washek_kael_messages_',
-        'washek_kael_active_chat_',
-        'washek_kael_chats_',
-        'washek_kael_deleted_chats_',
-        'washek_kael_quota',
-        'washek_cached_',
-        'washek_custom_avatar_',
-        'washek_prog_',
-        'washek_programs_list_',
-        'washek_logs_',
-        'washek_last_workout_',
-        'washek_streak_',
-        'washek_stats_',
-        'washek_nutrition_',
-        'washek_saved_meals_',
-        ...(preservePhotos ? [] : ['washek_photo_']),
       ];
-      const keysToRemove = [];
-      for (let i = 0; i < localStorage.length; i++) {
-        const k = localStorage.key(i);
-        if (!k) continue;
-        if (preservePhotos && k.startsWith('washek_entity_progress_photos_')) {
-          continue;
-        }
-        if (exactKeys.has(k) || prefixKeys.some((prefix) => k.startsWith(prefix))) {
-          keysToRemove.push(k);
-        }
-      }
-      keysToRemove.forEach((k) => localStorage.removeItem(k));
-      try {
-        const rawAppSettings = localStorage.getItem('washek_app_settings');
-        if (rawAppSettings) {
-          const parsedSettings = JSON.parse(rawAppSettings);
-          const cleanedSettings = {
-            ...(parsedSettings && typeof parsedSettings === 'object' ? parsedSettings : {}),
-            manualRestDays: {},
-          };
-          delete cleanedSettings.settings_updated_at;
-          delete cleanedSettings.languageExplicitlySet;
-          localStorage.setItem('washek_app_settings', JSON.stringify(cleanedSettings));
-          if (typeof window !== 'undefined') {
-            window.dispatchEvent(new CustomEvent('washek_app_settings_sync', { detail: cleanedSettings }));
-          }
-        }
-      } catch {
-        // ignore settings reset error
-      }
+      authKeysToRemove.forEach((k) => localStorage.removeItem(k));
     } catch {
       // ignore
     }
@@ -598,9 +522,6 @@ export function resetClientAccountState(options = {}) {
     queryClientInstance.clear();
   } catch {
     // ignore
-  }
-  if (!preservePhotos) {
-    clearAllPhotoData().catch(() => {});
   }
   invalidateCurrentUserCache();
 }

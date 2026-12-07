@@ -1102,9 +1102,10 @@ export default function Onboarding() {
   // Step 3 continue condition
   const step3Valid =
     trainingType === 'weights'
-      ? level && weightGoals.length > 0
+      ? level && currentSkills.trim().length >= 2 && weightGoals.length > 0
       : hasSkills
         ? level &&
+          currentSkills.trim().length >= 2 &&
           (!hasWeightGoals ||
             weightGoals.length > 0)
         : weightGoals.length > 0;
@@ -1657,11 +1658,14 @@ export default function Onboarding() {
                               }
                             />
 
-                            <p className="text-xs text-muted-foreground mt-1 pl-1">
-                              {wantsSkills
-                                ? 'What skills & moves can you currently do?'
-                                : 'What exercises & reps can you currently do?'}
-                            </p>
+                            <div className="flex items-center justify-between text-xs text-muted-foreground mt-1 pl-1">
+                              <span>
+                                {wantsSkills
+                                  ? 'What skills & moves can you currently do?'
+                                  : 'What exercises & reps can you currently do?'}
+                              </span>
+                              <span className="text-primary font-semibold">Required</span>
+                            </div>
                           </div>
                         )}
                       </div>
@@ -1795,9 +1799,12 @@ export default function Onboarding() {
                               }
                             />
 
-                            <p className="text-xs text-muted-foreground mt-1 pl-1">
-                              What lifts, exercises, machines, or training experience do you currently have?
-                            </p>
+                            <div className="flex items-center justify-between text-xs text-muted-foreground mt-1 pl-1">
+                              <span>
+                                What lifts, exercises, machines, or training experience do you currently have?
+                              </span>
+                              <span className="text-primary font-semibold">Required</span>
+                            </div>
                           </div>
                         )}
                       </div>
