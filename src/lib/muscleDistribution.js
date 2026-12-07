@@ -6,20 +6,20 @@
  * - Undertrained: < 6 sets/week (sub-effective stimulus)
  * - Maintenance: 6-9 sets/week (tissue preservation)
  * - Optimal Stimulus (MAV): 10-18 sets/week (peak hypertrophy & strength)
- * - High Fatigue / Overreaching: 19-24 sets/week (near upper recovery ceiling)
- * - Overtraining Risk (> MRV): > 24 sets/week (exhaustion, tendonitis & joint risk)
+ * - High Fatigue / Overreaching: 19-23 sets/week (near upper recovery ceiling)
+ * - Overtraining Risk (> MRV): > 23 sets/week (exhaustion, tendonitis & joint risk)
  */
 
 export const MUSCLE_GROUPS = [
-  { id: 'chest', name: 'Chest', region: 'upper', targetMin: 10, targetMax: 18, mrv: 24, anatomicalLabel: 'Pectoralis Major & Minor' },
-  { id: 'back', name: 'Back & Lats', region: 'upper', targetMin: 10, targetMax: 18, mrv: 24, anatomicalLabel: 'Latissimus Dorsi & Rhomboids' },
-  { id: 'shoulders', name: 'Shoulders', region: 'upper', targetMin: 10, targetMax: 18, mrv: 24, anatomicalLabel: 'Anterior, Lateral & Rear Deltoids' },
+  { id: 'chest', name: 'Chest', region: 'upper', targetMin: 10, targetMax: 18, mrv: 23, anatomicalLabel: 'Pectoralis Major & Minor' },
+  { id: 'back', name: 'Back & Lats', region: 'upper', targetMin: 10, targetMax: 18, mrv: 23, anatomicalLabel: 'Latissimus Dorsi & Rhomboids' },
+  { id: 'shoulders', name: 'Shoulders', region: 'upper', targetMin: 10, targetMax: 18, mrv: 23, anatomicalLabel: 'Anterior, Lateral & Rear Deltoids' },
   { id: 'traps', name: 'Trapezius', region: 'upper', targetMin: 6, targetMax: 14, mrv: 20, anatomicalLabel: 'Upper & Mid Trapezius' },
   { id: 'triceps', name: 'Triceps', region: 'upper', targetMin: 8, targetMax: 16, mrv: 22, anatomicalLabel: 'Triceps Brachii (3 Heads)' },
   { id: 'biceps', name: 'Biceps & Forearms', region: 'upper', targetMin: 8, targetMax: 16, mrv: 22, anatomicalLabel: 'Biceps Brachii & Brachioradialis' },
   { id: 'core', name: 'Core & Abs', region: 'core', targetMin: 8, targetMax: 16, mrv: 22, anatomicalLabel: 'Rectus Abdominis & Obliques' },
-  { id: 'quads', name: 'Quadriceps', region: 'lower', targetMin: 10, targetMax: 18, mrv: 24, anatomicalLabel: 'Rectus Femoris & Vastus Medialis' },
-  { id: 'hamstrings_glutes', name: 'Hamstrings & Glutes', region: 'lower', targetMin: 10, targetMax: 18, mrv: 24, anatomicalLabel: 'Gluteus Maximus & Hamstrings' },
+  { id: 'quads', name: 'Quadriceps', region: 'lower', targetMin: 10, targetMax: 18, mrv: 23, anatomicalLabel: 'Rectus Femoris & Vastus Medialis' },
+  { id: 'hamstrings_glutes', name: 'Hamstrings & Glutes', region: 'lower', targetMin: 10, targetMax: 18, mrv: 23, anatomicalLabel: 'Gluteus Maximus & Hamstrings' },
   { id: 'calves', name: 'Calves', region: 'lower', targetMin: 6, targetMax: 14, mrv: 20, anatomicalLabel: 'Gastrocnemius & Soleus' },
 ];
 
@@ -208,7 +208,7 @@ export function getVolumeZone(sets, config) {
   const count = Number(sets) || 0;
   const targetMin = config?.targetMin || 10;
   const targetMax = config?.targetMax || 18;
-  const mrv = config?.mrv || 24;
+  const mrv = Math.min(23, config?.mrv || 23);
 
   if (count === 0) {
     return {
@@ -537,7 +537,7 @@ export function calculateWeeklyMuscleDistribution({
     insights.push({
       type: 'warning',
       title: 'High Fatigue / Overuse Alert',
-      message: `${overtrained.map((m) => m.name).join(', ')} exceed${overtrained.length === 1 ? 's' : ''} Maximum Recoverable Volume (>24 sets). Scale back volume to protect joints.`,
+      message: `${overtrained.map((m) => m.name).join(', ')} exceed${overtrained.length === 1 ? 's' : ''} the hard 23-set weekly cap / Maximum Recoverable Volume. Scale back volume to protect joints.`,
     });
   }
 

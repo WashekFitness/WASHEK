@@ -154,17 +154,48 @@ function detectSkillLadderStage(masteredText, levelRank) {
     muscleUp = Math.max(muscleUp, 2);
   }
 
+  // Back Lever ladder:
+  // 0: skin the cat / german hang prep -> tucked back lever
+  // 1: tuck back lever -> adv tuck / single-leg back lever
+  // 2: straddle back lever -> full back lever
+  // 3: full back lever -> full back lever pulls / supinated BL mastery
+  let backLever = levelRank >= 3 ? 2 : levelRank === 2 ? 1 : 0;
+  if (/full\s*back\s*lever|back\s*lever\s*pull/.test(masteredText)) {
+    backLever = Math.max(backLever, 3);
+  } else if (/straddle\s*back\s*lever/.test(masteredText)) {
+    backLever = Math.max(backLever, 2);
+  } else if (/tuck\s*back\s*lever|skin\s*the\s*cat/.test(masteredText)) {
+    backLever = Math.max(backLever, 1);
+  } else if (/\bback\s*lever\b/.test(masteredText)) {
+    backLever = Math.max(backLever, 2);
+  }
+
+  // L-Sit / V-Sit / Compression ladder:
+  // 0: tucked L-sit -> one-leg / full floor L-sit
+  // 1: L-sit -> high L-sit / V-sit prep
+  // 2: V-sit / manna -> V-sit holds & press transitions
+  let lsit = levelRank >= 3 ? 2 : levelRank >= 1 ? 1 : 0;
+  if (/v[\s-]*sit|manna/.test(masteredText)) {
+    lsit = Math.max(lsit, 2);
+  } else if (/l[\s-]*sit/.test(masteredText)) {
+    lsit = Math.max(lsit, 1);
+  }
+
   // Flag / One-Arm Chin / Rings Cross flags
   const hasHumanFlag = /human\s*flag/.test(masteredText);
   const hasIronCross = /iron\s*cross/.test(masteredText);
+  const hasPistolSquat = /pistol\s*squat/.test(masteredText);
 
   return {
     frontLever,
     planche,
     handstand,
     muscleUp,
+    backLever,
+    lsit,
     hasHumanFlag,
     hasIronCross,
+    hasPistolSquat,
   };
 }
 
@@ -352,11 +383,13 @@ export function parseAthleteSkillAndStrengthCalibration(options = {}) {
 
   // Detect goals requested anywhere in goals/description/currentSkills
   const wantsFrontLever = /front[\s-]*lever/.test(fullContextText);
+  const wantsBackLever = /back[\s-]*lever|skin\s*the\s*cat/.test(fullContextText);
   const wantsPlanche = /planche/.test(fullContextText);
   const wantsHandstand = /handstand|\bhspu\b|press\s*to\s*handstand|90[\s-]*degree/.test(fullContextText);
   const wantsMuscleUp = /muscle[\s-]*up|one[\s-]*arm\s*pull|\boap\b/.test(fullContextText);
   const wantsHumanFlag = /human[\s-]*flag/.test(fullContextText);
   const wantsLsitVsit = /[lv][\s-]*sit|manna/.test(fullContextText);
+  const wantsPistolSquat = /pistol[\s-]*squat/.test(fullContextText);
 
   // Equipment constraints (so weight calibration still honors dumbbell-only / home gym / rings-only)
   const equipText = String(options.equipment || '').toLowerCase();
@@ -376,11 +409,13 @@ export function parseAthleteSkillAndStrengthCalibration(options = {}) {
     masteredText,
     skillStage,
     wantsFrontLever,
+    wantsBackLever,
     wantsPlanche,
     wantsHandstand,
     wantsMuscleUp,
     wantsHumanFlag,
     wantsLsitVsit,
+    wantsPistolSquat,
     hasBarbellAccess,
     dumbbellsOnly,
     hasRings,
@@ -395,9 +430,23 @@ export function parseAthleteSkillAndStrengthCalibration(options = {}) {
 export function selectCalibratedSkillExercise(skillType, calibration, isEveryDay = false) {
   const sets = isEveryDay ? 3 : 4;
   const stage = calibration?.skillStage || {};
+  const levelRank = calibration?.levelRank ?? 1;
+  const baseline = calibration?.liveSnapshot?.baseline || {};
+  const pullMax = Number(baseline.pull_ups) || 0;
+  const pushMax = Number(baseline.push_ups) || 0;
 
   if (skillType === 'frontLever') {
     const s = stage.frontLever ?? 0;
+    if (s === 0 && (levelRank === 0 || (pullMax > 0 && pullMax < 5))) {
+      return {
+        name: 'Scapular Pull-ups & Active Straight-Arm Dead Hangs (Front Lever Prereq)',
+        sets: 3,
+        reps: '8-10 reps / 20s hang',
+        rest_seconds: 75,
+        notes: 'Step 1 prerequisite pathway toward Front Lever: build straight-arm lat depression & grip endurance safely (2-3 RIR).',
+        activation_cue: 'Lock elbows straight and pull shoulder blades down away from ears.',
+      };
+    }
     if (s >= 5) {
       return {
         name: 'Front Lever Touch Holds & Full Front Lever Pull-to-Touch',
@@ -460,6 +509,16 @@ export function selectCalibratedSkillExercise(skillType, calibration, isEveryDay
 
   if (skillType === 'planche') {
     const s = stage.planche ?? 0;
+    if (s === 0 && (levelRank === 0 || (pushMax > 0 && pushMax < 12))) {
+      return {
+        name: 'Planche Protraction Plank Leans & Wrist Prep (Planche Prereq)',
+        sets: 3,
+        reps: '20-30s',
+        rest_seconds: 75,
+        notes: 'Step 1 prerequisite pathway toward Planche: condition wrists, scapular protraction, and hollow core safely (2-3 RIR).',
+        activation_cue: 'Turn fingers slightly outward, lock elbows, and push shoulder blades apart.',
+      };
+    }
     if (s >= 5) {
       return {
         name: 'Full Planche Push-ups / Press to Handstand & Maltese Prep',
@@ -522,6 +581,16 @@ export function selectCalibratedSkillExercise(skillType, calibration, isEveryDay
 
   if (skillType === 'handstand') {
     const s = stage.handstand ?? 0;
+    if (s === 0 && (levelRank === 0 || (pushMax > 0 && pushMax < 10))) {
+      return {
+        name: 'Elevated Pike Holds & Controlled Wall Walks (Handstand Prereq)',
+        sets: 3,
+        reps: '20-30s',
+        rest_seconds: 75,
+        notes: 'Step 1 prerequisite pathway toward Handstand: build overhead shoulder endurance & core alignment safely (2-3 RIR).',
+        activation_cue: 'Push floor away tall through shoulders and lock ribs down.',
+      };
+    }
     if (s >= 5) {
       return {
         name: 'Strict 90-Degree Push-ups & Deficit Freestanding HSPU',
@@ -584,6 +653,16 @@ export function selectCalibratedSkillExercise(skillType, calibration, isEveryDay
 
   if (skillType === 'muscleUp') {
     const s = stage.muscleUp ?? 0;
+    if (s === 0 && (levelRank === 0 || (pullMax > 0 && pullMax < 8))) {
+      return {
+        name: 'Strict Pull-up Foundations / Controlled Negatives (Muscle-Up Prereq)',
+        sets: 3,
+        reps: '5-8',
+        rest_seconds: 90,
+        notes: 'Step 1 prerequisite pathway toward Muscle-Up: earn clean chest-level pulling control before explosive pulls (2 RIR).',
+        activation_cue: 'Initiate every rep by pulling shoulder blades down and chest tall.',
+      };
+    }
     if (s >= 4) {
       return {
         name: 'Heavy Weighted / Strict Ring Muscle-Ups & OAP Archer Pulls',
@@ -624,6 +703,122 @@ export function selectCalibratedSkillExercise(skillType, calibration, isEveryDay
     };
   }
 
+  if (skillType === 'backLever') {
+    const s = stage.backLever ?? 0;
+    if (s === 0 && levelRank === 0) {
+      return {
+        name: 'German Hang Stretch & Active Skin-the-Cat Prep (Back Lever Prereq)',
+        sets: 3,
+        reps: '15-20s / 3 reps',
+        rest_seconds: 90,
+        notes: 'Condition shoulder extension & biceps tendon safely before lever holds (2-3 RIR).',
+        activation_cue: 'Keep elbows soft-locked only as tolerated and depress shoulders.',
+      };
+    }
+    if (s >= 3) {
+      return {
+        name: 'Full Back Lever Holds & Supinated Lever Pulls',
+        sets,
+        reps: '8-12s',
+        rest_seconds: 150,
+        notes: 'Horizontal full back lever strength with strict shoulder & bicep tendon control (1-2 RIR).',
+        activation_cue: 'Squeeze glutes into rigid hollow body line without lower-back sag.',
+      };
+    }
+    if (s === 2) {
+      return {
+        name: 'Straddle Back Lever Holds & Controlled Negatives',
+        sets,
+        reps: '8-12s',
+        rest_seconds: 120,
+        notes: 'Progress straddle back lever alignment cleanly while protecting elbow tendons (1-2 RIR).',
+        activation_cue: 'Protract shoulders slightly and keep chest proud.',
+      };
+    }
+    return {
+      name: 'Tuck / Advanced Tuck Back Lever Holds',
+      sets: isEveryDay ? 3 : 4,
+      reps: '12-18s',
+      rest_seconds: 105,
+      notes: 'Build horizontal shoulder extension & tendon tolerance smoothly (2 RIR).',
+      activation_cue: 'Keep hips level with shoulders and lock elbows carefully.',
+    };
+  }
+
+  if (skillType === 'humanFlag') {
+    if (stage.hasHumanFlag || levelRank >= 2) {
+      return {
+        name: 'Straddle / Tuck Human Flag Holds & Flag Negatives',
+        sets: isEveryDay ? 3 : 4,
+        reps: '6-10s each side',
+        rest_seconds: 150,
+        notes: 'Lateral core & push-pull shoulder lock stability performed fresh (1-2 RIR).',
+        activation_cue: 'Push bottom arm strongly while pulling top shoulder down away from ear.',
+      };
+    }
+    return {
+      name: 'Vertical Flag Pole Holds & Side Plank Compression (Human Flag Prereq)',
+      sets: 3,
+      reps: '12-18s each side',
+      rest_seconds: 90,
+      notes: 'Step 1 prerequisite toward Human Flag: build lateral oblique & bottom-arm push strength (2 RIR).',
+      activation_cue: 'Stack hips vertically and push bottom shoulder away from pole.',
+    };
+  }
+
+  if (skillType === 'lsit') {
+    const s = stage.lsit ?? 0;
+    if (s >= 2) {
+      return {
+        name: 'V-Sit Holds & Pike Compression Pulses',
+        sets: 3,
+        reps: '10-15s',
+        rest_seconds: 90,
+        notes: 'High compression flexibility & triceps depression strength (1-2 RIR).',
+        activation_cue: 'Push hands hard into floor/parallettes and pull thighs toward ribs.',
+      };
+    }
+    if (s === 1) {
+      return {
+        name: 'Full Floor / Parallette L-Sit Holds',
+        sets: 3,
+        reps: '15-25s',
+        rest_seconds: 75,
+        notes: 'Locked-knee hip flexor & scapular depression endurance (2 RIR).',
+        activation_cue: 'Press shoulders down away from ears and point toes.',
+      };
+    }
+    return {
+      name: 'Tucked L-Sit & Seated Pike Compression Holds (L-Sit Prereq)',
+      sets: 3,
+      reps: '15-20s',
+      rest_seconds: 75,
+      notes: 'Step 1 prerequisite toward L-Sit: build scapular depression and active hip compression (2-3 RIR).',
+      activation_cue: 'Lock elbows straight and lift hips clear off floor.',
+    };
+  }
+
+  if (skillType === 'pistolSquat') {
+    if (stage.hasPistolSquat || levelRank >= 2) {
+      return {
+        name: 'Full Tempo Pistol Squats (Single-Leg Balance)',
+        sets: 3,
+        reps: '5-8 each leg',
+        rest_seconds: 120,
+        notes: 'Controlled 3s eccentric single-leg strength & ankle dorsiflexion (1-2 RIR).',
+        activation_cue: 'Grip floor with tripod foot and drive knee cleanly over toes.',
+      };
+    }
+    return {
+      name: 'Box-Assisted / Shrimp Pistol Squat Progressions (Pistol Prereq)',
+      sets: 3,
+      reps: '6-8 each leg',
+      rest_seconds: 90,
+      notes: 'Step 1 prerequisite toward Pistol Squat: single-leg balance & bottom-range stability (2 RIR).',
+      activation_cue: 'Lower slowly onto box/support without collapsing inward.',
+    };
+  }
+
   return null;
 }
 
@@ -644,7 +839,7 @@ export function buildAiCalibrationDirective(options = {}) {
   }
 
   lines.push(
-    `- ZERO-REGRESSION RULE (CRITICAL): NEVER prescribe beginner prerequisites for skills or strength levels the athlete ALREADY possesses. You MUST anchor Week 1 right at or one measurable step above what they already do, progressing toward their stated goals.`
+    `- ZERO-REGRESSION & PREREQUISITE RULE (CRITICAL): NEVER prescribe beginner prerequisites for skills or strength levels the athlete ALREADY possesses — anchor Week 1 right at or one measurable step above what they already do. CONVERSELY, if a stated goal is currently beyond the athlete's ability (${cal.effectiveLevel === 'beginner' ? 'beginner/missing baseline' : 'absent prerequisite strength'}), construct an explicit prerequisite -> intermediate -> target progression pathway rather than assigning unattainable advanced moves on Day 1.`
   );
 
   // Explicit per-skill anti-regression rules so Gemini can never play it "too safe"
@@ -693,9 +888,25 @@ export function buildAiCalibrationDirective(options = {}) {
     );
   }
 
+  if (cal.wantsBackLever) {
+    lines.push(
+      `- BACK LEVER CALIBRATION: Athlete requested Back Lever work (stage ${s.backLever}/3). Match exact readiness (${s.backLever >= 2 ? 'Straddle/Full Back Lever holds' : s.backLever === 1 ? 'Tuck/Adv Tuck Back Lever' : 'German Hang & Skin-the-Cat tendon prep'}) with >=105s rest to protect distal biceps tendons.`
+    );
+  }
+  if (cal.wantsHumanFlag) {
+    lines.push(
+      `- HUMAN FLAG CALIBRATION: Include structured ${s.hasHumanFlag || cal.levelRank >= 2 ? 'Straddle/Tuck Human Flag holds' : 'Vertical Flag Pole & lateral core prerequisites'} on fresh upper/skill slots.`
+    );
+  }
+  if (cal.wantsLsitVsit) {
+    lines.push(
+      `- L-SIT / V-SIT CALIBRATION: Program ${s.lsit >= 2 ? 'V-Sit & Pike Compression' : s.lsit === 1 ? 'Full L-Sit Holds' : 'Tucked L-Sit & Compression Prereqs'} cleanly.`
+    );
+  }
+
   if (cal.effectiveLevel === 'advanced' || cal.effectiveLevel === 'elite') {
     lines.push(
-      `- ${cal.effectiveLevel.toUpperCase()} EXERCISE SELECTION MANDATE: Avoid beginner fillers (no Bench Dips, Incline/Knee Push-ups, Bodyweight-only Deep Squats for strong lifters, or low-skill Machine-only starter circuits unless equipment/injury requires it). Use serious ${cal.effectiveLevel}-caliber exercises, calibrated sets/rep brackets, and 120–180s rests on heavy primary lifts or high-skill holds.`
+      `- ${cal.effectiveLevel.toUpperCase()} EXERCISE SELECTION MANDATE: Avoid beginner fillers (no Bench Dips, Incline/Knee Push-ups, Bodyweight-only Deep Squats for strong lifters, or low-skill Machine-only starter circuits unless equipment/injury requires it). Use serious ${cal.effectiveLevel}-caliber exercises, calibrated sets/rep brackets, and 150–210s rests on heavy primary lifts or high-skill holds.`
     );
   }
 

@@ -36,6 +36,143 @@ import {
   parseAthleteSkillAndStrengthCalibration,
   selectCalibratedSkillExercise,
 } from './athleteCalibration.js';
+import {
+  classifyExercise as classifyHeatmapExercise,
+  MUSCLE_GROUPS,
+} from './muscleDistribution.js';
+
+const MOVEMENT_MODIFIER_WORDS = new Set([
+  'standing',
+  'seated',
+  'lying',
+  'heavy',
+  'strict',
+  'elevated',
+  'feet',
+  'foot',
+  'deficit',
+  'weighted',
+  'bodyweight',
+  'ring',
+  'rings',
+  'cable',
+  'rope',
+  'dumbbell',
+  'barbell',
+  'kettlebell',
+  'band',
+  'assisted',
+  'controlled',
+  'tempo',
+  'paused',
+  'pause',
+  'optional',
+  'full',
+  'rom',
+  'slow',
+  'eccentric',
+  'with',
+  'and',
+  'or',
+  'on',
+  'under',
+  'bar',
+  'table',
+  'floor',
+  'flat',
+  'deep',
+  'neutral',
+  'grip',
+  'wide',
+  'close',
+  'single',
+  'arm',
+  'leg',
+  'external',
+  'rotation',
+]);
+
+function normalizeMovementText(raw = '') {
+  return String(raw || '')
+    .toLowerCase()
+    .replace(/[-/]/g, ' ')
+    .replace(/\bpush\s+ups?\b/g, 'pushup')
+    .replace(/\bpull\s+ups?\b/g, 'pullup')
+    .replace(/\bchin\s+ups?\b/g, 'chinup')
+    .replace(/\braises\b/g, 'raise')
+    .replace(/\bcurls\b/g, 'curl')
+    .replace(/\brows\b/g, 'row')
+    .replace(/\bflyes\b|\bflies\b/g, 'fly')
+    .replace(/\bsquats\b/g, 'squat')
+    .replace(/\blunges\b/g, 'lunge')
+    .replace(/\bholds\b/g, 'hold')
+    .replace(/\bpresses\b/g, 'press')
+    .replace(/\bextensions\b/g, 'extension')
+    .replace(/\bpushdowns\b/g, 'pushdown')
+    .replace(/\bdips\b/g, 'dip')
+    .replace(/\bshrugs\b/g, 'shrug')
+    .replace(/\bbridges\b/g, 'bridge')
+    .replace(/\bthrusts\b/g, 'thrust')
+    .replace(/\bdeadlifts\b/g, 'deadlift')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function extractMovementEssence(raw = '') {
+  const noParens = String(raw || '').replace(/\([^)]*\)/g, ' ');
+  return normalizeMovementText(noParens)
+    .split(' ')
+    .filter((w) => w && !MOVEMENT_MODIFIER_WORDS.has(w))
+    .join(' ');
+}
+
+const MOVEMENT_PATTERN_TAGS = [
+  ['lateral_raise', /\blateral\s+raise\b/],
+  ['incline_press', /\bincline\b.*\bpress\b/],
+  ['pike_pushup', /\bpike\b.*\bpushup\b/],
+  ['inverted_row', /\binverted\b.*\b(?:row|pullup)\b/],
+  ['rear_delt_fly', /\brear\s+delt\s+fly\b|\breverse\s+pec\s+deck\b/],
+  ['face_pull', /\bface\s+pull\b/],
+  ['band_pull_apart', /\bband\s+pull\s*apart\b/],
+  ['pullover', /\bpullover\b/],
+  ['farmer_carry', /\bfarmer\b.*\bcarry\b|\bsuitcase\b.*\bcarry\b/],
+  ['pallof', /\bpallof\b/],
+  ['chest_fly', /\b(?:chest|pectoral|pec)\s+fly\b|\bpec\s+deck\b/],
+  ['overhead_triceps_ext', /\boverhead\b.*\btriceps?\s+extension\b/],
+  ['cross_body_triceps_ext', /\bcross\s+body\b.*\btriceps?\b/],
+  ['triceps_pushdown', /\btriceps?\b.*\bpushdown\b/],
+  ['bicep_curl', /\bbicep\s+curl\b|\bpelican\s+curl\b/],
+  ['hammer_curl', /\bhammer\s+curl\b/],
+  ['toes_to_bar', /\btoes\s+to\s+bar\b/],
+  ['hanging_leg_raise', /\bhanging\b.*\bleg\s+raise\b|\bhanging\s+knee\b/],
+  ['ab_wheel', /\bab\s+wheel\b/],
+  ['hollow_body', /\bhollow\s+body\b/],
+  ['dead_bug', /\bdead\s+bug\b/],
+  ['dragon_flag', /\bdragon\s+flag\b/],
+  ['standing_calf_raise', /\b(?:standing|single[\s-]?leg)\s+calf\s+raise\b/],
+  ['soleus_calf_raise', /\bsoleus\b.*\bcalf\s+raise\b|\bseated.*calf\s+raise\b/],
+  ['tibialis', /\btibialis\b/],
+  ['copenhagen', /\bcopenhagen\b/],
+  ['step_up', /\bstep\s*up\b/],
+  ['bulgarian_split_squat', /\bbulgarian\s+split\s+squat\b/],
+  ['nordic_curl', /\bnordic\b.*\bcurl\b/],
+  ['rdl', /\bromanian\s+deadlift\b|\brdl\b/],
+  ['glute_bridge', /\bglute\s+bridge\b|\bhip\s+thrust\b/],
+  ['walking_lunge', /\bwalking\s+lunge\b/],
+  ['scapular_pull', /\bscapular\s+(?:pullup|shrug)\b/],
+  ['dead_hang', /\bdead\s+hang\b/],
+  ['zone_2', /\bzone\s*2\b/],
+];
+
+function getMovementTags(raw = '') {
+  const normalized = normalizeMovementText(raw);
+  const tags = [];
+  for (const [tag, regex] of MOVEMENT_PATTERN_TAGS) {
+    if (regex.test(normalized)) tags.push(tag);
+  }
+  return tags;
+}
 
 function parseRepRange(repStr) {
   const str = String(repStr || '').trim();
@@ -124,7 +261,7 @@ export function progressRepsForPhase(baseReps, phase, overload = 'baseline') {
       return overload === 'phase2_peak' ? `${parsed.min + 10}s` : `${parsed.min + 5}s`;
     }
     if (phase === 3) {
-      return overload === 'taper_pr' ? `Max Hold` : `${parsed.min + 15}s`;
+      return overload === 'taper_pr' ? `${Math.min(60, parsed.min + 10)}s (Benchmark)` : `${parsed.min + 15}s`;
     }
     return `${parsed.min}s`;
   }
@@ -138,7 +275,9 @@ export function progressRepsForPhase(baseReps, phase, overload = 'baseline') {
     }
     if (phase === 3) {
       if (overload === 'taper_pr') {
-        return 'PR Test / Max Reps';
+        const bMin = Math.max(3, parsed.min - 2);
+        const bMax = Math.max(bMin + 2, parsed.max - 2);
+        return `${formatRepRange(bMin, bMax)} (Benchmark)`;
       }
       const newMin = Math.max(3, parsed.min - 4);
       const newMax = Math.max(newMin + 2, parsed.max - 4);
@@ -150,7 +289,7 @@ export function progressRepsForPhase(baseReps, phase, overload = 'baseline') {
   // Single number reps (e.g. 8 reps -> 6-8 in phase 2 -> 3-5 in phase 3)
   if (phase === 2) return `${Math.max(4, parsed.min - 1)}`;
   if (phase === 3) {
-    if (overload === 'taper_pr') return 'PR Test / Max';
+    if (overload === 'taper_pr') return `${Math.max(3, parsed.min - 2)} (Benchmark)`;
     return `${Math.max(3, parsed.min - 2)}`;
   }
   return `${parsed.min}`;
@@ -169,8 +308,8 @@ export const PHASE_METADATA = [
   },
   {
     mesoIndex: 2,
-    name: 'Peak Mastery & PRs',
-    focus: 'Maximal motor unit recruitment, peak performance expression, and benchmark PR testing.',
+    name: 'Peak, Assessment & Consolidation',
+    focus: 'Refine goal-specific strength/skill performance, consolidate gains, and assess progress safely at 1-2 RIR.',
   },
 ];
 
@@ -271,9 +410,9 @@ export const WEEK_CONFIGS = [
     phase: 3,
     weekType: 'Peak',
     overload: 'phase3_overload',
-    predicted_focus: 'Neural Overload: Heavy compound strength with full 90-120s recovery intervals.',
-    target_rir: '0-1 RIR',
-    volume_delta: 'Maximal compound load',
+    predicted_focus: 'Neural Overload: Heavy compound strength & crisp skill quality with full 90-180s recovery intervals.',
+    target_rir: '1 RIR (Controlled Peak)',
+    volume_delta: 'High compound tension',
   },
   {
     weekNumber: 11,
@@ -281,8 +420,8 @@ export const WEEK_CONFIGS = [
     phase: 3,
     weekType: 'Peak',
     overload: 'phase3_climax',
-    predicted_focus: 'Cycle Climax: Final high-intensity overload session testing near-maximal capacity.',
-    target_rir: '0-1 RIR',
+    predicted_focus: 'Cycle Peak: Express accumulated adaptations cleanly without reckless failure grinding.',
+    target_rir: '1 RIR (Controlled Peak)',
     volume_delta: 'Peak capacity',
   },
   {
@@ -291,9 +430,9 @@ export const WEEK_CONFIGS = [
     phase: 3,
     weekType: 'Taper',
     overload: 'taper_pr',
-    predicted_focus: 'Taper & PR Testing: Low volume taper and official benchmark personal record (PR) testing.',
-    target_rir: 'Max Effort / PR Test',
-    volume_delta: 'Low volume (PR test)',
+    predicted_focus: 'Taper, Assessment & Consolidation: Reduced volume to clear fatigue and evaluate measurable progress safely (1-2 RIR).',
+    target_rir: '1-2 RIR (Benchmark Assessment)',
+    volume_delta: 'Taper (-35% volume)',
   },
 ];
 
@@ -311,13 +450,24 @@ function calculateExerciseProgression({
   isEveryDay = false,
   isRecoveryDay = false,
   sessionMinutes = null,
+  level = 'intermediate',
+  age = null,
+  highFatigue = false,
 }) {
   const baseSets = Math.max(1, Number(exercise.sets) || 3);
   const baseReps = String(exercise.reps || '10');
   const baseRest = Math.max(30, Number(exercise.rest_seconds) || 60);
   const isCompound = exIndex < 2;
+  const isSecondary = exIndex >= 2 && exIndex < 4;
 
   const { overload, phase, target_rir, volume_delta } = weekConfig;
+
+  const normLevel = String(level || 'intermediate').trim().toLowerCase();
+  const isBeginner = normLevel === 'beginner';
+  const ageNum = Number(age);
+  const isMasters45 = Number.isFinite(ageNum) && ageNum >= 45;
+  const isMasters55 = Number.isFinite(ageNum) && ageNum >= 55;
+  const isEffectiveHighFatigue = Boolean(highFatigue) || trajectory === 'recovering';
 
   let targetSets = baseSets;
   let targetReps = baseReps;
@@ -329,6 +479,7 @@ function calculateExerciseProgression({
   const isCalisthenics = trainingType === 'calisthenics' || trainingType === 'weighted_calisthenics';
   const isWeights = trainingType === 'weights';
   const isTimedAerobicBlock = /\bmin(?:utes?)?\b/i.test(baseReps);
+  const preventSetJump = isEveryDay || isBeginner || isMasters55 || isEffectiveHighFatigue;
 
   if (isTimedAerobicBlock) {
     const isDeloadOrTaper = overload === 'recovery' || overload === 'taper_pr';
@@ -349,7 +500,7 @@ function calculateExerciseProgression({
       overload === 'baseline' || isDeloadWeek
         ? baseReps
         : bumpRepString(baseReps, phase >= 2 ? 1 : 0, 5);
-    targetRest = Math.min(90, baseRest);
+    targetRest = Math.min(90, Math.max(45, baseRest));
     effectiveTargetRir = isDeloadWeek ? '3-4 RIR (Recovery)' : '2-3 RIR (Fatigue-Managed)';
     predictedProgress = isDeloadWeek
       ? 'Active deload & joint mobility: flush fatigue and restore connective tissue (3-4 RIR)'
@@ -368,20 +519,20 @@ function calculateExerciseProgression({
         break;
 
       case 'volume':
-        targetSets = isCompound && !isEveryDay ? baseSets + 1 : baseSets;
-        targetReps = isCompound && !isEveryDay ? baseReps : bumpRepString(baseReps, 1, 5);
+        targetSets = isCompound && !preventSetJump ? baseSets + 1 : baseSets;
+        targetReps = isCompound && !preventSetJump ? baseReps : bumpRepString(baseReps, 1, 5);
         targetRest = baseRest;
         predictedProgress =
-          isCompound && !isEveryDay
+          isCompound && !preventSetJump
             ? 'Projected +1 set volume (+25% work capacity, 1-2 RIR)'
             : 'Projected +1 rep progressive overload (fatigue-managed volume)';
-        periodizationNote = isEveryDay
-          ? 'Daily fatigue-managed accumulation: +1 rep progression while capping sets to protect recovery.'
+        periodizationNote = preventSetJump
+          ? 'Fatigue-managed accumulation: +1 rep progression while capping sets to protect recovery.'
           : 'Volume accumulation: +1 set on primary lifts, +1 rep on accessories (1-2 RIR).';
         break;
 
       case 'intensity':
-        targetSets = isCompound && !isEveryDay ? baseSets + 1 : baseSets;
+        targetSets = isCompound && !preventSetJump ? baseSets + 1 : baseSets;
         targetReps = bumpRepString(baseReps, isCompound ? 1 : 2, isCompound ? 5 : 10);
         targetRest = baseRest + 15;
         predictedProgress = isWeights
@@ -391,7 +542,7 @@ function calculateExerciseProgression({
         break;
 
       case 'recovery':
-        targetSets = Math.max(2, baseSets - 1);
+        targetSets = Math.max(isCompound ? 2 : 1, baseSets - 1);
         targetReps = baseReps;
         targetRest = baseRest;
         predictedProgress = 'Deload target: -40% volume to supercompensate for next phase';
@@ -411,7 +562,7 @@ function calculateExerciseProgression({
         break;
 
       case 'phase2_volume':
-        targetSets = isCompound && !isEveryDay ? baseSets + 1 : baseSets;
+        targetSets = isCompound && !preventSetJump ? baseSets + 1 : baseSets;
         targetReps = isCompound
           ? progressRepsForPhase(baseReps, 2, overload)
           : bumpRepString(progressRepsForPhase(baseReps, 2, overload), 1, 5);
@@ -421,17 +572,17 @@ function calculateExerciseProgression({
         break;
 
       case 'phase2_peak':
-        targetSets = isCompound && !isEveryDay ? baseSets + 1 : baseSets;
+        targetSets = isCompound && !preventSetJump ? baseSets + 1 : baseSets;
         targetReps = bumpRepString(progressRepsForPhase(baseReps, 2, overload), 1, 5);
         targetRest = baseRest + 30;
-        if (isHighFrequency) {
-          effectiveTargetRir = '1-2 RIR (CNS-Managed)';
+        if (isHighFrequency || isBeginner || isMasters45) {
+          effectiveTargetRir = isBeginner || isMasters55 ? '2 RIR (Protective)' : '1-2 RIR (CNS-Managed)';
         }
-        predictedProgress = isHighFrequency
-          ? 'Phase 2 peak intensity: heavier loading with 1-2 RIR to preserve daily recovery'
+        predictedProgress = isHighFrequency || isBeginner || isMasters45
+          ? 'Phase 2 peak intensity: controlled progressive load with 1-2 RIR to preserve recovery'
           : 'Phase 2 peak intensity: +1 rep at heavier Phase 2 loading (1 RIR)';
-        periodizationNote = isHighFrequency
-          ? 'Phase 2 peak (high-frequency): crisp heavy reps stopping 1-2 reps short of failure.'
+        periodizationNote = isHighFrequency || isBeginner || isMasters45
+          ? 'Phase 2 peak (recovery-protected): crisp reps stopping 1-2 reps short of failure.'
           : 'Phase 2 peak: maximum controlled loading pushing upper rep threshold.';
         break;
 
@@ -450,35 +601,35 @@ function calculateExerciseProgression({
         break;
 
       case 'phase3_overload':
-        targetSets = isCompound && !isEveryDay ? baseSets + 1 : baseSets;
+        targetSets = isCompound && !preventSetJump ? baseSets + 1 : baseSets;
         targetReps = isCompound
           ? progressRepsForPhase(baseReps, 3, overload)
           : bumpRepString(progressRepsForPhase(baseReps, 3, overload), 1, 5);
         targetRest = baseRest + 30;
-        if (isHighFrequency) {
-          effectiveTargetRir = '1-2 RIR (CNS-Managed)';
+        if (isHighFrequency || isBeginner || isMasters45) {
+          effectiveTargetRir = isBeginner || isMasters55 ? '2 RIR (Protective)' : '1-2 RIR (CNS-Managed)';
         }
         predictedProgress = 'Projected top-end strength capacity with controlled neural fatigue';
-        periodizationNote = 'Peak capacity: heavy compound work with full 120-180s recovery between sets.';
+        periodizationNote = 'Peak capacity: heavy compound work with full 120-210s recovery between sets.';
         break;
 
       case 'phase3_climax':
         targetSets = baseSets;
         targetReps = bumpRepString(progressRepsForPhase(baseReps, 3, overload), 1, 5);
         targetRest = baseRest + 45;
-        if (isHighFrequency) {
-          effectiveTargetRir = '1-2 RIR (CNS-Managed)';
+        if (isHighFrequency || isBeginner || isMasters45) {
+          effectiveTargetRir = isBeginner || isMasters55 ? '2 RIR (Protective)' : '1-2 RIR (CNS-Managed)';
         }
         predictedProgress = 'Cycle climax: Near-maximal threshold (+1 rep peak expression) before taper';
         periodizationNote = 'Cycle climax: express accumulated adaptations across all key movements with fatigue managed.';
         break;
 
       case 'taper_pr':
-        targetSets = Math.max(2, baseSets - 1);
+        targetSets = Math.max(isCompound ? 2 : 1, baseSets - 1);
         targetReps = progressRepsForPhase(baseReps, 3, overload);
         targetRest = baseRest + 30;
-        predictedProgress = 'Benchmark PR testing: Establish all-time personal records!';
-        periodizationNote = 'Taper & test: lower volume, test benchmark personal records, and celebrate gains!';
+        predictedProgress = 'Controlled benchmark assessment: demonstrate measurable progress at 1-2 RIR with clean form';
+        periodizationNote = 'Taper & safe assessment: lower volume clears fatigue while submaximal benchmark sets confirm 12-week progress (stop 1-2 reps short of failure).';
         break;
 
       default:
@@ -486,32 +637,58 @@ function calculateExerciseProgression({
     }
 
     const numericSess = Number(sessionMinutes);
-    const isMicroExpress = Number.isFinite(numericSess) && numericSess > 0 && numericSess <= 25;
-    const isExpress = Number.isFinite(numericSess) && numericSess > 0 && numericSess <= 35;
-    const hasLongSession = numericSess >= 105;
-    const hasExtendedSession = numericSess >= 70;
+    const hasExplicitSess = Number.isFinite(numericSess) && numericSess > 0;
+    const effectiveSess = hasExplicitSess ? numericSess : 60;
+    const isMicroExpress = hasExplicitSess && effectiveSess <= 25;
+    const isExpress = hasExplicitSess && effectiveSess <= 35;
+    const volumeSpec = computeSessionVolumeTarget({
+      sessionMinutes: effectiveSess,
+      level: normLevel,
+      age: ageNum,
+      scheduleFatigue: { isEveryDay, isHighFrequency },
+      highFatigue: isEffectiveHighFatigue,
+    });
 
     if (isMicroExpress) {
       targetSets = Math.min(3, targetSets);
       targetRest = Math.min(75, targetRest);
       periodizationNote = `${periodizationNote} Keep crisp 60–75s rests or pair as antagonist supersets to finish inside 20 minutes.`;
     } else if (isExpress) {
-      targetSets = Math.min(isCompound ? 4 : 3, targetSets);
+      targetSets = Math.min(isCompound ? 3 : 3, targetSets);
       targetRest = Math.min(90, targetRest);
+    } else {
+      // Scale adequate rest intervals upward with longer sessions to optimize ATP/CNS recovery and reduce junk volume
+      const minAdequateRest = isCompound
+        ? volumeSpec.compoundRestSeconds
+        : isSecondary
+          ? volumeSpec.secondaryRestSeconds
+          : volumeSpec.accessoryRestSeconds;
+      const maxRestCeiling = effectiveSess >= 105 ? 240 : 180;
+      targetRest = Math.min(maxRestCeiling, Math.max(targetRest, minAdequateRest));
+
+      const roleCap = isCompound
+        ? volumeSpec.compoundSets
+        : isSecondary
+          ? volumeSpec.secondarySets
+          : volumeSpec.accessorySets;
+      const freqCap = isEveryDay
+        ? isCompound ? (effectiveSess >= 105 ? 4 : 3) : 3
+        : isHighFrequency
+          ? isCompound ? 4 : 3
+          : isCompound ? 4 : 3;
+      const finalSetCap = overload === 'recovery' || overload === 'taper_pr'
+        ? Math.max(2, roleCap - 1)
+        : Math.min(roleCap, freqCap);
+      targetSets = Math.min(finalSetCap, targetSets);
     }
 
-    if (isEveryDay) {
-      const everyDayCap = isCompound ? (hasLongSession ? 4 : 3) : 3;
-      targetSets = Math.min(everyDayCap, targetSets);
-    } else if (isHighFrequency) {
-      const cap = isCompound
-        ? (hasLongSession ? 4 : 4)
-        : 3;
-      targetSets = Math.min(cap, targetSets);
-    } else {
-      const standardCap = isCompound ? (hasLongSession ? 5 : 4) : (hasExtendedSession ? 4 : 3);
-      targetSets = Math.min(standardCap, targetSets);
-      targetRest = Math.min(180, targetRest);
+    if (isBeginner && overload !== 'recovery') {
+      effectiveTargetRir = phase === 1 && overload === 'baseline' ? '2-3 RIR' : '2 RIR (Foundation)';
+    } else if (isMasters55 && overload !== 'recovery') {
+      effectiveTargetRir = '2 RIR (Joint-Protected)';
+    } else if (isEffectiveHighFatigue && overload !== 'recovery') {
+      targetSets = Math.max(2, targetSets - (isCompound ? 0 : 1));
+      effectiveTargetRir = '2-3 RIR (Fatigue-Regulated)';
     }
   }
 
@@ -552,7 +729,7 @@ function calculateExerciseProgression({
 function isLowCnsDayMeta(day = {}) {
   return Boolean(
     day?.fatigue_tier === 'low_cns' ||
-      /active\s+recovery|joint\s+(?:care|restoration|conditioning)|mobility\s*&\s*(?:core|technique)/i.test(
+      /active\s+recovery|joint\s+(?:care|restoration|conditioning)|mobility\s*&\s*(?:core|technique)|balance\s*(?:day|&\s*handstand|&\s*core)/i.test(
         `${day?.day_name || ''} ${day?.workout_type || ''}`
       )
   );
@@ -570,9 +747,16 @@ export function buildSingleWeekMicrocycle(baseWeek1, config, options = {}) {
   const trainingType = options.trainingType || 'calisthenics';
   const trajectory = options.trajectory || 'steady';
   const wantsSkills = hasLearnSkillsGoal({ trainingType, ...options });
+  const level = options.level || options.fitnessLevel || 'intermediate';
+  const age = options.age ?? null;
+  const highFatigue = Boolean(options.highFatigue);
   const resolvedDays = resolveWorkoutDays({ ...options, existingDays: baseWeek1.days });
   const prefs = parseOnboardingPreferences(options);
-  const scheduleFatigue = analyzeScheduleFatigue(resolvedDays, prefs.sessionMinutes);
+  const scheduleFatigue = analyzeScheduleFatigue(resolvedDays, prefs.sessionMinutes, {
+    level,
+    age,
+    highFatigue,
+  });
   const frequencyFocusTag = scheduleFatigue.isEveryDay
     ? ' · Daily Fatigue-Managed (Alternating CNS & Active Recovery)'
     : scheduleFatigue.isHighFrequency
@@ -598,6 +782,9 @@ export function buildSingleWeekMicrocycle(baseWeek1, config, options = {}) {
             isEveryDay: scheduleFatigue.isEveryDay,
             isRecoveryDay,
             sessionMinutes: prefs.sessionMinutes,
+            level,
+            age,
+            highFatigue,
           })
         ),
       };
@@ -665,6 +852,9 @@ export function buildSingleWeekMicrocycle(baseWeek1, config, options = {}) {
         isEveryDay: scheduleFatigue.isEveryDay,
         isRecoveryDay,
         sessionMinutes: prefs.sessionMinutes,
+        level,
+        age,
+        highFatigue,
       })
     );
 
@@ -1061,7 +1251,7 @@ function buildLowCnsRecoveryDay({
 
   const variant2Exercises = [
     {
-      name: wantsSkills ? 'Low-Fatigue Skill Alignment & Wrist Prep' : 'Band / Light Shoulder Dislocates & Scapular Slides',
+      name: wantsSkills ? 'Low-Fatigue Skill Alignment & Wrist Prep' : 'Light Arm Circles & Thoracic Scapular Wall Slides',
       sets: 3,
       reps: '12',
       rest_seconds: 45,
@@ -1252,14 +1442,17 @@ function buildDurationAccessoryPool({
     if (item && item.name) prioritized.push(item);
   };
 
-  // Focus-area priority boosters (if user flagged lagging muscles)
+  const specialGoals = prefs.specialGoals || {};
+  const longRestBoost = targetMinutes >= 135 ? 30 : targetMinutes >= 85 ? 15 : 0;
+
+  // Focus-area & specialty goal priority boosters (every stated goal/focus gets concrete exercise representation)
   if ((category === 'push' || category === 'upper' || category === 'full_body') && focusAreas.chest) {
     if (allowWeights && !eq.bodyweightOnly) {
       pushItem({
         name: eq.noCablesOrMachines ? 'Incline Dumbbell Fly' : 'Low-to-High Cable Chest Fly',
         sets: 3,
         reps: '12-15',
-        rest_seconds: 60,
+        rest_seconds: 60 + longRestBoost,
         notes: 'High-SFR upper-chest isolation keeping shoulders packed (1-2 RIR).',
         activation_cue: 'Sweep elbows inward rather than clapping weights.',
       });
@@ -1268,7 +1461,7 @@ function buildDurationAccessoryPool({
         name: isAdvanced ? 'Ring Chest Flyes (or Deep Deficit Push-ups)' : 'Deficit Push-ups with 2s Chest Pause',
         sets: 3,
         reps: isAdvanced ? '8-12' : '10-12',
-        rest_seconds: 75,
+        rest_seconds: 75 + longRestBoost,
         notes: 'Deep pectoral stretch under strict scapular control (1-2 RIR).',
         activation_cue: 'Squeeze pectorals hard before locking elbows.',
       });
@@ -1281,7 +1474,7 @@ function buildDurationAccessoryPool({
         name: 'Single-Arm Iliac Cable Lat Pulldown',
         sets: 3,
         reps: '10-12 each arm',
-        rest_seconds: 60,
+        rest_seconds: 60 + longRestBoost,
         notes: 'Deep unilateral lat stretch with zero lower-back fatigue (1-2 RIR).',
         activation_cue: 'Drive elbow straight down toward hip pocket.',
       });
@@ -1290,11 +1483,78 @@ function buildDurationAccessoryPool({
         name: isAdvanced ? 'Single-Arm Ring Row (Anti-Rotation)' : 'Wide-Grip Inverted Bodyweight Rows',
         sets: 3,
         reps: isAdvanced ? '8-10 each side' : '10-12',
-        rest_seconds: 75,
+        rest_seconds: 75 + longRestBoost,
         notes: 'Upper-back width and unilateral balance without spinal strain.',
         activation_cue: 'Retract shoulder blade before bending elbow.',
       });
     }
+  }
+
+  if ((category === 'push' || category === 'upper' || category === 'full_body') && focusAreas.shoulders) {
+    pushItem({
+      name: allowWeights && !eq.bodyweightOnly ? 'Standing Dumbbell Lateral Raises' : 'Elevated Pike Push-ups (Slow Tempo)',
+      sets: 3,
+      reps: allowWeights && !eq.bodyweightOnly ? '12-15' : '8-10',
+      rest_seconds: 75 + longRestBoost,
+      notes: 'Targeted shoulder cap development with strict scapular control (1-2 RIR).',
+      activation_cue: 'Lead with elbows and keep traps relaxed.',
+    });
+  }
+
+  if ((category === 'push' || category === 'pull' || category === 'upper' || category === 'full_body') && focusAreas.arms) {
+    pushItem({
+      name: allowWeights && !eq.bodyweightOnly ? 'Standing Incline Dumbbell Bicep Curl' : 'Bodyweight Ring / Bar Bicep Curls',
+      sets: 3,
+      reps: '10-12',
+      rest_seconds: 60 + longRestBoost,
+      notes: 'Targeted arm hypertrophy with full stretch and 3s eccentric (1-2 RIR).',
+      activation_cue: 'Keep upper arms pinned steady without swinging.',
+    });
+    pushItem({
+      name: allowWeights && !eq.bodyweightOnly
+        ? eq.noCablesOrMachines ? 'Overhead Dumbbell Triceps Extension' : 'Overhead Cable Rope Triceps Extension'
+        : 'Bodyweight Ring / Bar Triceps Extensions',
+      sets: 3,
+      reps: '10-12',
+      rest_seconds: 60 + longRestBoost,
+      notes: 'Long-head triceps focus balancing upper-arm growth.',
+      activation_cue: 'Keep elbows tucked cleanly.',
+    });
+  }
+
+  if (specialGoals.wantsBalance && category !== 'legs') {
+    pushItem({
+      name: wantsSkills || !isWeights
+        ? 'Chest-to-Wall Handstand Alignment & Wrist Balance Holds'
+        : 'Single-Leg Balance & Pallof Stability Holds',
+      sets: 3,
+      reps: '25-30s',
+      rest_seconds: 75,
+      notes: 'Dedicated proprioceptive balance and alignment skill work (2-3 RIR).',
+      activation_cue: 'Grip floor with fingertips/tripod foot and stack joints vertically.',
+    });
+  }
+
+  if (specialGoals.wantsMobilityFlexibility) {
+    pushItem({
+      name: 'World\'s Greatest Stretch & Hip/Thoracic 90-90 Flow',
+      sets: 2,
+      reps: '8 each side',
+      rest_seconds: 45,
+      notes: 'Improves active hip, hamstring, and thoracic flexibility with zero fatigue cost.',
+      activation_cue: 'Move smoothly into end range with calm nasal breathing.',
+    });
+  }
+
+  if (focusAreas.core || specialGoals.wantsCoreEverySession) {
+    pushItem({
+      name: isAdvanced && !eq.noPullupBar ? 'Strict Hanging Toes-to-Bar' : 'Hollow Body Hold',
+      sets: 3,
+      reps: isAdvanced && !eq.noPullupBar ? '8-12' : '30-40s',
+      rest_seconds: 60,
+      notes: 'Dedicated progressive core compression & anti-extension control.',
+      activation_cue: 'Tuck ribs toward pelvis and keep lower back braced.',
+    });
   }
 
   if (category === 'push') {
@@ -1693,7 +1953,7 @@ function buildDurationAccessoryPool({
       });
     }
     pushItem({
-      name: allowWeights && !eq.noCablesOrMachines && !eq.bodyweightOnly ? 'Rope Face Pulls with External Rotation' : 'Band / Light Shoulder Dislocates & Scapular Slides',
+      name: allowWeights && !eq.noCablesOrMachines && !eq.bodyweightOnly ? 'Rope Face Pulls with External Rotation' : 'Light Arm Circles & Thoracic Scapular Wall Slides',
       sets: 3,
       reps: '12-15',
       rest_seconds: 45,
@@ -1746,20 +2006,28 @@ function buildDurationAccessoryPool({
     // 'upper' or 'full_body'
     if (allowWeights && !eq.bodyweightOnly) {
       pushItem({
-        name: 'Incline Dumbbell Bench Press',
+        name: eq.noBench ? 'Neutral-Grip Dumbbell Floor Press' : 'Incline Dumbbell Bench Press',
         sets: 4,
         reps: isAdvanced ? '6-10' : '8-12',
         rest_seconds: 90,
         notes: 'Balanced upper-chest & shoulder overload (1-2 RIR).',
-        activation_cue: 'Set bench 30 degrees and retract shoulder blades.',
+        activation_cue: eq.noBench ? 'Keep elbows at 45 degrees and scapulae pinned.' : 'Set bench 30 degrees and retract shoulder blades.',
       });
       pushItem({
-        name: 'Chest-Supported Dumbbell Row',
+        name: eq.noBench ? 'Single-Arm Supported Dumbbell Row' : 'Chest-Supported Dumbbell Row',
         sets: 4,
         reps: '8-12',
         rest_seconds: 90,
         notes: 'High-SFR upper-back hypertrophy without lumbar fatigue.',
         activation_cue: 'Pinch shoulder blades together at top.',
+      });
+      pushItem({
+        name: 'Standing Dumbbell Overhead Press',
+        sets: 3,
+        reps: '8-10',
+        rest_seconds: 90,
+        notes: 'Strict vertical pressing strength with braced core (1-2 RIR).',
+        activation_cue: 'Squeeze glutes and lock ribs down.',
       });
       pushItem({
         name: 'Standing Dumbbell Lateral Raises',
@@ -1770,7 +2038,7 @@ function buildDurationAccessoryPool({
         activation_cue: 'Lead with elbows and depress traps.',
       });
       pushItem({
-        name: eq.noCablesOrMachines ? 'Chest-Supported Dumbbell Rear Delt Fly' : 'Rope Face Pulls with External Rotation',
+        name: eq.noCablesOrMachines ? 'Dumbbell Prone Rear Delt Fly' : 'Rope Face Pulls with External Rotation',
         sets: 3,
         reps: '15',
         rest_seconds: 60,
@@ -1778,7 +2046,7 @@ function buildDurationAccessoryPool({
         activation_cue: 'Lead smoothly with thumbs back.',
       });
       pushItem({
-        name: 'Standing Incline Dumbbell Bicep Curl',
+        name: eq.noBench ? 'Standing Dumbbell Bicep Curls' : 'Standing Incline Dumbbell Bicep Curl',
         sets: 3,
         reps: '10-12',
         rest_seconds: 60,
@@ -1950,11 +2218,17 @@ export function calibrateMicrocycleToSessionDuration(microcycle, options = {}) {
   const prefs = parseOnboardingPreferences(options);
   const calibration = parseAthleteSkillAndStrengthCalibration(options);
   const resolvedDays = resolveWorkoutDays({ ...options, existingDays: microcycle.days });
-  const scheduleFatigue = analyzeScheduleFatigue(resolvedDays, prefs.sessionMinutes);
+  const scheduleFatigue = analyzeScheduleFatigue(resolvedDays, prefs.sessionMinutes, {
+    level: calibration.effectiveLevel,
+    age: options.age,
+    highFatigue: options.highFatigue,
+  });
   const volumeTarget = computeSessionVolumeTarget({
     sessionMinutes: prefs.sessionMinutes,
     level: calibration.effectiveLevel,
+    age: options.age,
     scheduleFatigue,
+    highFatigue: options.highFatigue,
   });
 
   const trainingType = options.trainingType || 'calisthenics';
@@ -1967,14 +2241,32 @@ export function calibrateMicrocycleToSessionDuration(microcycle, options = {}) {
   ]
     .join(' ')
     .toLowerCase();
-  const isFatLossOrEndurance = /lose_weight|improve_endurance|endurance|fat\s*loss|cut|lean/.test(
-    goalsText
-  );
+  const isFatLossOrEndurance =
+    !exclusions.noCardio &&
+    /lose_weight|improve_endurance|endurance|fat\s*loss|cut|lean/.test(goalsText);
 
   const preSanitized = sanitizeMicrocycleExclusions(microcycle, {
     ...options,
     skipDayRenaming: true,
   });
+
+  const maxRestCeiling = volumeTarget.targetMinutes >= 105 ? 240 : 180;
+  const weeklyUsedNames = new Set();
+  const weeklyUsedEssences = new Set();
+  const weeklyUsedTags = new Set();
+
+  const registerWeeklyExercise = (rawName = '') => {
+    const norm = String(rawName || '').trim().toLowerCase();
+    if (!norm) return;
+    if (!/\bzone\s*2\b|brisk\s*walk|stationary\s*bike|conditioning\s*finisher/.test(norm)) {
+      weeklyUsedNames.add(norm);
+      const ess = extractMovementEssence(rawName);
+      if (ess) weeklyUsedEssences.add(ess);
+      for (const tag of getMovementTags(rawName)) {
+        if (tag !== 'zone_2') weeklyUsedTags.add(tag);
+      }
+    }
+  };
 
   const calibratedDays = preSanitized.days.map((day) => {
     const isRest =
@@ -2005,7 +2297,7 @@ export function calibrateMicrocycleToSessionDuration(microcycle, options = {}) {
       if (!isRecovery) {
         exercises = exercises.map((ex, idx) => ({
           ...ex,
-          sets: Math.min(idx === 0 ? 4 : 3, Math.max(2, Number(ex.sets) || 3)),
+          sets: Math.min(idx === 0 ? 3 : 3, Math.max(2, Number(ex.sets) || 3)),
           rest_seconds: Math.min(idx < 2 ? 90 : 60, Math.max(45, Number(ex.rest_seconds) || 60)),
         }));
       }
@@ -2013,8 +2305,8 @@ export function calibrateMicrocycleToSessionDuration(microcycle, options = {}) {
       if (exercises.length > 5) exercises = exercises.slice(0, 5);
     }
 
-    // 2. Tune working sets & rest periods proportionally without exceeding frequency recovery caps
-    if (!isRecovery && volumeTarget.targetMinutes >= 70) {
+    // 2. Scale adequate rest intervals & working sets proportionally without exceeding recovery caps
+    if (!isRecovery && volumeTarget.targetMinutes >= 50) {
       exercises = exercises.map((ex, idx) => {
         const curSets = Math.max(1, Number(ex.sets) || 3);
         const curRest = Math.max(45, Number(ex.rest_seconds) || 60);
@@ -2024,15 +2316,19 @@ export function calibrateMicrocycleToSessionDuration(microcycle, options = {}) {
         let targetSets = curSets;
         let targetRest = curRest;
         if (idx < 2) {
-          targetSets = Math.max(curSets, volumeTarget.compoundSets);
-          targetRest = Math.max(
-            curRest,
-            volumeTarget.targetMinutes >= 135 ? 165 : volumeTarget.targetMinutes >= 105 ? 150 : 120
-          );
+          if (volumeTarget.targetMinutes >= 70 || curSets < volumeTarget.compoundSets) {
+            targetSets = Math.max(curSets, volumeTarget.compoundSets);
+          }
+          targetRest = Math.max(curRest, volumeTarget.compoundRestSeconds || 135);
         } else if (idx < 4) {
-          targetSets = Math.max(curSets, volumeTarget.secondarySets);
-          targetRest = Math.max(curRest, volumeTarget.targetMinutes >= 135 ? 120 : 90);
+          if (volumeTarget.targetMinutes >= 70) {
+            targetSets = Math.max(curSets, volumeTarget.secondarySets);
+          }
+          targetRest = Math.max(curRest, volumeTarget.secondaryRestSeconds || 90);
+        } else {
+          targetRest = Math.max(curRest, volumeTarget.accessoryRestSeconds || 60);
         }
+
         const safeCap =
           idx < 2
             ? scheduleFatigue.maxSetsPerCompound
@@ -2040,26 +2336,7 @@ export function calibrateMicrocycleToSessionDuration(microcycle, options = {}) {
         return {
           ...ex,
           sets: Math.min(safeCap, targetSets),
-          rest_seconds: Math.min(180, targetRest),
-        };
-      });
-    } else if (!isRecovery && volumeTarget.targetMinutes >= 50) {
-      exercises = exercises.map((ex, idx) => {
-        const curSets = Math.max(1, Number(ex.sets) || 3);
-        const safeCap =
-          idx < 2
-            ? scheduleFatigue.maxSetsPerCompound
-            : scheduleFatigue.maxSetsPerAccessory;
-        if (idx === 0 && curSets < volumeTarget.compoundSets) {
-          return {
-            ...ex,
-            sets: Math.min(safeCap, volumeTarget.compoundSets),
-            rest_seconds: Math.max(Number(ex.rest_seconds) || 90, 120),
-          };
-        }
-        return {
-          ...ex,
-          sets: /\bmin\b/i.test(String(ex.reps || '')) ? curSets : Math.min(safeCap, curSets),
+          rest_seconds: Math.min(maxRestCeiling, targetRest),
         };
       });
     }
@@ -2086,138 +2363,6 @@ export function calibrateMicrocycleToSessionDuration(microcycle, options = {}) {
       isEveryDay: scheduleFatigue.isEveryDay,
     });
 
-    const MOVEMENT_MODIFIER_WORDS = new Set([
-      'standing',
-      'seated',
-      'lying',
-      'heavy',
-      'strict',
-      'elevated',
-      'feet',
-      'foot',
-      'deficit',
-      'weighted',
-      'bodyweight',
-      'ring',
-      'rings',
-      'cable',
-      'rope',
-      'dumbbell',
-      'barbell',
-      'kettlebell',
-      'band',
-      'assisted',
-      'controlled',
-      'tempo',
-      'paused',
-      'pause',
-      'optional',
-      'full',
-      'rom',
-      'slow',
-      'eccentric',
-      'with',
-      'and',
-      'or',
-      'on',
-      'under',
-      'bar',
-      'table',
-      'floor',
-      'flat',
-      'deep',
-      'neutral',
-      'grip',
-      'wide',
-      'close',
-      'single',
-      'arm',
-      'leg',
-      'external',
-      'rotation',
-    ]);
-
-    const normalizeMovementText = (raw = '') =>
-      String(raw || '')
-        .toLowerCase()
-        .replace(/[-/]/g, ' ')
-        .replace(/\bpush\s+ups?\b/g, 'pushup')
-        .replace(/\bpull\s+ups?\b/g, 'pullup')
-        .replace(/\bchin\s+ups?\b/g, 'chinup')
-        .replace(/\braises\b/g, 'raise')
-        .replace(/\bcurls\b/g, 'curl')
-        .replace(/\brows\b/g, 'row')
-        .replace(/\bflyes\b|\bflies\b/g, 'fly')
-        .replace(/\bsquats\b/g, 'squat')
-        .replace(/\blunges\b/g, 'lunge')
-        .replace(/\bholds\b/g, 'hold')
-        .replace(/\bpresses\b/g, 'press')
-        .replace(/\bextensions\b/g, 'extension')
-        .replace(/\bpushdowns\b/g, 'pushdown')
-        .replace(/\bdips\b/g, 'dip')
-        .replace(/\bshrugs\b/g, 'shrug')
-        .replace(/\bbridges\b/g, 'bridge')
-        .replace(/\bthrusts\b/g, 'thrust')
-        .replace(/\bdeadlifts\b/g, 'deadlift')
-        .replace(/[^a-z0-9\s]/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim();
-
-    const extractMovementEssence = (raw = '') => {
-      const noParens = String(raw || '').replace(/\([^)]*\)/g, ' ');
-      return normalizeMovementText(noParens)
-        .split(' ')
-        .filter((w) => w && !MOVEMENT_MODIFIER_WORDS.has(w))
-        .join(' ');
-    };
-
-    const MOVEMENT_PATTERN_TAGS = [
-      ['lateral_raise', /\blateral\s+raise\b/],
-      ['incline_press', /\bincline\b.*\bpress\b/],
-      ['pike_pushup', /\bpike\b.*\bpushup\b/],
-      ['inverted_row', /\binverted\b.*\b(?:row|pullup)\b/],
-      ['rear_delt_fly', /\brear\s+delt\s+fly\b|\breverse\s+pec\s+deck\b/],
-      ['face_pull', /\bface\s+pull\b/],
-      ['band_pull_apart', /\bband\s+pull\s*apart\b/],
-      ['pullover', /\bpullover\b/],
-      ['farmer_carry', /\bfarmer\b.*\bcarry\b|\bsuitcase\b.*\bcarry\b/],
-      ['pallof', /\bpallof\b/],
-      ['chest_fly', /\b(?:chest|pectoral|pec)\s+fly\b|\bpec\s+deck\b/],
-      ['overhead_triceps_ext', /\boverhead\b.*\btriceps?\s+extension\b/],
-      ['cross_body_triceps_ext', /\bcross\s+body\b.*\btriceps?\b/],
-      ['triceps_pushdown', /\btriceps?\b.*\bpushdown\b/],
-      ['bicep_curl', /\bbicep\s+curl\b|\bpelican\s+curl\b/],
-      ['hammer_curl', /\bhammer\s+curl\b/],
-      ['toes_to_bar', /\btoes\s+to\s+bar\b/],
-      ['hanging_leg_raise', /\bhanging\b.*\bleg\s+raise\b|\bhanging\s+knee\b/],
-      ['ab_wheel', /\bab\s+wheel\b/],
-      ['hollow_body', /\bhollow\s+body\b/],
-      ['dead_bug', /\bdead\s+bug\b/],
-      ['dragon_flag', /\bdragon\s+flag\b/],
-      ['standing_calf_raise', /\b(?:standing|single[\s-]?leg)\s+calf\s+raise\b/],
-      ['soleus_calf_raise', /\bsoleus\b.*\bcalf\s+raise\b|\bseated.*calf\s+raise\b/],
-      ['tibialis', /\btibialis\b/],
-      ['copenhagen', /\bcopenhagen\b/],
-      ['step_up', /\bstep\s*up\b/],
-      ['bulgarian_split_squat', /\bbulgarian\s+split\s+squat\b/],
-      ['nordic_curl', /\bnordic\b.*\bcurl\b/],
-      ['rdl', /\bromanian\s+deadlift\b|\brdl\b/],
-      ['glute_bridge', /\bglute\s+bridge\b|\bhip\s+thrust\b/],
-      ['walking_lunge', /\bwalking\s+lunge\b/],
-      ['scapular_pull', /\bscapular\s+(?:pullup|shrug)\b/],
-      ['dead_hang', /\bdead\s+hang\b/],
-      ['zone_2', /\bzone\s*2\b/],
-    ];
-
-    const getMovementTags = (raw = '') => {
-      const normalized = normalizeMovementText(raw);
-      const tags = [];
-      for (const [tag, regex] of MOVEMENT_PATTERN_TAGS) {
-        if (regex.test(normalized)) tags.push(tag);
-      }
-      return tags;
-    };
-
     const existingList = exercises
       .map((e) => String(e?.name || '').trim())
       .filter(Boolean);
@@ -2225,12 +2370,14 @@ export function calibrateMicrocycleToSessionDuration(microcycle, options = {}) {
     const usedEssences = new Set(existingList.map((n) => extractMovementEssence(n)).filter(Boolean));
     const usedTags = new Set(existingList.flatMap((n) => getMovementTags(n)));
 
-    const hasExerciseCollision = (candidateName = '') => {
+    const hasExerciseCollision = (candidateName = '', checkWeekly = false) => {
       const norm = candidateName.trim().toLowerCase();
       if (!norm || usedNames.has(norm)) return true;
+      if (checkWeekly && weeklyUsedNames.has(norm)) return true;
 
       const essence = extractMovementEssence(candidateName);
       if (essence && usedEssences.has(essence)) return true;
+      if (checkWeekly && essence && weeklyUsedEssences.has(essence)) return true;
       for (const existingEssence of usedEssences) {
         if (
           essence.length >= 8 &&
@@ -2240,9 +2387,21 @@ export function calibrateMicrocycleToSessionDuration(microcycle, options = {}) {
           return true;
         }
       }
+      if (checkWeekly) {
+        for (const existingEssence of weeklyUsedEssences) {
+          if (
+            essence.length >= 8 &&
+            existingEssence.length >= 8 &&
+            (existingEssence.includes(essence) || essence.includes(existingEssence))
+          ) {
+            return true;
+          }
+        }
+      }
 
       const candidateTags = getMovementTags(candidateName);
       if (candidateTags.some((tag) => usedTags.has(tag))) return true;
+      if (checkWeekly && candidateTags.some((tag) => weeklyUsedTags.has(tag))) return true;
 
       return false;
     };
@@ -2250,45 +2409,81 @@ export function calibrateMicrocycleToSessionDuration(microcycle, options = {}) {
     const getEstMins = () => estimateDayDurationMinutes({ ...day, exercises });
     const countHardSetsInDay = () =>
       exercises.reduce((sum, ex) => sum + (classifyExercisePattern(ex).isHardResistance ? Number(ex?.sets) || 0 : 0), 0);
-    const dailyHardCap = volumeTarget.maxHardResistanceSets || scheduleFatigue.maxHardSetsPerSession || 20;
+    const dailyHardCap = volumeTarget.maxHardResistanceSets || scheduleFatigue.maxHardSetsPerSession || 18;
 
     const hasZone2Already = exercises.some((ex) => /\bmin(?:utes?)?\b/i.test(String(ex?.reps || '')));
     const zone2Candidate = pool.find((item) => /\bmin(?:utes?)?\b/i.test(String(item?.reps || '')));
-    const shouldAppendZone2 = Boolean(!isRecovery && volumeTarget.zone2Minutes > 0 && zone2Candidate && !hasZone2Already);
+    const wantsConditioningBlock =
+      !exclusions.noCardio &&
+      (volumeTarget.zone2Minutes > 0 ||
+        (isFatLossOrEndurance && (volumeTarget.targetMinutes || 60) >= 45));
+    const shouldAppendZone2 = Boolean(!isRecovery && wantsConditioningBlock && zone2Candidate && !hasZone2Already);
     const strengthPool = shouldAppendZone2 ? pool.filter((item) => item !== zone2Candidate) : pool;
     const strengthMaxAllowed = shouldAppendZone2 ? Math.max(1, maxAllowed - 1) : maxAllowed;
 
-    for (const candidate of strengthPool) {
-      const belowMinCount = exercises.length < (shouldAppendZone2 ? Math.max(1, minNeeded - 1) : minNeeded);
-      const belowTargetMins = getEstMins() < targetDurationMin && exercises.length < strengthMaxAllowed;
-      if (!belowMinCount && !belowTargetMins) break;
-      if (exercises.length >= strengthMaxAllowed) break;
-      if (hasExerciseCollision(candidate.name)) continue;
+    // Pass A: Prefer exercises that are unique across BOTH the day AND the entire week
+    // Pass B (only if still below minNeeded): Allow day-unique fallback from remaining pool
+    for (const enforceWeekly of [true, false]) {
+      for (const candidate of strengthPool) {
+        const belowMinCount = exercises.length < (shouldAppendZone2 ? Math.max(1, minNeeded - 1) : minNeeded);
+        const belowTargetMins = getEstMins() < targetDurationMin && exercises.length < strengthMaxAllowed;
+        if (enforceWeekly ? (!belowMinCount && !belowTargetMins) : !belowMinCount) break;
+        if (exercises.length >= strengthMaxAllowed) break;
+        if (hasExerciseCollision(candidate.name, enforceWeekly)) continue;
 
-      const candMeta = classifyExercisePattern(candidate);
-      const candSets = Math.min(scheduleFatigue.maxSetsPerAccessory, Math.max(1, Number(candidate.sets) || 3));
-      if (candMeta.isHardResistance && countHardSetsInDay() + candSets > dailyHardCap) {
-        // Skip adding extra fatiguing resistance movements once the session hard-set cap is reached;
-        // still allow zero-fatigue prehab, core stability, mobility, or aerobic work to fill duration safely!
-        continue;
+        const candMeta = classifyExercisePattern(candidate);
+        const candSets = Math.min(scheduleFatigue.maxSetsPerAccessory, Math.max(1, Number(candidate.sets) || 3));
+        if (candMeta.isHardResistance && countHardSetsInDay() + candSets > dailyHardCap) {
+          continue;
+        }
+
+        usedNames.add(candidate.name.trim().toLowerCase());
+        const addedEssence = extractMovementEssence(candidate.name);
+        if (addedEssence) usedEssences.add(addedEssence);
+        for (const tag of getMovementTags(candidate.name)) usedTags.add(tag);
+        registerWeeklyExercise(candidate.name);
+        exercises.push({
+          ...candidate,
+          sets: candMeta.isHardResistance ? candSets : candidate.sets,
+          rest_seconds: /\bmin\b/i.test(String(candidate.reps || ''))
+            ? candidate.rest_seconds
+            : Math.min(maxRestCeiling, Math.max(Number(candidate.rest_seconds) || 60, volumeTarget.accessoryRestSeconds || 60)),
+        });
       }
-
-      usedNames.add(candidate.name.trim().toLowerCase());
-      const addedEssence = extractMovementEssence(candidate.name);
-      if (addedEssence) usedEssences.add(addedEssence);
-      for (const tag of getMovementTags(candidate.name)) usedTags.add(tag);
-      exercises.push({ ...candidate, sets: candMeta.isHardResistance ? candSets : candidate.sets });
     }
 
-    if (shouldAppendZone2 && exercises.length < maxAllowed && !hasExerciseCollision(zone2Candidate.name)) {
+    if (shouldAppendZone2 && exercises.length <= maxAllowed && !hasExerciseCollision(zone2Candidate.name, false)) {
       usedNames.add(zone2Candidate.name.trim().toLowerCase());
       for (const tag of getMovementTags(zone2Candidate.name)) usedTags.add(tag);
       exercises.push({ ...zone2Candidate });
     }
 
-    // 4. Fill extended 1.5–3h windows safely via phosphocreatine rest + Zone-2 aerobic extension (NOT junk failure sets!)
-    if (!isRecovery && volumeTarget.targetMinutes >= 90 && getEstMins() < targetDurationMin) {
-      if (countHardSetsInDay() < dailyHardCap - 1) {
+    // Register all kept exercises in weekly set so subsequent days avoid repeating them
+    for (const keptEx of exercises) {
+      registerWeeklyExercise(keptEx?.name || '');
+    }
+
+    // 4. Fill longer sessions (75m–180m) FIRST via extended rest intervals for optimal CNS/ATP recovery,
+    //    NOT extra sets! Only top off compound sets if still well under budget and hard-set cap allows.
+    if (!isRecovery && volumeTarget.targetMinutes >= 75 && getEstMins() < targetDurationMin) {
+      for (let i = 0; i < exercises.length && getEstMins() < targetDurationMin; i++) {
+        const isTimedZone = /\bmin\b/i.test(String(exercises[i]?.reps || ''));
+        if (isTimedZone) continue;
+        const curRest = Number(exercises[i]?.rest_seconds) || 60;
+        const targetRestForSlot =
+          i < 2
+            ? Math.min(maxRestCeiling, Math.max(volumeTarget.compoundRestSeconds || 180, volumeTarget.targetMinutes >= 135 ? 210 : 180))
+            : i < 4
+              ? Math.min(maxRestCeiling, volumeTarget.secondaryRestSeconds || 135)
+              : Math.min(120, volumeTarget.accessoryRestSeconds || 90);
+        if (curRest < targetRestForSlot) {
+          exercises[i] = {
+            ...exercises[i],
+            rest_seconds: targetRestForSlot,
+          };
+        }
+      }
+      if (volumeTarget.targetMinutes >= 105 && getEstMins() < targetDurationMin && countHardSetsInDay() < dailyHardCap) {
         for (let i = 0; i < Math.min(2, exercises.length) && getEstMins() < targetDurationMin; i++) {
           const isTimedZone = /\bmin\b/i.test(String(exercises[i]?.reps || ''));
           if (isTimedZone) continue;
@@ -2299,18 +2494,18 @@ export function calibrateMicrocycleToSessionDuration(microcycle, options = {}) {
           }
         }
       }
-      if (volumeTarget.targetMinutes >= 135 && getEstMins() < targetDurationMin) {
-        for (let i = 0; i < Math.min(4, exercises.length) && getEstMins() < targetDurationMin; i++) {
-          const isTimedZone = /\bmin\b/i.test(String(exercises[i]?.reps || ''));
-          if (isTimedZone) continue;
-          const curRest = Number(exercises[i]?.rest_seconds) || 60;
-          if (curRest < (i < 2 ? 180 : 120)) {
-            exercises[i] = {
-              ...exercises[i],
-              rest_seconds: i < 2 ? 180 : 120,
-            };
-          }
-        }
+    }
+
+    // 5. Ensure first primary exercise carries non-exhausting warm-up prep & pain-stop reminder
+    if (!isRecovery && exercises.length > 0) {
+      const firstNotes = String(exercises[0]?.notes || '').trim();
+      if (!/\bwarm[\s-]?up\b|\bramp[\s-]?up\b/i.test(firstNotes)) {
+        const warmupPrep =
+          'Warm-up 5m: light joint mobility + 2 ramp-up sets (stop if sharp joint pain occurs)';
+        exercises[0] = {
+          ...exercises[0],
+          notes: firstNotes ? `${warmupPrep} • ${firstNotes}` : warmupPrep,
+        };
       }
     }
 
@@ -2328,20 +2523,787 @@ export function calibrateMicrocycleToSessionDuration(microcycle, options = {}) {
     options
   );
 
+  // Guarantee EVERY user-specified weekday focus, skill, goal (balance, mobility, endurance, core, focus areas) is present
+  finalized = ensureGoalAndRequirementCoverage(finalized, options);
+
   // Calibrate Week 1 reps/loads using recorded Movement Maxes & recent live workout inputs
   if (Number(finalized?.week_number || 1) <= 1) {
     finalized = applyBaselineCalibrationsToMicrocycle(finalized, options);
   }
 
-  // Strictly enforce non-overtraining MRV limits, 48-72h adjacent muscle recovery spacing,
-  // axial spine protection, and good MEV stimulus across ALL days and splits
+  // Eliminate repeat exercises across different training days of the same week
+  finalized = deduplicateWeeklyExercises(finalized, options);
+
+  // Strictly enforce non-overtraining MRV limits (<= 23 sets/week/muscle), 48-72h adjacent muscle recovery spacing,
+  // axial spine protection, adequate rest intervals, and good MEV stimulus across ALL days and splits
   return enforceRecoveryAndStimulusBalance(finalized, options);
+}
+
+function buildDayFromDirective({
+  weekday,
+  directive,
+  trainingType = 'calisthenics',
+  calibration = null,
+  prefs = {},
+  exclusions = {},
+  scheduleFatigue = {},
+  volumeTarget = {},
+}) {
+  const cal = calibration || parseAthleteSkillAndStrengthCalibration({});
+  const eq = prefs.equipmentConstraints || {};
+  const isWeights = trainingType === 'weights';
+  const allowWeights = isWeights || trainingType === 'hybrid';
+  const isBeginner = cal.effectiveLevel === 'beginner';
+  const isAdvanced = cal.effectiveLevel === 'advanced' || cal.effectiveLevel === 'elite';
+  const isEveryDay = Boolean(scheduleFatigue?.isEveryDay);
+  const compRest = Math.max(90, volumeTarget?.compoundRestSeconds || 120);
+  const accRest = Math.max(60, volumeTarget?.accessoryRestSeconds || 75);
+  const category = directive?.category || 'balance';
+
+  if (category === 'balance') {
+    const hsDrill =
+      !isWeights && (directive?.wantsHandstand || cal.wantsHandstand || !prefs.injuries?.wristSensitive)
+        ? selectCalibratedSkillExercise('handstand', cal, isEveryDay) || {
+            name: 'Chest-to-Wall Handstand Alignment & Heel-Pull Balance Holds',
+            sets: 4,
+            reps: '20-35s',
+            rest_seconds: compRest,
+            notes: 'Fresh CNS balance work: float heels off wall cleanly while stacking wrists, shoulders, and hips (2 RIR).',
+            activation_cue: 'Claw fingertips into floor and push tall through shoulders.',
+          }
+        : {
+            name: 'Overhead Scapular Stability & Wrist Balance Prep',
+            sets: 3,
+            reps: '25-30s',
+            rest_seconds: 90,
+            notes: 'Joint alignment and shoulder stability balance work (2-3 RIR).',
+            activation_cue: 'Stack ribs over pelvis and lock shoulders tall.',
+          };
+
+    const singleLegBalance = !exclusions.noLegs
+      ? isWeights && !eq.bodyweightOnly
+        ? {
+            name: 'Single-Leg RDL & Split-Stance Balance Control',
+            sets: 3,
+            reps: '8 each leg',
+            rest_seconds: 90,
+            notes: 'Dynamic single-leg proprioception, ankle stability, and posterior control (2 RIR).',
+            activation_cue: 'Grip floor with tripod foot and keep hips square.',
+          }
+        : selectCalibratedSkillExercise('pistolSquat', cal, isEveryDay) || {
+            name: 'Single-Leg Balance Pistol / Assisted Squat Control',
+            sets: 3,
+            reps: '6-8 each leg',
+            rest_seconds: 90,
+            notes: 'Unilateral lower-body balance and ankle/knee stability (2 RIR).',
+            activation_cue: 'Keep arch lifted and control 3s lowering.',
+          }
+      : {
+          name: 'Copenhagen Side Plank Balance Hold',
+          sets: 3,
+          reps: '25s each side',
+          rest_seconds: 60,
+          notes: 'Lateral core and pelvic balance stability (2-3 RIR).',
+          activation_cue: 'Stack hips cleanly without rotating.',
+        };
+
+    const exercises = [
+      hsDrill,
+      {
+        name: isWeights ? 'Turkish Get-Up / Half-Kneeling Overhead Balance Press' : 'Frog Stand / Crow Balance & Wrist Proprioception',
+        sets: 3,
+        reps: isWeights ? '5 each side' : '20-30s',
+        rest_seconds: 90,
+        notes: 'Controlled balance transfer through palms/shoulders without chasing failure (2-3 RIR).',
+        activation_cue: 'Keep eyes steady on one focal point and breathe calmly.',
+      },
+      singleLegBalance,
+      {
+        name: 'Hollow Body / Dead Bug Anti-Extension Balance Core',
+        sets: 3,
+        reps: '30s',
+        rest_seconds: 60,
+        notes: 'Midline stability supporting handstands and single-leg control.',
+        activation_cue: 'Pin lower back flat against floor with smooth exhale.',
+      },
+      {
+        name: 'World\'s Greatest Stretch & Ankle/Wrist Mobility Flow',
+        sets: 2,
+        reps: '8 each side',
+        rest_seconds: 45,
+        notes: 'Restores wrist extension, hip mobility, and ankle balance range.',
+        activation_cue: 'Ease calmly into each end range.',
+      },
+    ];
+
+    return {
+      day_name: `${weekday} - ${directive?.wantsHandstand ? 'Handstand & Overall Balance' : 'Balance, Proprioception & Core'}`,
+      workout_type: 'Balance & Proprioception',
+      fatigue_tier: 'low_cns',
+      user_requested_focus: 'balance',
+      exercises: exercises.filter((ex) => !isExerciseUnsafeForAthlete(ex.name, exclusions, { ...prefs, trainingType })),
+    };
+  }
+
+  if (category === 'recovery_mobility') {
+    const rec = buildLowCnsRecoveryDay({
+      weekday,
+      variant: 2,
+      trainingType,
+      wantsSkills: hasLearnSkillsGoal({ trainingType, ...cal }),
+      skillGoals: { handstand: cal.wantsHandstand },
+      isFatLossOrEndurance: Boolean(prefs.specialGoals?.wantsCardioEndurance && !exclusions.noCardio),
+      sessionMinutes: prefs.sessionMinutes,
+    });
+    return {
+      ...rec,
+      day_name: `${weekday} - Mobility, Flexibility & Recovery`,
+      workout_type: 'Mobility & Active Recovery',
+      user_requested_focus: 'recovery_mobility',
+    };
+  }
+
+  if (category === 'cardio_conditioning' && !exclusions.noCardio) {
+    return {
+      day_name: `${weekday} - Endurance, Cardio & Core Conditioning`,
+      workout_type: 'Cardio & Core Conditioning',
+      fatigue_tier: 'low_cns',
+      user_requested_focus: 'cardio_conditioning',
+      exercises: [
+        {
+          name: allowWeights && !eq.bodyweightOnly ? 'Kettlebell / Dumbbell Farmer Carry Intervals' : 'Controlled Tempo Shadow / Conditioning Circuit',
+          sets: 3,
+          reps: '40s',
+          rest_seconds: 60,
+          notes: 'Builds aerobic power and trunk endurance without heavy joint grinding (2-3 RIR).',
+          activation_cue: 'Maintain crisp posture and rhythmic breathing.',
+        },
+        {
+          name: 'Hollow Body Hold / Dead Bug Core Control',
+          sets: 3,
+          reps: '30-40s',
+          rest_seconds: 60,
+          notes: 'Deep abdominal endurance without lumbar strain.',
+          activation_cue: 'Tuck ribs cleanly toward hips.',
+        },
+        {
+          name: 'Zone 2 Incline Walk / Stationary Bike / Endurance Base',
+          sets: 1,
+          reps: `${Math.max(20, Math.min(50, Math.round((volumeTarget?.targetMinutes || 60) * 0.55)))} min steady`,
+          rest_seconds: 30,
+          notes: 'Dedicated aerobic endurance base supporting stamina and work capacity.',
+          activation_cue: 'Keep conversational nasal-breathing pace (~65-75% max HR).',
+        },
+      ].filter((ex) => !isExerciseUnsafeForAthlete(ex.name, exclusions, { ...prefs, trainingType })),
+    };
+  }
+
+  if (category === 'core_balance') {
+    return {
+      day_name: `${weekday} - Core Compression & Stability`,
+      workout_type: 'Core & Stability',
+      fatigue_tier: 'low_cns',
+      user_requested_focus: 'core_balance',
+      exercises: [
+        {
+          name: isAdvanced && !eq.noPullupBar ? 'Strict Hanging Toes-to-Bar' : 'Hanging Knee / Lying Leg Raises',
+          sets: 3,
+          reps: '10-12',
+          rest_seconds: 75,
+          notes: 'Controlled lower-ab compression without swinging (2 RIR).',
+          activation_cue: 'Curl pelvis smoothly toward ribs.',
+        },
+        {
+          name: 'Ab Wheel Rollouts / Hollow Body Hold',
+          sets: 3,
+          reps: isBeginner ? '25-30s' : '8-12',
+          rest_seconds: 75,
+          notes: 'Anti-extension core bracing with neutral lumbar spine.',
+          activation_cue: 'Squeeze glutes and brace ribs down.',
+        },
+        {
+          name: 'Side Plank Rotation / Pallof Core Brace',
+          sets: 3,
+          reps: '30s each side',
+          rest_seconds: 60,
+          notes: 'Lateral oblique and anti-rotation durability.',
+          activation_cue: 'Keep hips stacked tall.',
+        },
+        {
+          name: 'Arch Body (Superman) Hold',
+          sets: 3,
+          reps: '30s',
+          rest_seconds: 45,
+          notes: 'Balances anterior core with posterior spinal stabilizers.',
+          activation_cue: 'Lift chest and legs smoothly together.',
+        },
+      ].filter((ex) => !isExerciseUnsafeForAthlete(ex.name, exclusions, { ...prefs, trainingType })),
+    };
+  }
+
+  // Push / Pull / Legs / Upper / Full Body fallback tailored to directive
+  const customExercises = buildGoalTailoredDayExercises(trainingType, {
+    focusAreas: {
+      chest: Boolean(directive?.wantsChest || category === 'push'),
+      back: Boolean(directive?.wantsBack || category === 'pull'),
+      shoulders: Boolean(directive?.wantsShoulders),
+      arms: Boolean(directive?.wantsArms),
+      core: Boolean(directive?.wantsCore),
+    },
+    wantsSkills: hasLearnSkillsGoal({ trainingType }) && (directive?.wantsHandstand || category === 'skill'),
+    skillGoals: {
+      handstand: Boolean(directive?.wantsHandstand || cal.wantsHandstand),
+      planche: cal.wantsPlanche,
+      frontLever: cal.wantsFrontLever,
+      muscleUp: cal.wantsMuscleUp,
+      lsit: cal.wantsLsitVsit,
+    },
+    isWeights,
+    isFatLossOrEndurance: Boolean(prefs.specialGoals?.wantsCardioEndurance),
+    calibration: cal,
+  }).map((ex, idx) => ({
+    ...ex,
+    rest_seconds: Math.max(idx < 2 ? compRest : accRest, Number(ex.rest_seconds) || 60),
+  }));
+
+  const labelByCategory = {
+    legs: 'Lower Body Strength & Control',
+    push: 'Upper Push & Pressing Power',
+    pull: 'Upper Pull & Back Thickness',
+    upper: directive?.wantsArms ? 'Arms, Shoulders & Upper Focus' : 'Upper Body Strength & Hypertrophy',
+    skill: 'Skill Mastery & Alignment',
+    full_body: 'Full Body Strength & Conditioning',
+  };
+
+  return {
+    day_name: `${weekday} - ${labelByCategory[category] || 'Custom Focus Session'}`,
+    workout_type: labelByCategory[category] || 'Custom Focus Session',
+    user_requested_focus: category,
+    exercises: customExercises.filter((ex) => !isExerciseUnsafeForAthlete(ex.name, exclusions, { ...prefs, trainingType })),
+  };
+}
+
+function ensureGoalAndRequirementCoverage(microcycle, options = {}) {
+  if (!microcycle || !Array.isArray(microcycle.days) || microcycle.days.length === 0) {
+    return microcycle;
+  }
+
+  const combinedText = [
+    options.requirements,
+    options.training_requirements,
+    options.goalDescription,
+    options.primary_goal,
+    options.goal,
+    options.equipment,
+    options.available_equipment,
+    options.currentSkills,
+    options.current_skills,
+    options.notes,
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  const exclusions = detectUserExclusions(combinedText);
+  const prefs = parseOnboardingPreferences(options);
+  const calibration = parseAthleteSkillAndStrengthCalibration(options);
+  const trainingType = options.trainingType || 'calisthenics';
+  const wantsSkills = hasLearnSkillsGoal({ trainingType, ...options });
+  const resolvedDays = resolveWorkoutDays({ ...options, existingDays: microcycle.days });
+  const scheduleFatigue = analyzeScheduleFatigue(resolvedDays, prefs.sessionMinutes, {
+    level: calibration.effectiveLevel,
+    age: options.age,
+    highFatigue: options.highFatigue,
+  });
+  const volumeTarget = computeSessionVolumeTarget({
+    sessionMinutes: prefs.sessionMinutes,
+    level: calibration.effectiveLevel,
+    age: options.age,
+    scheduleFatigue,
+    highFatigue: options.highFatigue,
+  });
+
+  const days = microcycle.days.map((d) => ({
+    ...d,
+    exercises: Array.isArray(d?.exercises) ? d.exercises.map((e) => ({ ...e })) : [],
+  }));
+
+  // 1. Honor explicit weekday directives (e.g. "I want Wednesday to be a balance day")
+  const directives = prefs.dayDirectives || {};
+  for (const [weekday, directive] of Object.entries(directives)) {
+    const idx = days.findIndex((d) => extractWeekdayFromDayName(d?.day_name || '') === weekday);
+    if (idx < 0) continue;
+    const existing = days[idx];
+    const currentText = `${existing?.day_name || ''} ${existing?.workout_type || ''} ${(existing?.exercises || []).map((e) => e?.name || '').join(' ')}`.toLowerCase();
+
+    let alreadySatisfied = false;
+    if (directive.category === 'balance') {
+      alreadySatisfied = /balance|handstand|pistol|proprioception/.test(currentText);
+    } else if (directive.category === 'cardio_conditioning') {
+      alreadySatisfied = /cardio|conditioning|zone\s*2|endurance/.test(currentText);
+    } else if (directive.category === 'recovery_mobility') {
+      alreadySatisfied = /mobility|recovery|stretch|90[\s/-]*90/.test(currentText);
+    } else if (directive.category === 'core_balance') {
+      alreadySatisfied = /core|abs|hollow|toes[\s-]*to[\s-]*bar|dragon\s*flag/.test(currentText);
+    } else {
+      alreadySatisfied = currentText.includes(directive.category);
+    }
+
+    if (!alreadySatisfied) {
+      days[idx] = buildDayFromDirective({
+        weekday,
+        directive,
+        trainingType,
+        calibration,
+        prefs,
+        exclusions,
+        scheduleFatigue,
+        volumeTarget,
+      });
+    } else {
+      days[idx].user_requested_focus = directive.category;
+      if (directive.category === 'balance' || directive.category === 'recovery_mobility' || directive.category === 'core_balance') {
+        days[idx].fatigue_tier = 'low_cns';
+      }
+    }
+  }
+
+  const allExerciseNames = () =>
+    days.flatMap((d) => (d?.exercises || []).map((e) => String(e?.name || '').toLowerCase())).join(' | ');
+  const primaryDayIndices = days
+    .map((d, i) => (!d?.is_rest_day && !isLowCnsDayMeta(d) && (d?.exercises?.length || 0) > 0 ? i : -1))
+    .filter((i) => i >= 0);
+
+  const injectGoalExercise = (exercise, preferredPatternRegex = null) => {
+    if (!exercise?.name) return;
+    if (!wantsSkills && isCalisthenicsSkillExercise(exercise.name)) return;
+    if (isExerciseUnsafeForAthlete(exercise.name, exclusions, { ...prefs, trainingType })) return;
+
+    const targetIdx =
+      primaryDayIndices.find((i) =>
+        preferredPatternRegex
+          ? preferredPatternRegex.test(`${days[i]?.day_name || ''} ${days[i]?.workout_type || ''}`.toLowerCase())
+          : true
+      ) ?? primaryDayIndices[0];
+    if (targetIdx === undefined || targetIdx < 0) return;
+
+    const targetDay = days[targetIdx];
+    if (targetDay.exercises.some((e) => String(e?.name || '').toLowerCase() === exercise.name.toLowerCase())) return;
+    // Respect max 2 high-CNS/tendon skills per day and exercise cap
+    if (targetDay.exercises.length >= (volumeTarget.maxExercises || 7)) {
+      targetDay.exercises.splice(Math.max(1, targetDay.exercises.length - 1), 0, exercise);
+      targetDay.exercises = targetDay.exercises.slice(0, volumeTarget.maxExercises || 7);
+    } else {
+      targetDay.exercises.unshift(exercise);
+    }
+  };
+
+  // 2. Ensure ALL requested skills are actively trained across the week (never drop second push/pull skill!)
+  if (wantsSkills) {
+    const namesText = allExerciseNames();
+    if (calibration.wantsHandstand && !/handstand|\bhspu\b|wall\s*walk|pike\s*hold/i.test(namesText)) {
+      injectGoalExercise(selectCalibratedSkillExercise('handstand', calibration, scheduleFatigue.isEveryDay), /push|skill|upper|full/);
+    }
+    if (calibration.wantsPlanche && !/planche|frog\s*stand|crow/i.test(namesText)) {
+      injectGoalExercise(selectCalibratedSkillExercise('planche', calibration, scheduleFatigue.isEveryDay), /push|upper|full/);
+    }
+    if (calibration.wantsFrontLever && !/front\s*lever|scapular\s*pull/i.test(namesText)) {
+      injectGoalExercise(selectCalibratedSkillExercise('frontLever', calibration, scheduleFatigue.isEveryDay), /pull|upper|full/);
+    }
+    if (calibration.wantsMuscleUp && !/muscle[\s-]*up|explosive.*pull/i.test(namesText)) {
+      injectGoalExercise(selectCalibratedSkillExercise('muscleUp', calibration, scheduleFatigue.isEveryDay), /pull|skill|full/);
+    }
+    if (calibration.wantsBackLever && !/back\s*lever|skin\s*the\s*cat|german\s*hang/i.test(namesText)) {
+      injectGoalExercise(selectCalibratedSkillExercise('backLever', calibration, scheduleFatigue.isEveryDay), /pull|skill|upper/);
+    }
+    if (calibration.wantsHumanFlag && !/human\s*flag|flag\s*pole/i.test(namesText)) {
+      injectGoalExercise(selectCalibratedSkillExercise('humanFlag', calibration, scheduleFatigue.isEveryDay), /skill|upper|full|pull/);
+    }
+    if (calibration.wantsLsitVsit && !/[lv][\s-]*sit|pike\s*compression/i.test(namesText)) {
+      injectGoalExercise(selectCalibratedSkillExercise('lsit', calibration, scheduleFatigue.isEveryDay), /skill|full|push|pull/);
+    }
+  }
+
+  // 3. Ensure specialty goals (Balance, Mobility/Flexibility, Cardio/Endurance, Core Every Session)
+  const special = prefs.specialGoals || {};
+  const refreshedNames = allExerciseNames();
+  if (special.wantsBalance && !/balance|handstand|pistol|copenhagen|pallof/i.test(refreshedNames)) {
+    const balEx =
+      wantsSkills && !isExerciseUnsafeForAthlete('Chest-to-Wall Handstand Alignment Hold', exclusions, { ...prefs, trainingType })
+        ? selectCalibratedSkillExercise('handstand', calibration, scheduleFatigue.isEveryDay)
+        : {
+            name: 'Single-Leg Balance & Pallof Stability Holds',
+            sets: 3,
+            reps: '25-30s',
+            rest_seconds: 60,
+            notes: 'Proprioception and joint balance stability.',
+            activation_cue: 'Grip floor with tripod foot and align hips.',
+          };
+    if (balEx && primaryDayIndices.length > 0) {
+      const idx = primaryDayIndices[primaryDayIndices.length - 1];
+      if (!isExerciseUnsafeForAthlete(balEx.name, exclusions, { ...prefs, trainingType })) {
+        days[idx].exercises.push(balEx);
+      }
+    }
+  }
+
+  if (special.wantsMobilityFlexibility && !/stretch|mobility|90[\s/-]*90|cossack|thoracic/i.test(refreshedNames)) {
+    if (days.length > 0) {
+      const lastDay = days[days.length - 1];
+      if (!lastDay.is_rest_day) {
+        lastDay.exercises.push({
+          name: 'World\'s Greatest Stretch & Hip/Thoracic 90-90 Flow',
+          sets: 2,
+          reps: '8 each side',
+          rest_seconds: 45,
+          notes: 'Direct mobility & flexibility progression without recovery cost.',
+          activation_cue: 'Breathe slowly into full comfortable range.',
+        });
+      }
+    }
+  }
+
+  if (special.wantsCardioEndurance && !exclusions.noCardio && !/\bmin(?:utes?)?\b|zone\s*2|conditioning|carry/i.test(allExerciseNames())) {
+    if (primaryDayIndices.length > 0) {
+      const cardioTarget = days[primaryDayIndices[primaryDayIndices.length - 1]];
+      const cardioItem = {
+        name:
+          trainingType === 'weights' || trainingType === 'hybrid'
+            ? 'Zone 2 Incline Walk / Bike / Conditioning Finisher'
+            : 'Shadow Conditioning / Jump Rope / Zone 2 Finisher',
+        sets: 1,
+        reps: '15-20 min steady',
+        rest_seconds: 30,
+        notes: 'Builds aerobic endurance and work capacity cleanly without strength interference.',
+        activation_cue: 'Maintain steady conversational nasal-breathing pace.',
+      };
+      if (!isExerciseUnsafeForAthlete(cardioItem.name, exclusions, { ...prefs, trainingType })) {
+        cardioTarget.exercises.push(cardioItem);
+      }
+    }
+  }
+
+  if (special.wantsCoreEverySession) {
+    const coreRotation = [
+      {
+        name: 'Dead Bug Core Control',
+        sets: 3,
+        reps: '12-16 total',
+        rest_seconds: 60,
+        notes: 'Honors daily core stability goal with zero spinal/joint overload.',
+        activation_cue: 'Keep lower back pinned flat against floor.',
+      },
+      {
+        name: 'Hollow Body Hold',
+        sets: 3,
+        reps: '30-40s',
+        rest_seconds: 60,
+        notes: 'Anterior core compression and rib-to-pelvis alignment.',
+        activation_cue: 'Tuck ribs toward hips with smooth exhale.',
+      },
+      {
+        name: 'Side Plank Rotation / Pallof Core Brace',
+        sets: 3,
+        reps: '30s each side',
+        rest_seconds: 60,
+        notes: 'Lateral oblique and anti-rotation trunk stability.',
+        activation_cue: 'Stack hips tall without sagging.',
+      },
+      {
+        name: 'Hanging Knee / Leg Raises',
+        sets: 3,
+        reps: '10-12',
+        rest_seconds: 60,
+        notes: 'Controlled pelvic curl without momentum swing.',
+        activation_cue: 'Depress shoulders and initiate from lower abs.',
+      },
+      {
+        name: 'Ab Wheel Rollouts (or Plank Walkouts)',
+        sets: 3,
+        reps: '8-12',
+        rest_seconds: 60,
+        notes: 'Progressive anti-extension trunk stiffness.',
+        activation_cue: 'Squeeze glutes and brace ribcage down.',
+      },
+      {
+        name: 'Arch Body (Superman) Hold',
+        sets: 3,
+        reps: '30s',
+        rest_seconds: 60,
+        notes: 'Posterior spinal & glute balance without heavy axial compression.',
+        activation_cue: 'Lift chest and thighs smoothly together.',
+      },
+      {
+        name: 'Copenhagen Adductor Plank Hold',
+        sets: 3,
+        reps: '25s each side',
+        rest_seconds: 60,
+        notes: 'Inner-thigh and lateral core stability.',
+        activation_cue: 'Keep hips level and torso rigid.',
+      },
+    ].filter((c) => !isExerciseUnsafeForAthlete(c.name, exclusions, { ...prefs, trainingType }));
+
+    const usedWeekCoreTags = new Set(
+      days.flatMap((d) => (d?.exercises || []).flatMap((e) => getMovementTags(e?.name || '')))
+    );
+
+    let rotCursor = 0;
+    for (const day of days) {
+      if (day?.is_rest_day || !Array.isArray(day.exercises) || day.exercises.length === 0) continue;
+      const hasCore = day.exercises.some((e) =>
+        /hollow|dead\s*bug|plank|leg\s*raise|knee\s*raise|toes[\s-]*to[\s-]*bar|ab\s*wheel|dragon\s*flag|pallof|crunch|arch\s*body|l[\s-]*sit|copenhagen/i.test(
+          String(e?.name || '')
+        )
+      );
+      if (!hasCore && coreRotation.length > 0) {
+        const picked =
+          coreRotation.find((c) => {
+            const tags = getMovementTags(c.name);
+            return tags.length > 0 ? !tags.some((t) => usedWeekCoreTags.has(t)) : true;
+          }) || coreRotation[rotCursor % coreRotation.length];
+        rotCursor++;
+        for (const t of getMovementTags(picked.name)) usedWeekCoreTags.add(t);
+        day.exercises.push({ ...picked });
+      }
+    }
+  }
+
+  return {
+    ...microcycle,
+    days,
+  };
+}
+
+function deduplicateWeeklyExercises(microcycle, options = {}) {
+  if (!microcycle || !Array.isArray(microcycle.days) || microcycle.days.length <= 1) {
+    return microcycle;
+  }
+
+  const combinedText = [
+    options.requirements,
+    options.training_requirements,
+    options.goalDescription,
+    options.primary_goal,
+    options.goal,
+    options.equipment,
+    options.available_equipment,
+    options.currentSkills,
+    options.current_skills,
+    options.notes,
+  ]
+    .filter(Boolean)
+    .join(' ');
+  const exclusions = detectUserExclusions(combinedText);
+  const prefs = parseOnboardingPreferences(options);
+  const calibration = parseAthleteSkillAndStrengthCalibration(options);
+  const resolvedDays = resolveWorkoutDays({ ...options, existingDays: microcycle.days });
+  const scheduleFatigue = analyzeScheduleFatigue(resolvedDays, prefs.sessionMinutes, {
+    level: calibration.effectiveLevel,
+    age: options.age,
+    highFatigue: options.highFatigue,
+  });
+  const volumeTarget = computeSessionVolumeTarget({
+    sessionMinutes: prefs.sessionMinutes,
+    level: calibration.effectiveLevel,
+    age: options.age,
+    scheduleFatigue,
+    highFatigue: options.highFatigue,
+  });
+  const trainingType = options.trainingType || 'calisthenics';
+  const wantsSkills = hasLearnSkillsGoal({ trainingType, ...options });
+  const isFatLossOrEndurance =
+    !exclusions.noCardio &&
+    /lose_weight|improve_endurance|endurance|fat\s*loss|cut|lean/i.test(
+      `${(options.fitnessGoals || []).join(' ')} ${(options.weightGoals || []).join(' ')} ${options.goalDescription || ''}`
+    );
+
+  const isWeights = trainingType === 'weights';
+  const eq = prefs.equipmentConstraints || {};
+  const isAdvanced = calibration.effectiveLevel === 'advanced' || calibration.effectiveLevel === 'elite';
+
+  const extraVariedPool = [
+    ...(isWeights && !eq.bodyweightOnly
+      ? [
+          { name: eq.noBench ? 'Floor Dumbbell Chest Press' : 'Decline Dumbbell Press', sets: 3, reps: '8-12', rest_seconds: 90, notes: 'Lower/mid-chest pressing angle (1-2 RIR).', activation_cue: 'Pin shoulder blades and drive cleanly.' },
+          { name: eq.noCablesOrMachines ? 'Dumbbell Flyes' : 'High-to-Low Cable Crossover', sets: 3, reps: '12-15', rest_seconds: 60, notes: 'Constant pectoral tension without shoulder roll.', activation_cue: 'Bring elbows across ribcage.' },
+          { name: eq.noCablesOrMachines ? 'Chest-Supported Dumbbell Row' : 'Single-Arm Lat Pulldown', sets: 3, reps: '10-12', rest_seconds: 75, notes: 'Unilateral lat sweep and scapular control.', activation_cue: 'Drive elbow toward hip pocket.' },
+          { name: 'Meadows / T-Bar Supported Row', sets: 3, reps: '8-12', rest_seconds: 90, notes: 'Thick mid-back and rear-delt angle.', activation_cue: 'Pull smoothly with chest braced.' },
+          { name: 'Cable Upright / Face-Level Rear Delt Pull', sets: 3, reps: '12-15', rest_seconds: 60, notes: 'Posterior and lateral deltoid balance.', activation_cue: 'Keep traps depressed.' },
+          { name: eq.noCablesOrMachines ? 'Hammer Dumbbell Curls' : 'EZ-Bar / Cable Bicep Curls', sets: 3, reps: '10-12', rest_seconds: 60, notes: 'Controlled elbow flexor hypertrophy.', activation_cue: 'Pin elbows to ribs.' },
+          { name: eq.noCablesOrMachines ? 'Lying Dumbbell Skullcrushers' : 'Single-Arm Cable Triceps Pushdown', sets: 3, reps: '10-12', rest_seconds: 60, notes: 'Full triceps extension without joint strain.', activation_cue: 'Lock upper arm position.' },
+          { name: eq.noCablesOrMachines ? 'Goblet Heel-Elevated Squat' : 'Hack Squat / Leg Press (Controlled)', sets: 3, reps: '10-12', rest_seconds: 90, notes: 'Targeted quad tension without axial spine fatigue.', activation_cue: 'Control 3s eccentric depth.' },
+          { name: eq.noCablesOrMachines ? 'Single-Leg Dumbbell RDL' : 'Seated Leg Curl', sets: 3, reps: '10-12', rest_seconds: 75, notes: 'Isolated hamstring stretch and contraction.', activation_cue: 'Control return smoothly.' },
+        ]
+      : [
+          { name: isAdvanced ? 'Archer Push-ups' : 'Decline Tempo Push-ups', sets: 3, reps: '8-12', rest_seconds: 75, notes: 'Varied horizontal pressing angle (1-2 RIR).', activation_cue: 'Keep hollow core locked tight.' },
+          { name: isAdvanced ? 'Ring Support & Deep Ring Push-ups' : 'Close-Grip Diamond Push-ups', sets: 3, reps: '8-12', rest_seconds: 75, notes: 'Triceps and inner-chest bodyweight tension.', activation_cue: 'Keep elbows tracking cleanly.' },
+          { name: isAdvanced ? 'Commando / Mixed-Grip Pull-ups' : 'Neutral-Grip Chin-ups', sets: 3, reps: '6-10', rest_seconds: 90, notes: 'Distinct vertical pulling angle and grip.', activation_cue: 'Depress shoulders before pulling.' },
+          { name: 'Wide-Grip Bodyweight Inverted Rows', sets: 3, reps: '10-12', rest_seconds: 75, notes: 'Upper-back and rear-delt horizontal pull.', activation_cue: 'Squeeze shoulder blades together.' },
+          { name: 'Elevated Pike Push-ups (Slow Tempo)', sets: 3, reps: '8-10', rest_seconds: 90, notes: 'Overhead shoulder development without weights.', activation_cue: 'Shrug tall at lockout.' },
+          { name: 'Single-Leg Glute Bridge / Hip Thrust', sets: 3, reps: '12 each leg', rest_seconds: 60, notes: 'Unilateral glute and hamstring work.', activation_cue: 'Drive through heel with level pelvis.' },
+          { name: 'Cossack Squats (Adductor & Hip Strength)', sets: 3, reps: '8-10 each side', rest_seconds: 60, notes: 'Frontal-plane leg strength and hip mobility.', activation_cue: 'Keep planted heel flat.' },
+        ]),
+    { name: 'Dead Bug Core Control', sets: 3, reps: '12-16 total', rest_seconds: 60, notes: 'Spine-friendly anti-extension core control.', activation_cue: 'Pin lower back flat.' },
+    { name: 'Hollow Body Hold', sets: 3, reps: '30-40s', rest_seconds: 60, notes: 'Deep anterior core compression.', activation_cue: 'Tuck ribs toward pelvis.' },
+    { name: 'Side Plank Rotation / Pallof Core Brace', sets: 3, reps: '30s each side', rest_seconds: 60, notes: 'Lateral trunk and anti-rotation stability.', activation_cue: 'Keep hips stacked tall.' },
+    { name: 'Ab Wheel Rollouts (or Plank Walkouts)', sets: 3, reps: '8-12', rest_seconds: 60, notes: 'Anti-extension core bracing.', activation_cue: 'Squeeze glutes cleanly.' },
+    { name: 'Arch Body (Superman) Hold', sets: 3, reps: '30s', rest_seconds: 60, notes: 'Balanced posterior spinal stability.', activation_cue: 'Lift chest and thighs smoothly.' },
+    { name: 'Copenhagen Adductor Plank Hold', sets: 3, reps: '25s each side', rest_seconds: 60, notes: 'Adductor and pelvic core endurance.', activation_cue: 'Keep hips lifted straight.' },
+    { name: 'Prone Y-T-W Scapular Raises', sets: 2, reps: '12-15', rest_seconds: 45, notes: 'Lower-trap and rotator cuff durability.', activation_cue: 'Pull shoulders away from ears.' },
+    { name: 'Band Pull-Aparts (Rear Delt & Scapular Health)', sets: 2, reps: '15-20', rest_seconds: 45, notes: 'Postural upper-back health.', activation_cue: 'Sweep hands wide cleanly.' },
+    { name: 'Standing Single-Leg Calf Raises', sets: 3, reps: '12-15', rest_seconds: 45, notes: 'Full stretch ankle stiffness.', activation_cue: 'Pause cleanly at bottom.' },
+    { name: 'Tibialis Wall Raises (Shin & Knee Protection)', sets: 3, reps: '15-20', rest_seconds: 45, notes: 'Anterior lower-leg balance.', activation_cue: 'Pull toes high smoothly.' },
+  ].filter((c) => !isExerciseUnsafeForAthlete(c.name, exclusions, { ...prefs, trainingType }));
+
+  const seenWeekNames = new Set();
+  const seenWeekEssences = new Set();
+  const seenWeekTags = new Set();
+
+  const days = microcycle.days.map((day) => {
+    if (day?.is_rest_day || !Array.isArray(day?.exercises) || day.exercises.length === 0) return day;
+
+    const isRecovery = isLowCnsDayMeta(day);
+    const category = isRecovery ? 'recovery' : classifyDayCategory(day, exclusions.noLegs);
+    const catPool = [
+      ...buildDurationAccessoryPool({
+        category,
+        trainingType,
+        calibration,
+        prefs,
+        wantsSkills,
+        exclusions,
+        isFatLossOrEndurance,
+        targetMinutes: volumeTarget.targetMinutes,
+        zone2OverrideMinutes: isRecovery ? volumeTarget.recoveryZone2Minutes : volumeTarget.zone2Minutes,
+        isHighFrequency: scheduleFatigue.isHighFrequency,
+        isEveryDay: scheduleFatigue.isEveryDay,
+      }),
+      ...extraVariedPool,
+    ].filter(
+      (c) =>
+        c?.name &&
+        !/\bmin(?:utes?)?\b/i.test(String(c.reps || '')) &&
+        (wantsSkills || !isCalisthenicsSkillExercise(c.name)) &&
+        !isExerciseUnsafeForAthlete(c.name, exclusions, { ...prefs, trainingType })
+    );
+
+    const dayUsedNames = new Set();
+    const dayUsedEssences = new Set();
+    const dayUsedTags = new Set();
+
+    const nextExercises = day.exercises.map((ex, idx) => {
+      const name = String(ex?.name || '').trim();
+      if (!name) return ex;
+      const norm = name.toLowerCase();
+      const isTimedZone = /\bmin(?:utes?)?\b/i.test(String(ex?.reps || '')) || /zone\s*2/i.test(norm);
+      const isDeliberateSkillPractice =
+        wantsSkills &&
+        idx === 0 &&
+        /handstand|planche|front\s*lever|back\s*lever|human\s*flag|muscle[\s-]*up/i.test(norm);
+
+      if (isTimedZone || isDeliberateSkillPractice) {
+        dayUsedNames.add(norm);
+        return ex;
+      }
+
+      const ess = extractMovementEssence(name);
+      const tags = getMovementTags(name).filter((t) => t !== 'zone_2');
+
+      const collidesWeek =
+        seenWeekNames.has(norm) ||
+        (ess && seenWeekEssences.has(ess)) ||
+        tags.some((t) => seenWeekTags.has(t));
+
+      const collidesDay =
+        dayUsedNames.has(norm) ||
+        (ess && dayUsedEssences.has(ess)) ||
+        tags.some((t) => dayUsedTags.has(t));
+
+      if (!collidesWeek && !collidesDay) {
+        dayUsedNames.add(norm);
+        if (ess) dayUsedEssences.add(ess);
+        tags.forEach((t) => dayUsedTags.add(t));
+        seenWeekNames.add(norm);
+        if (ess) seenWeekEssences.add(ess);
+        tags.forEach((t) => seenWeekTags.add(t));
+        return ex;
+      }
+
+      const origPrimary = classifyHeatmapExercise(name)?.primary || 'core';
+      const findFreshAlt = (requireSamePrimary) =>
+        catPool.find((cand) => {
+          const cNorm = cand.name.trim().toLowerCase();
+          const cEss = extractMovementEssence(cand.name);
+          const cTags = getMovementTags(cand.name).filter((t) => t !== 'zone_2');
+          if (dayUsedNames.has(cNorm) || seenWeekNames.has(cNorm)) return false;
+          if (cEss && (dayUsedEssences.has(cEss) || seenWeekEssences.has(cEss))) return false;
+          if (cTags.some((t) => dayUsedTags.has(t) || seenWeekTags.has(t))) return false;
+          if (requireSamePrimary) {
+            const cPrimary = classifyHeatmapExercise(cand.name)?.primary || 'core';
+            if (cPrimary !== origPrimary) return false;
+          }
+          if (isRecovery && classifyExercisePattern(cand).isHeavyAxialSpine) return false;
+          return true;
+        });
+
+      const replacement = findFreshAlt(true) || (idx >= 3 ? findFreshAlt(false) : null);
+      if (replacement) {
+        const rNorm = replacement.name.trim().toLowerCase();
+        const rEss = extractMovementEssence(replacement.name);
+        const rTags = getMovementTags(replacement.name).filter((t) => t !== 'zone_2');
+        dayUsedNames.add(rNorm);
+        if (rEss) dayUsedEssences.add(rEss);
+        rTags.forEach((t) => dayUsedTags.add(t));
+        seenWeekNames.add(rNorm);
+        if (rEss) seenWeekEssences.add(rEss);
+        rTags.forEach((t) => seenWeekTags.add(t));
+
+        const preserveWarmup =
+          idx === 0 && /\bwarm[\s-]?up\b/i.test(String(ex?.notes || ''))
+            ? `${String(ex.notes).split('•')[0].trim()} • `
+            : '';
+
+        return {
+          ...replacement,
+          sets: Math.min(Number(ex.sets) || replacement.sets || 3, Number(replacement.sets) || 3),
+          rest_seconds: Number(ex.rest_seconds) || Number(replacement.rest_seconds) || 60,
+          notes: `${preserveWarmup}${replacement.notes || ex.notes || ''}`.trim(),
+        };
+      }
+
+      dayUsedNames.add(norm);
+      if (ess) dayUsedEssences.add(ess);
+      tags.forEach((t) => dayUsedTags.add(t));
+      return ex;
+    });
+
+    return {
+      ...day,
+      exercises: nextExercises,
+    };
+  });
+
+  return {
+    ...microcycle,
+    days,
+  };
 }
 
 function tailorDaysToScheduleAndGoals(days, options = {}, prefs = {}) {
   const workoutDays = resolveWorkoutDays({ ...options, existingDays: days });
   const targetCount = workoutDays.length;
-  const scheduleFatigue = analyzeScheduleFatigue(workoutDays, prefs.sessionMinutes);
+  const calibration = parseAthleteSkillAndStrengthCalibration(options);
+  const scheduleFatigue = analyzeScheduleFatigue(workoutDays, prefs.sessionMinutes, {
+    level: calibration.effectiveLevel,
+    age: options.age,
+    highFatigue: options.highFatigue,
+  });
+  const volumeTarget = computeSessionVolumeTarget({
+    sessionMinutes: prefs.sessionMinutes,
+    level: calibration.effectiveLevel,
+    age: options.age,
+    scheduleFatigue,
+    highFatigue: options.highFatigue,
+  });
   const trainingType = options.trainingType || 'calisthenics';
   const wantsSkills = hasLearnSkillsGoal({ trainingType, ...options });
   const goalsText = [
@@ -2359,6 +3321,8 @@ function tailorDaysToScheduleAndGoals(days, options = {}, prefs = {}) {
     handstand: /handstand|\bhspu\b/.test(goalsText),
     frontLever: /front[\s-]*lever/.test(goalsText),
     planche: /planche/.test(goalsText),
+    backLever: /back[\s-]*lever/.test(goalsText),
+    humanFlag: /human[\s-]*flag/.test(goalsText),
     lsit: /[lv][\s-]*sit/.test(goalsText),
   };
 
@@ -2369,24 +3333,33 @@ function tailorDaysToScheduleAndGoals(days, options = {}, prefs = {}) {
   const ageNum = Number(options.age);
   const isMasters = Number.isFinite(ageNum) && ageNum >= 45;
   const focusAreas = prefs.focusAreas || {};
-  const exclusions = prefs.exclusions || {};
+  const exclusions = detectUserExclusions(
+    [options.requirements, options.goalDescription].filter(Boolean).join(' ')
+  );
+  const maxRestCeiling = volumeTarget.targetMinutes >= 105 ? 240 : 180;
 
-  // Adjust rep/rest cadence and caps cleanly to reflect goals, age, and frequency fatigue
+  // Adjust rep/rest cadence and caps cleanly to reflect goals, session length, age, and frequency fatigue
   let tunedDays = days.map((day) => ({
     ...day,
     exercises: (day.exercises || []).map((ex, idx) => {
       let updated = { ...ex };
-      if (scheduleFatigue.isEveryDay) {
-        const cap = idx < 2 ? scheduleFatigue.maxSetsPerCompound : scheduleFatigue.maxSetsPerAccessory;
-        updated.sets = Math.min(cap, Math.max(2, Number(updated.sets) || 3));
-      } else if (scheduleFatigue.isHighFrequency) {
+      if (scheduleFatigue.isEveryDay || scheduleFatigue.isHighFrequency || scheduleFatigue.isBeginner) {
         const cap = idx < 2 ? scheduleFatigue.maxSetsPerCompound : scheduleFatigue.maxSetsPerAccessory;
         updated.sets = Math.min(cap, Math.max(2, Number(updated.sets) || 3));
       }
+      const minAdequateRest =
+        idx < 2
+          ? volumeTarget.compoundRestSeconds || 120
+          : idx < 4
+            ? volumeTarget.secondaryRestSeconds || 90
+            : volumeTarget.accessoryRestSeconds || 60;
       if (isFatLossOrEndurance && !String(ex.reps || '').includes('s')) {
-        updated.rest_seconds = Math.max(45, Math.round((Number(ex.rest_seconds) || 75) * 0.8));
+        // Keep adequate compound rest (>=90s) even on fat-loss/endurance plans so force output & technique don't collapse
+        updated.rest_seconds = Math.max(idx < 2 ? 90 : 60, Math.min(maxRestCeiling, minAdequateRest));
       } else if (isStrengthFocused && !String(ex.reps || '').includes('s') && idx < 2) {
-        updated.rest_seconds = Math.max(Number(ex.rest_seconds) || 90, 120);
+        updated.rest_seconds = Math.min(maxRestCeiling, Math.max(Number(ex.rest_seconds) || 120, minAdequateRest));
+      } else {
+        updated.rest_seconds = Math.min(maxRestCeiling, Math.max(Number(ex.rest_seconds) || 60, minAdequateRest));
       }
       if (isMasters) {
         updated.notes = `${updated.notes || ''} Smooth joint control (2-3 RIR).`.trim();
@@ -2395,10 +3368,8 @@ function tailorDaysToScheduleAndGoals(days, options = {}, prefs = {}) {
     }),
   }));
 
-  const calibration = parseAthleteSkillAndStrengthCalibration(options);
-
-  // Inject calibrated skill progression into Day 1/2/3 while fresh (NEVER regressing below mastered level)
-  if (wantsSkills && (skillGoals.muscleUp || skillGoals.handstand || skillGoals.frontLever || skillGoals.planche)) {
+  // Inject ALL requested calibrated skill progressions cleanly across fresh push/pull slots (never drop 2nd skill!)
+  if (wantsSkills) {
     const pushDayIdx = 0;
     const pullDayIdx = trainingType === 'calisthenics' ? 2 : 1;
 
@@ -2407,10 +3378,15 @@ function tailorDaysToScheduleAndGoals(days, options = {}, prefs = {}) {
       if (calibratedHs) {
         tunedDays[pushDayIdx].exercises[0] = calibratedHs;
       }
-    } else if (skillGoals.planche && tunedDays[pushDayIdx]?.exercises?.[0]) {
+    }
+    if (skillGoals.planche && tunedDays[pushDayIdx]?.exercises) {
       const calibratedPlanche = selectCalibratedSkillExercise('planche', calibration, scheduleFatigue.isEveryDay);
       if (calibratedPlanche) {
-        tunedDays[pushDayIdx].exercises[0] = calibratedPlanche;
+        if (skillGoals.handstand && tunedDays[pushDayIdx].exercises.length > 1) {
+          tunedDays[pushDayIdx].exercises[1] = calibratedPlanche;
+        } else {
+          tunedDays[pushDayIdx].exercises[0] = calibratedPlanche;
+        }
       }
     }
 
@@ -2419,62 +3395,26 @@ function tailorDaysToScheduleAndGoals(days, options = {}, prefs = {}) {
       if (calibratedFl) {
         tunedDays[pullDayIdx].exercises[0] = calibratedFl;
       }
-    } else if (skillGoals.muscleUp && tunedDays[pullDayIdx]?.exercises?.[0]) {
+    }
+    if (skillGoals.muscleUp && tunedDays[pullDayIdx]?.exercises) {
       const calibratedMu = selectCalibratedSkillExercise('muscleUp', calibration, scheduleFatigue.isEveryDay);
       if (calibratedMu) {
-        tunedDays[pullDayIdx].exercises[0] = calibratedMu;
+        if (skillGoals.frontLever && tunedDays[pullDayIdx].exercises.length > 1) {
+          tunedDays[pullDayIdx].exercises[1] = calibratedMu;
+        } else {
+          tunedDays[pullDayIdx].exercises[0] = calibratedMu;
+        }
       }
     }
   }
 
-  // Adapt split count (1 to 7 exact days) with zero overlapping fatigue on 5-7 day schedules
-  if (targetCount === 1) {
-    const pick = (dIdx, exIdx = 0) => tunedDays[dIdx]?.exercises?.[exIdx];
-    const combo = [pick(0, 0), pick(1, 0), pick(2, 0), pick(3, 0)].filter(Boolean);
-    tunedDays = [
-      {
-        day_name: `${workoutDays[0]} - Full Body Strength & Conditioning`,
-        workout_type: 'Full Body Total Stimulus',
-        exercises: combo.length >= 3 ? combo : tunedDays[0]?.exercises || [],
-      },
-    ];
-  } else if (targetCount === 2) {
-    const upperCombo = [
-      tunedDays[0]?.exercises?.[0],
-      tunedDays[trainingType === 'calisthenics' ? 2 : 1]?.exercises?.[0],
-      tunedDays[0]?.exercises?.[1],
-      tunedDays[trainingType === 'calisthenics' ? 2 : 1]?.exercises?.[1],
-    ].filter(Boolean);
-    const lowerCoreCombo = [
-      tunedDays[trainingType === 'calisthenics' ? 1 : 2]?.exercises?.[0],
-      tunedDays[trainingType === 'calisthenics' ? 1 : 2]?.exercises?.[1],
-      tunedDays[3]?.exercises?.[0],
-      tunedDays[3]?.exercises?.[tunedDays[3]?.exercises?.length - 1],
-    ].filter(Boolean);
-    tunedDays = [
-      {
-        day_name: `${workoutDays[0]} - Upper Body Strength & Control`,
-        workout_type: 'Upper Body Compound Focus',
-        exercises: upperCombo.length >= 3 ? upperCombo : tunedDays[0]?.exercises || [],
-      },
-      {
-        day_name: `${workoutDays[1]} - Lower Body, Conditioning & Core`,
-        workout_type: 'Lower Body & Core',
-        exercises: lowerCoreCombo.length >= 3 ? lowerCoreCombo : tunedDays[2]?.exercises || [],
-      },
-    ];
-  } else if (targetCount === 3) {
-    tunedDays = tunedDays.slice(0, 3);
-  } else if (targetCount === 4) {
-    // Reorder Push -> Pull -> Legs -> Skill/Full Body when training calisthenics so push/pull/legs stay balanced
-    if (trainingType === 'calisthenics' && tunedDays.length >= 4) {
-      tunedDays = [tunedDays[0], tunedDays[2], tunedDays[1], tunedDays[3]];
-    }
-  } else if (targetCount >= 5) {
-    const pushDay = tunedDays[0];
-    const pullDay = tunedDays[trainingType === 'calisthenics' ? 2 : 1];
-    const legsDay = tunedDays[trainingType === 'calisthenics' ? 1 : 2];
+  // Adapt split count (1 to 7 exact days) with optimal scientific split & zero repeat exercises
+  const pushDay = tunedDays[0];
+  const pullDay = tunedDays[trainingType === 'calisthenics' ? 2 : 1];
+  const legsDay = tunedDays[trainingType === 'calisthenics' ? 1 : 2];
+  const upperSecondaryDay = tunedDays[3];
 
+  const buildSecondaryUpperDay = (weekdayLabel) => {
     const focusLabel = focusAreas.chest
       ? 'Chest & Push Hypertrophy'
       : focusAreas.back
@@ -2487,10 +3427,9 @@ function tailorDaysToScheduleAndGoals(days, options = {}, prefs = {}) {
               ? 'Skill Mastery & Core Control'
               : isFatLossOrEndurance
                 ? 'Metabolic Conditioning & Upper Focus'
-                : 'Weak-Point Hypertrophy & Core';
-
-    const weakPointDay = {
-      day_name: `${workoutDays[4]} - ${focusLabel}`,
+                : 'Upper Hypertrophy & Weak-Point Focus';
+    return {
+      day_name: `${weekdayLabel} - ${focusLabel}`,
       workout_type: focusLabel,
       exercises: buildGoalTailoredDayExercises(trainingType, {
         focusAreas,
@@ -2501,17 +3440,215 @@ function tailorDaysToScheduleAndGoals(days, options = {}, prefs = {}) {
         calibration,
       }),
     };
+  };
 
-    if (targetCount === 5) {
+  if (targetCount === 1) {
+    const pick = (dIdx, exIdx = 0) => tunedDays[dIdx]?.exercises?.[exIdx];
+    const combo = [pick(0, 0), pick(1, 0), pick(2, 0), pick(3, 0)].filter(Boolean);
+    tunedDays = [
+      {
+        day_name: `${workoutDays[0]} - Full Body Strength & Conditioning`,
+        workout_type: 'Full Body Total Stimulus',
+        exercises: combo.length >= 3 ? combo : tunedDays[0]?.exercises || [],
+      },
+    ];
+  } else if (targetCount === 2) {
+    if (exclusions.noLegs) {
+      tunedDays = [
+        { ...pushDay, day_name: `${workoutDays[0]} - Upper Push & Core` },
+        { ...pullDay, day_name: `${workoutDays[1]} - Upper Pull & Arms` },
+      ];
+    } else if (scheduleFatigue.maxConsecutiveDays <= 1) {
+      // Spaced 2-day schedule -> Full Body A & Full Body B (2x/week frequency per muscle, zero repeat lifts)
+      const fbA = [
+        legsDay?.exercises?.[0],
+        pushDay?.exercises?.[0],
+        pullDay?.exercises?.[0],
+        pushDay?.exercises?.[pushDay.exercises.length - 1] || upperSecondaryDay?.exercises?.[upperSecondaryDay.exercises.length - 1],
+      ].filter(Boolean);
+      const fbB = [
+        legsDay?.exercises?.[1] || legsDay?.exercises?.[0],
+        pushDay?.exercises?.[1] || upperSecondaryDay?.exercises?.[0],
+        pullDay?.exercises?.[1] || upperSecondaryDay?.exercises?.[2],
+        buildPosteriorUnilateralDay({ weekday: workoutDays[1], trainingType, exclusions, isFatLossOrEndurance }).exercises?.[2],
+      ].filter(Boolean);
+      tunedDays = [
+        {
+          day_name: `${workoutDays[0]} - Full Body A (Squat, Push & Vertical Pull)`,
+          workout_type: 'Full Body A',
+          exercises: fbA.length >= 3 ? fbA : pushDay?.exercises || [],
+        },
+        {
+          day_name: `${workoutDays[1]} - Full Body B (Posterior, Overhead & Row)`,
+          workout_type: 'Full Body B',
+          exercises: fbB.length >= 3 ? fbB : pullDay?.exercises || [],
+        },
+      ];
+    } else {
+      const upperCombo = [
+        pushDay?.exercises?.[0],
+        pullDay?.exercises?.[0],
+        pushDay?.exercises?.[1],
+        pullDay?.exercises?.[1],
+      ].filter(Boolean);
+      const lowerCoreCombo = [
+        legsDay?.exercises?.[0],
+        legsDay?.exercises?.[1],
+        upperSecondaryDay?.exercises?.[0],
+        upperSecondaryDay?.exercises?.[upperSecondaryDay?.exercises?.length - 1],
+      ].filter(Boolean);
+      tunedDays = [
+        {
+          day_name: `${workoutDays[0]} - Upper Body Strength & Control`,
+          workout_type: 'Upper Body Compound Focus',
+          exercises: upperCombo.length >= 3 ? upperCombo : pushDay?.exercises || [],
+        },
+        {
+          day_name: `${workoutDays[1]} - Lower Body, Conditioning & Core`,
+          workout_type: 'Lower Body & Core',
+          exercises: lowerCoreCombo.length >= 3 ? lowerCoreCombo : legsDay?.exercises || [],
+        },
+      ];
+    }
+  } else if (targetCount === 3) {
+    if (exclusions.noLegs) {
       tunedDays = [
         pushDay,
         pullDay,
-        legsDay,
-        tunedDays[3],
-        weakPointDay,
+        buildSecondaryUpperDay(workoutDays[2]),
       ];
+    } else if (scheduleFatigue.maxConsecutiveDays <= 1) {
+      // Spaced 3-day schedule (e.g. Mon/Wed/Fri) -> Full Body A / B / C hits every muscle 3x/wk with distinct angles!
+      const posteriorDay = buildPosteriorUnilateralDay({
+        weekday: workoutDays[1],
+        trainingType,
+        exclusions,
+        isFatLossOrEndurance,
+      });
+      const fbA = [
+        pushDay?.exercises?.[0],
+        pullDay?.exercises?.[0],
+        legsDay?.exercises?.[0],
+        pushDay?.exercises?.[3] || { name: 'Hollow Body Hold', sets: 3, reps: '30-40s', rest_seconds: 60, notes: 'Anterior core brace.', activation_cue: 'Tuck ribs toward hips.' },
+      ].filter(Boolean);
+      const fbB = [
+        legsDay?.exercises?.[1] || posteriorDay?.exercises?.[1],
+        pushDay?.exercises?.[1] || upperSecondaryDay?.exercises?.[0],
+        pullDay?.exercises?.[1] || upperSecondaryDay?.exercises?.[2],
+        posteriorDay?.exercises?.[3] || { name: 'Side Plank Rotation / Pallof Core Brace', sets: 3, reps: '30s each side', rest_seconds: 60, notes: 'Lateral core stability.', activation_cue: 'Stack hips tall.' },
+      ].filter(Boolean);
+      const fbC = [
+        posteriorDay?.exercises?.[0],
+        upperSecondaryDay?.exercises?.[0] || pushDay?.exercises?.[2],
+        pullDay?.exercises?.[2] || upperSecondaryDay?.exercises?.[2],
+        posteriorDay?.exercises?.[2] || upperSecondaryDay?.exercises?.[upperSecondaryDay.exercises.length - 1],
+      ].filter(Boolean);
+      tunedDays = [
+        {
+          day_name: `${workoutDays[0]} - Full Body A (Primary Strength & Pull)`,
+          workout_type: 'Full Body A',
+          exercises: fbA.length >= 3 ? fbA : pushDay?.exercises || [],
+        },
+        {
+          day_name: `${workoutDays[1]} - Full Body B (Posterior, Incline & Row)`,
+          workout_type: 'Full Body B',
+          exercises: fbB.length >= 3 ? fbB : pullDay?.exercises || [],
+        },
+        {
+          day_name: `${workoutDays[2]} - Full Body C (Unilateral, Overhead & Core)`,
+          workout_type: 'Full Body C',
+          exercises: fbC.length >= 3 ? fbC : legsDay?.exercises || [],
+        },
+      ];
+    } else {
+      // Consecutive 3-day block -> Push / Legs / Pull prevents overlapping upper push/pull back-to-back
+      tunedDays = [pushDay, legsDay, pullDay];
+    }
+  } else if (targetCount === 4) {
+    if (exclusions.noLegs) {
+      const pullB = buildGoalTailoredDayExercises(trainingType, {
+        focusAreas: { back: true, arms: true },
+        wantsSkills,
+        skillGoals,
+        isWeights: trainingType === 'weights',
+        isFatLossOrEndurance,
+        calibration,
+      });
+      tunedDays = [
+        pushDay,
+        pullDay,
+        buildSecondaryUpperDay(workoutDays[2]),
+        {
+          day_name: `${workoutDays[3]} - Upper Pull, Rear Delts & Arms B`,
+          workout_type: 'Upper Pull Hypertrophy B',
+          exercises: pullB,
+        },
+      ];
+    } else {
+      // Gold-standard 4-day Upper A / Lower A / Upper B / Lower B (2x/wk frequency, distinct exercises, zero overlap)
+      const upperA = {
+        day_name: `${workoutDays[0]} - Upper Body A (Primary Push & Vertical Pull)`,
+        workout_type: 'Upper Body A',
+        exercises: [
+          pushDay?.exercises?.[0],
+          pullDay?.exercises?.[0],
+          pushDay?.exercises?.[1],
+          pullDay?.exercises?.[1],
+        ].filter(Boolean),
+      };
+      const lowerA = {
+        ...legsDay,
+        day_name: `${workoutDays[1]} - Lower Body A (Squat, Quads & Core)`,
+        workout_type: 'Lower Body A',
+      };
+      const upperB = buildSecondaryUpperDay(workoutDays[2]);
+      const lowerB = buildPosteriorUnilateralDay({
+        weekday: workoutDays[3],
+        trainingType,
+        exclusions,
+        isFatLossOrEndurance,
+      });
+      tunedDays = [upperA, lowerA, upperB, lowerB];
+    }
+  } else if (targetCount >= 5) {
+    const weakPointDay = buildSecondaryUpperDay(workoutDays[targetCount === 5 ? 3 : 4]);
+    const posteriorDay = exclusions.noLegs
+      ? {
+          day_name: `${workoutDays[targetCount === 5 ? 4 : 5]} - Arms, Rear Delts & Conditioning`,
+          workout_type: 'Upper Arms & Conditioning',
+          exercises: buildGoalTailoredDayExercises(trainingType, {
+            focusAreas: { arms: true, shoulders: true },
+            wantsSkills,
+            skillGoals,
+            isWeights: trainingType === 'weights',
+            isFatLossOrEndurance,
+            calibration,
+          }),
+        }
+      : buildPosteriorUnilateralDay({
+          weekday: workoutDays[targetCount === 5 ? 4 : 5],
+          trainingType,
+          exclusions,
+          isFatLossOrEndurance,
+        });
+
+    if (targetCount === 5) {
+      if (exclusions.noLegs) {
+        const lowCnsMidDay = buildLowCnsRecoveryDay({
+          weekday: workoutDays[2],
+          variant: 1,
+          trainingType,
+          wantsSkills,
+          skillGoals,
+          isFatLossOrEndurance,
+          sessionMinutes: prefs.sessionMinutes,
+        });
+        tunedDays = [pushDay, pullDay, lowCnsMidDay, weakPointDay, posteriorDay];
+      } else {
+        // 5-day PPL + Upper/Lower hybrid: Push, Pull, Legs, Upper B, Lower Posterior B
+        tunedDays = [pushDay, pullDay, legsDay, weakPointDay, posteriorDay];
+      }
     } else if (targetCount === 6) {
-      // 6-day split inserts a dedicated Low-CNS Recovery/Mobility/Core day mid-week before hitting secondary Upper & Posterior days
       const lowCnsMidDay = buildLowCnsRecoveryDay({
         weekday: workoutDays[3],
         variant: 1,
@@ -2521,22 +3658,15 @@ function tailorDaysToScheduleAndGoals(days, options = {}, prefs = {}) {
         isFatLossOrEndurance,
         sessionMinutes: prefs.sessionMinutes,
       });
-      const posteriorDay = buildPosteriorUnilateralDay({
-        weekday: workoutDays[5],
-        trainingType,
-        exclusions,
-        isFatLossOrEndurance,
-      });
       tunedDays = [
         pushDay,
         pullDay,
-        legsDay,
+        exclusions.noLegs ? buildSecondaryUpperDay(workoutDays[2]) : legsDay,
         lowCnsMidDay,
         weakPointDay,
         posteriorDay,
       ];
     } else {
-      // 7-day EVERY DAY split: strict muscle spacing + 2 non-consecutive Low-CNS Active Recovery/Joint-Care days
       const lowCnsMidDay = buildLowCnsRecoveryDay({
         weekday: workoutDays[3],
         variant: 1,
@@ -2545,12 +3675,6 @@ function tailorDaysToScheduleAndGoals(days, options = {}, prefs = {}) {
         skillGoals,
         isFatLossOrEndurance,
         sessionMinutes: prefs.sessionMinutes,
-      });
-      const posteriorDay = buildPosteriorUnilateralDay({
-        weekday: workoutDays[5],
-        trainingType,
-        exclusions,
-        isFatLossOrEndurance,
       });
       const lowCnsEndDay = buildLowCnsRecoveryDay({
         weekday: workoutDays[6],
@@ -2564,13 +3688,33 @@ function tailorDaysToScheduleAndGoals(days, options = {}, prefs = {}) {
       tunedDays = [
         pushDay,
         pullDay,
-        legsDay,
+        exclusions.noLegs ? buildSecondaryUpperDay(workoutDays[2]) : legsDay,
         lowCnsMidDay,
         weakPointDay,
         posteriorDay,
         lowCnsEndDay,
       ];
     }
+  }
+
+  // Apply weekday-specific user directives directly before returning
+  const directives = prefs.dayDirectives || {};
+  if (Object.keys(directives).length > 0) {
+    tunedDays = tunedDays.map((day, idx) => {
+      const wd = workoutDays[idx] || extractWeekdayFromDayName(day?.day_name || '');
+      const dir = wd ? directives[wd] : null;
+      if (!dir) return day;
+      return buildDayFromDirective({
+        weekday: wd,
+        directive: dir,
+        trainingType,
+        calibration,
+        prefs,
+        exclusions,
+        scheduleFatigue,
+        volumeTarget,
+      });
+    });
   }
 
   return applyWorkoutDayNames({ days: tunedDays }, workoutDays).days;
@@ -3526,7 +4670,11 @@ export function buildScientificBaselineWeekOne(options = {}) {
 
   const adaptedDays = tailorDaysToScheduleAndGoals(baseWeek.days, options, prefs);
   const resolvedDays = resolveWorkoutDays({ ...options, existingDays: adaptedDays });
-  const scheduleFatigue = analyzeScheduleFatigue(resolvedDays, prefs.sessionMinutes);
+  const scheduleFatigue = analyzeScheduleFatigue(resolvedDays, prefs.sessionMinutes, {
+    level,
+    age: options.age,
+    highFatigue: options.highFatigue,
+  });
   const focusSummaryParts = [];
   if (scheduleFatigue.isEveryDay) {
     focusSummaryParts.push('7-Day Daily Fatigue-Managed Split');
@@ -3569,58 +4717,102 @@ export function classifyExercisePattern(exercise = {}) {
       name
     );
 
+  const isPureStretchOrCardio =
+    isCardioOrZone2 ||
+    /stretch|90[\s/-]*90|thoracic\s*opener|world'?s\s*greatest|wrist\s*flexor|wall\s*line/.test(name);
+
   const muscles = new Set();
+  const synergistMuscles = new Set();
   if (/bench|push[\s-]*up|dip|chest\s*fly|pec\s*deck|planche|maltese/.test(name)) {
     muscles.add('chest');
+    synergistMuscles.add('shoulders');
+    synergistMuscles.add('triceps');
   }
-  if (/pull[\s-]*up|chin[\s-]*up|row(?:s)?\b|pulldown|lat\s*pulldown|pullover|front\s*lever|muscle[\s-]*up/.test(name) && !/upright\s*row/.test(name)) {
+  if (/pull[\s-]*up|chin[\s-]*up|row(?:s)?\b|pulldown|lat\s*pulldown|pullover|front\s*lever|back\s*lever|muscle[\s-]*up|dead\s*hang/.test(name) && !/upright\s*row/.test(name)) {
     muscles.add('back');
+    synergistMuscles.add('biceps');
+    synergistMuscles.add('traps');
   }
-  if (/overhead\s*press|shoulder\s*press|arnold\s*press|pike\s*push|handstand|hspu|90[\s-]*degree|lateral\s*raise|rear\s*delt|upright\s*row|push\s*press/.test(name)) {
+  if (/overhead\s*(?:barbell\s*|dumbbell\s*)?press|shoulder\s*press|arnold\s*press|military\s*press|pike\s*push|handstand|hspu|90[\s-]*degree|lateral\s*raise|rear\s*delt|upright\s*row|push\s*press|human\s*flag|face\s*pull|y[\s-]*t[\s-]*w/.test(name)) {
     muscles.add('shoulders');
+    if (/press|pike|handstand|hspu|90[\s-]*degree/.test(name)) {
+      synergistMuscles.add('triceps');
+    }
+    if (/face\s*pull|upright\s*row|y[\s-]*t[\s-]*w/.test(name)) {
+      synergistMuscles.add('traps');
+    }
+  }
+  if (/shrug|face\s*pull|rack\s*pull|farmer|band\s*pull[\s-]*apart/.test(name)) {
+    muscles.add('traps');
   }
   if (/squat|lunge|leg\s*extension|step[\s-]*up|pistol|shrimp\s*squat/.test(name)) {
     muscles.add('quads');
+    synergistMuscles.add('posterior_legs');
   }
-  if (/deadlift|\brdl\b|leg\s*curl|nordic|hamstring|glute\s*bridge|hip\s*thrust|calf|soleus/.test(name)) {
+  if (/deadlift|\brdl\b|leg\s*curl|nordic|hamstring|glute\s*bridge|hip\s*thrust|good\s*morning/.test(name)) {
     muscles.add('posterior_legs');
   }
-  if (/bicep|hammer\s*curl|pelican\s*curl/.test(name)) {
+  if (/calf|calves|soleus|tibialis/.test(name)) {
+    muscles.add('calves');
+  }
+  if ((/bicep|curl(?:s)?\b/.test(name)) && !/leg\s*curl|hamstring\s*curl|nordic/.test(name)) {
     muscles.add('biceps');
   }
-  if (/tricep|pushdown|skullcrusher|close[\s-]*grip/.test(name)) {
+  if (/tricep|pushdown|skull\s*crusher|skullcrusher|close[\s-]*grip|kickback/.test(name)) {
     muscles.add('triceps');
+  }
+  if (/hollow\s*body|l[\s-]*sit|v[\s-]*sit|leg\s*raise|knee\s*raise|plank|toes[\s-]*to[\s-]*bar|dragon\s*flag|crunch|ab\s*wheel|woodchopper|dead\s*bug|pallof|copenhagen|arch\s*body|superman/.test(name)) {
+    muscles.add('core');
+  }
+
+  for (const m of muscles) {
+    synergistMuscles.delete(m);
   }
 
   const isHeavyAxialSpine =
-    /\b(?:back\s*squat|front\s*squat|deadlift|sumo\s*deadlift|conventional\s*deadlift|good\s*morning|pendlay\s*row|barbell\s*bent[\s-]*over\s*row|barbell\s*row)\b/.test(
+    /\b(?:back\s*squat|front\s*squat|deadlift|sumo\s*deadlift|conventional\s*deadlift|romanian\s*deadlift|\brdl\b|good\s*morning|pendlay\s*row|barbell\s*bent[\s-]*over\s*row|barbell\s*row|t-?bar\s*row|overhead\s+barbell\s+press|standing\s+overhead\s+(?:barbell\s+)?press|military\s+press|weighted\s+pistol)\b/.test(
       name
     ) && !/chest[\s-]*supported|single[\s-]*arm|cable|dumbbell\s*romanian/.test(name);
+
+  const isHighTendonOrCnsSkill =
+    !isMobilityOrPrehabOrCore &&
+    /\b(?:planche|front\s*lever|back\s*lever|iron\s*cross|maltese|victorian|human\s+flag|muscle[\s-]*up|pelican\s+curl|90[\s-]*degree|back\s*squat|deadlift)\b/.test(
+      name
+    );
 
   return {
     isCardioOrZone2,
     isMobilityOrPrehabOrCore,
+    isPureStretchOrCardio,
     isHardResistance: !isMobilityOrPrehabOrCore && muscles.size > 0,
     isHeavyAxialSpine,
+    isHighTendonOrCnsSkill,
     muscles: Array.from(muscles),
+    synergistMuscles: Array.from(synergistMuscles),
   };
 }
 
 function getDayMuscleVolume(day = {}) {
   const counts = {};
+  const synergistCounts = {};
   let hasHeavyAxial = false;
   let totalHardSets = 0;
+  let highTendonSkillCount = 0;
   for (const ex of day?.exercises || []) {
     const sets = Math.max(0, Number(ex?.sets) || 0);
     const meta = classifyExercisePattern(ex);
     if (meta.isHeavyAxialSpine && sets >= 2) hasHeavyAxial = true;
+    if (meta.isHighTendonOrCnsSkill) highTendonSkillCount += 1;
     if (!meta.isHardResistance) continue;
     totalHardSets += sets;
     for (const m of meta.muscles) {
       counts[m] = (counts[m] || 0) + sets;
     }
+    for (const s of meta.synergistMuscles || []) {
+      synergistCounts[s] = (synergistCounts[s] || 0) + sets;
+    }
   }
-  return { counts, hasHeavyAxial, totalHardSets };
+  return { counts, synergistCounts, hasHeavyAxial, totalHardSets, highTendonSkillCount };
 }
 
 function makeSpineFriendlyReplacement(exercise = {}, trainingType = 'calisthenics') {
@@ -3670,11 +4862,17 @@ export function enforceRecoveryAndStimulusBalance(microcycle, options = {}) {
   const prefs = parseOnboardingPreferences(options);
   const calibration = parseAthleteSkillAndStrengthCalibration(options);
   const resolvedDays = resolveWorkoutDays({ ...options, existingDays: microcycle.days });
-  const scheduleFatigue = analyzeScheduleFatigue(resolvedDays, prefs.sessionMinutes);
+  const scheduleFatigue = analyzeScheduleFatigue(resolvedDays, prefs.sessionMinutes, {
+    level: calibration.effectiveLevel,
+    age: options.age,
+    highFatigue: options.highFatigue,
+  });
   const volumeTarget = computeSessionVolumeTarget({
     sessionMinutes: prefs.sessionMinutes,
     level: calibration.effectiveLevel,
+    age: options.age,
     scheduleFatigue,
+    highFatigue: options.highFatigue,
   });
 
   const trainingType = options.trainingType || 'calisthenics';
@@ -3695,17 +4893,28 @@ export function enforceRecoveryAndStimulusBalance(microcycle, options = {}) {
     planche: /planche/.test(goalsText),
   };
 
+  const weekNum = Number(microcycle?.week_number || options?.weekNumber || 1);
   const isDeloadOrTaper =
     options?.weekConfig?.overload === 'recovery' ||
     options?.weekConfig?.overload === 'taper_pr' ||
+    weekNum === 4 ||
+    weekNum === 8 ||
+    weekNum === 12 ||
     /deload|taper/i.test(String(microcycle?.week_type || ''));
+
+  const maxRestCeiling = volumeTarget.targetMinutes >= 105 ? 240 : 180;
 
   let days = microcycle.days.map((d) => ({
     ...d,
     exercises: Array.isArray(d?.exercises) ? d.exercises.map((e) => ({ ...e })) : [],
   }));
 
-  // 1. Guarantee non-consecutive Low-CNS Recovery days on 6-7 day / high-streak schedules
+  // 1. Circular 7-day High-CNS Streak Breaker & Low-CNS Recovery Protection
+  //    Guarantees <= 3 consecutive high-CNS primary days anywhere in the circular week (including Sun -> Mon!)
+  //    and never overwrites a day with an explicit user_requested_focus (e.g. Wednesday balance day).
+  const isHighCnsPrimaryDay = (day) =>
+    Boolean(day && !day.is_rest_day && !isLowCnsDayMeta(day) && (day.exercises?.length || 0) > 0);
+
   const nonRestIndices = days
     .map((d, i) => ({ d, i }))
     .filter(({ d }) => !d?.is_rest_day && (d?.exercises?.length || 0) > 0)
@@ -3727,49 +4936,98 @@ export function enforceRecoveryAndStimulusBalance(microcycle, options = {}) {
       );
 
     if (!hasValidNonConsecutivePair) {
-      const targetRecov1 = 3; // Thursday
-      const targetRecov2 = 6; // Sunday (separates Sat legs & Mon push across Sun -> Mon wrap-around!)
-      const wd1 = extractWeekdayFromDayName(days[targetRecov1]?.day_name) || WEEKDAYS[targetRecov1] || 'Thursday';
-      const wd2 = extractWeekdayFromDayName(days[targetRecov2]?.day_name) || WEEKDAYS[targetRecov2] || 'Sunday';
-      days[targetRecov1] = buildLowCnsRecoveryDay({
-        weekday: wd1,
-        variant: 1,
-        trainingType,
-        wantsSkills,
-        skillGoals,
-        isFatLossOrEndurance,
-        sessionMinutes: prefs.sessionMinutes,
-      });
-      days[targetRecov2] = buildLowCnsRecoveryDay({
-        weekday: wd2,
-        variant: 2,
-        trainingType,
-        wantsSkills,
-        skillGoals,
-        isFatLossOrEndurance,
-        sessionMinutes: prefs.sessionMinutes,
-      });
-    }
-  } else if ((scheduleFatigue.daysPerWeek === 6 || scheduleFatigue.maxConsecutiveDays >= 5) && nonRestIndices.length >= 5) {
-    const recoveryIndices = days
-      .map((d, i) => (isLowCnsDayMeta(d) ? i : -1))
-      .filter((i) => i >= 0);
-    if (recoveryIndices.length === 0) {
-      const recIdx = Math.min(3, days.length - 1);
-      const wd = extractWeekdayFromDayName(days[recIdx]?.day_name) || WEEKDAYS[recIdx] || 'Thursday';
-      days[recIdx] = buildLowCnsRecoveryDay({
-        weekday: wd,
-        variant: 1,
-        trainingType,
-        wantsSkills,
-        skillGoals,
-        isFatLossOrEndurance,
-        sessionMinutes: prefs.sessionMinutes,
+      const candidateSlots = [3, 6, 2, 5, 1, 4, 0].filter(
+        (idx) => idx < days.length && !days[idx]?.user_requested_focus
+      );
+      const chosen = [];
+      for (const s of candidateSlots) {
+        if (chosen.length === 0) {
+          chosen.push(s);
+        } else {
+          const dist = Math.abs(s - chosen[0]);
+          if (dist >= 2 && dist <= 5) {
+            chosen.push(s);
+            break;
+          }
+        }
+      }
+      chosen.forEach((slotIdx, vIdx) => {
+        if (isLowCnsDayMeta(days[slotIdx])) return;
+        const wd = extractWeekdayFromDayName(days[slotIdx]?.day_name) || WEEKDAYS[slotIdx] || 'Thursday';
+        days[slotIdx] = buildLowCnsRecoveryDay({
+          weekday: wd,
+          variant: vIdx + 1,
+          trainingType,
+          wantsSkills,
+          skillGoals,
+          isFatLossOrEndurance,
+          sessionMinutes: prefs.sessionMinutes,
+        });
       });
     }
   }
 
-  // 2. Optimize ordering across primary (non-recovery) slots if AI ordered overlapping days back-to-back
+  // Break any remaining circular high-CNS streak >= 4 days (handles arbitrary 4-6 day schedules like Mon-Thu-Fri-Sat-Sun!)
+  for (let guard = 0; guard < 4; guard++) {
+    const weekdaySlotMap = new Array(7).fill(-1);
+    days.forEach((d, idx) => {
+      if (isHighCnsPrimaryDay(d)) {
+        const wdIdx = getDayWeekdayIndex(d, idx);
+        if (wdIdx >= 0 && wdIdx < 7) weekdaySlotMap[wdIdx] = idx;
+      }
+    });
+
+    // Scan doubled circular calendar for longest streak of >= 4 consecutive high-CNS weekdays
+    let bestStart = -1;
+    let bestLen = 0;
+    let curStart = -1;
+    let curLen = 0;
+    for (let w = 0; w < 14; w++) {
+      if (weekdaySlotMap[w % 7] >= 0) {
+        if (curLen === 0) curStart = w;
+        curLen++;
+        if (curLen > bestLen && curLen <= 7) {
+          bestLen = curLen;
+          bestStart = curStart;
+        }
+      } else {
+        curLen = 0;
+        curStart = -1;
+      }
+    }
+
+    if (bestLen < 4 || bestStart < 0) break;
+
+    // Pick midpoint day in the streak without user_requested_focus to convert to Low-CNS recovery
+    const streakDayIndices = [];
+    for (let offset = 0; offset < bestLen; offset++) {
+      const dIdx = weekdaySlotMap[(bestStart + offset) % 7];
+      if (dIdx >= 0 && !streakDayIndices.includes(dIdx)) {
+        streakDayIndices.push(dIdx);
+      }
+    }
+    const midOrder = [];
+    const mid = Math.floor(streakDayIndices.length / 2);
+    for (let k = 0; k < streakDayIndices.length; k++) {
+      const pick = k % 2 === 0 ? mid + Math.floor(k / 2) : mid - Math.ceil(k / 2);
+      if (pick >= 0 && pick < streakDayIndices.length) midOrder.push(streakDayIndices[pick]);
+    }
+    const targetIdx = midOrder.find((idx) => !days[idx]?.user_requested_focus);
+    if (targetIdx === undefined) break;
+
+    const wd = extractWeekdayFromDayName(days[targetIdx]?.day_name) || WEEKDAYS[targetIdx] || 'Thursday';
+    days[targetIdx] = buildLowCnsRecoveryDay({
+      weekday: wd,
+      variant: (guard % 2) + 1,
+      trainingType,
+      wantsSkills,
+      skillGoals,
+      isFatLossOrEndurance,
+      sessionMinutes: prefs.sessionMinutes,
+    });
+  }
+
+  // 2. Optimize ordering across primary (non-recovery, non-weekday-locked) slots if overlapping days are back-to-back
   const scoreAdjacentOverlaps = (candidateDays) => {
     let penalty = 0;
     for (let i = 0; i < candidateDays.length; i++) {
@@ -3786,7 +5044,7 @@ export function enforceRecoveryAndStimulusBalance(microcycle, options = {}) {
       const volB = getDayMuscleVolume(b);
       if (volA.hasHeavyAxial && volB.hasHeavyAxial) penalty += 10;
       for (const m of ['chest', 'back', 'shoulders', 'quads', 'posterior_legs']) {
-        if ((volA.counts[m] || 0) >= 4 && (volB.counts[m] || 0) >= 4) {
+        if ((volA.counts[m] || 0) >= 3 && (volB.counts[m] || 0) >= 3) {
           penalty += 8;
         }
       }
@@ -3796,7 +5054,9 @@ export function enforceRecoveryAndStimulusBalance(microcycle, options = {}) {
 
   if (scoreAdjacentOverlaps(days) > 0 && days.length >= 4) {
     const primaryIndices = days
-      .map((d, i) => (!d?.is_rest_day && !isLowCnsDayMeta(d) && (d?.exercises?.length || 0) > 0 ? i : -1))
+      .map((d, i) =>
+        !d?.is_rest_day && !isLowCnsDayMeta(d) && !d?.user_requested_focus && (d?.exercises?.length || 0) > 0 ? i : -1
+      )
       .filter((i) => i >= 0);
 
     if (primaryIndices.length >= 3 && primaryIndices.length <= 5) {
@@ -3826,7 +5086,7 @@ export function enforceRecoveryAndStimulusBalance(microcycle, options = {}) {
     }
   }
 
-  // 3. Adjacent calendar-day muscle & axial spine spacing guard (including Sunday -> Monday!)
+  // 3. Adjacent calendar-day muscle, synergist & axial spine spacing guard (including Sunday -> Monday!)
   for (let i = 0; i < days.length; i++) {
     const a = days[i];
     if (a?.is_rest_day || isLowCnsDayMeta(a) || !a?.exercises?.length) continue;
@@ -3842,7 +5102,9 @@ export function enforceRecoveryAndStimulusBalance(microcycle, options = {}) {
 
       const volA = getDayMuscleVolume(a);
       const heavyMusclesA = new Set(
-        ['chest', 'back', 'shoulders', 'quads', 'posterior_legs'].filter((m) => (volA.counts[m] || 0) >= 4)
+        ['chest', 'back', 'shoulders', 'quads', 'posterior_legs'].filter(
+          (m) => (volA.counts[m] || 0) >= 3 || (volA.synergistCounts?.[m] || 0) >= 5
+        )
       );
 
       let nextExercisesB = b.exercises.map((ex) => ({ ...ex }));
@@ -3858,7 +5120,7 @@ export function enforceRecoveryAndStimulusBalance(microcycle, options = {}) {
         });
       }
 
-      // Cap any overlapping primary muscle that received >=4 heavy sets on day A so day B doesn't re-fatigue it (<48h)
+      // Cap any overlapping primary muscle that received >=3 heavy sets (or >=5 synergist sets) on day A
       if (heavyMusclesA.size > 0 && nextExercisesB.length > 3) {
         nextExercisesB = nextExercisesB
           .map((ex, idx) => {
@@ -3866,8 +5128,6 @@ export function enforceRecoveryAndStimulusBalance(microcycle, options = {}) {
             if (!meta.isHardResistance) return ex;
             const overlapsHeavyA = meta.muscles.some((m) => heavyMusclesA.has(m));
             if (!overlapsHeavyA) return ex;
-            // If day B has >= 3 other non-overlapping exercises, trim this back-to-back overlapping accessory;
-            // otherwise cap at light 2 sets for recovery safety
             const nonOverlappingCount = nextExercisesB.filter((other) => {
               const om = classifyExercisePattern(other);
               return !om.muscles.some((m) => heavyMusclesA.has(m));
@@ -3891,58 +5151,102 @@ export function enforceRecoveryAndStimulusBalance(microcycle, options = {}) {
     }
   }
 
-  // 4. Per-session & weekly MRV ceilings (prevents overtraining even at 3h x 7d) + MEV stimulus floor
+  // Cap high-tendon/CNS skills at max 2 per session to prevent elbow/wrist/bicep tendonitis
+  days = days.map((day) => {
+    if (day?.is_rest_day || !Array.isArray(day?.exercises) || day.exercises.length <= 2) return day;
+    let tendonSkillSeen = 0;
+    const cappedExercises = day.exercises.map((ex) => {
+      const meta = classifyExercisePattern(ex);
+      if (meta.isHighTendonOrCnsSkill) {
+        tendonSkillSeen++;
+        if (tendonSkillSeen > 2) {
+          return {
+            ...ex,
+            sets: Math.min(2, Number(ex.sets) || 2),
+            rest_seconds: Math.min(maxRestCeiling, Math.max(120, Number(ex.rest_seconds) || 120)),
+            notes: `${ex?.notes ? `${ex.notes} • ` : ''}Light technical quality cap (2-3 RIR) to protect tendons across multi-skill session.`,
+          };
+        }
+      }
+      return ex;
+    });
+    return { ...day, exercises: cappedExercises };
+  });
+
+  // 4. Per-session & weekly MRV ceilings (HARD 23 sets/week/muscle cap + level/age/fatigue/deload scaled)
+  const HARD_WEEKLY_MUSCLE_CAP = 23;
   const MRV_BY_LEVEL = {
-    beginner: { perMuscle: 12, weeklyTotal: 55 },
-    intermediate: { perMuscle: 16, weeklyTotal: 82 },
-    advanced: { perMuscle: 20, weeklyTotal: 98 },
-    elite: { perMuscle: 22, weeklyTotal: 108 },
+    beginner: { perMuscle: 10, weeklyTotal: 44 },
+    intermediate: { perMuscle: 15, weeklyTotal: 72 },
+    advanced: { perMuscle: 18, weeklyTotal: 88 },
+    elite: { perMuscle: 20, weeklyTotal: 96 },
   };
   const levelCaps = MRV_BY_LEVEL[calibration.effectiveLevel] || MRV_BY_LEVEL.intermediate;
+  const ageNum = Number(options.age) || 0;
+  const ageScale = ageNum >= 55 ? 0.8 : ageNum >= 45 ? 0.88 : 1;
+  const fatigueScale = options.highFatigue ? 0.8 : 1;
   const deloadScale = isDeloadOrTaper ? 0.6 : 1;
-  const mrvPerMuscle = Math.max(6, Math.round(levelCaps.perMuscle * deloadScale));
-  const weeklyHardTotalCap = Math.max(24, Math.round(levelCaps.weeklyTotal * deloadScale));
+
+  const mrvPerMuscle = Math.min(
+    HARD_WEEKLY_MUSCLE_CAP,
+    Math.max(5, Math.round(levelCaps.perMuscle * ageScale * fatigueScale * deloadScale))
+  );
+  const weeklyHardTotalCap = Math.max(
+    18,
+    Math.round(levelCaps.weeklyTotal * ageScale * fatigueScale * deloadScale)
+  );
   const dailyHardCap = Math.max(
-    6,
-    Math.round((volumeTarget.maxHardResistanceSets || scheduleFatigue.maxHardSetsPerSession || 20) * deloadScale)
+    5,
+    Math.round((volumeTarget.maxHardResistanceSets || scheduleFatigue.maxHardSetsPerSession || 18) * deloadScale)
   );
   const dailyHardMinFloor = isDeloadOrTaper
     ? 4
     : volumeTarget.targetMinutes >= 60
-      ? 10
+      ? 9
       : volumeTarget.targetMinutes >= 38
-        ? 8
-        : 6;
+        ? 7
+        : 5;
 
-  // 4a. Daily hard resistance ceiling & MEV floor
+  // 4a. Daily hard resistance ceiling, MEV floor & adequate rest floor
   days = days.map((day) => {
     if (day?.is_rest_day || !day?.exercises?.length) return day;
     const isRecovery = isLowCnsDayMeta(day);
     let exercises = day.exercises.map((e) => ({ ...e }));
 
     if (isRecovery) {
-      // Keep recovery days strictly 2-3 RIR and <= 3 sets per movement
       exercises = exercises.map((ex) => {
         const meta = classifyExercisePattern(ex);
         if (meta.isCardioOrZone2) return ex;
         return {
           ...ex,
           sets: Math.min(3, Math.max(1, Number(ex.sets) || 2)),
+          rest_seconds: Math.min(120, Math.max(45, Number(ex.rest_seconds) || 60)),
         };
       });
       return { ...day, exercises };
     }
 
-    // Clamp individual lift sets to scheduleFatigue max
+    // Clamp individual lift sets to scheduleFatigue max & enforce adequate rest intervals
     exercises = exercises.map((ex, idx) => {
       const meta = classifyExercisePattern(ex);
       if (meta.isCardioOrZone2) return ex;
       const maxExSets =
         idx < 2 ? scheduleFatigue.maxSetsPerCompound : scheduleFatigue.maxSetsPerAccessory;
       const curSets = Math.max(1, Number(ex.sets) || 3);
+      const minAdequateRest =
+        idx < 2
+          ? volumeTarget.compoundRestSeconds || 120
+          : idx < 4
+            ? volumeTarget.secondaryRestSeconds || 90
+            : volumeTarget.accessoryRestSeconds || 60;
+      const curRest = Math.max(45, Number(ex.rest_seconds) || 60);
       return {
         ...ex,
         sets: Math.min(isDeloadOrTaper ? Math.max(2, maxExSets - 1) : maxExSets, curSets),
+        rest_seconds:
+          volumeTarget.targetMinutes > 35
+            ? Math.min(maxRestCeiling, Math.max(curRest, minAdequateRest))
+            : Math.min(maxRestCeiling, curRest),
       };
     });
 
@@ -3959,7 +5263,15 @@ export function enforceRecoveryAndStimulusBalance(microcycle, options = {}) {
         const meta = classifyExercisePattern(exercises[i]);
         if (!meta.isHardResistance) continue;
         const curSets = Number(exercises[i].sets) || 0;
-        const minKeep = i < 2 ? 3 : 2;
+        const minKeep = isDeloadOrTaper
+          ? i < 2
+            ? 2
+            : 1
+          : i < 2
+            ? scheduleFatigue.isBeginner
+              ? 2
+              : 3
+            : 2;
         if (curSets > minKeep) {
           exercises[i] = { ...exercises[i], sets: curSets - 1 };
           trimmed = true;
@@ -3967,9 +5279,8 @@ export function enforceRecoveryAndStimulusBalance(microcycle, options = {}) {
         }
       }
       if (!trimmed) {
-        // Drop lowest-priority trailing redundant hard accessory (>= index 4)
         let droppedIdx = -1;
-        for (let i = exercises.length - 1; i >= 4; i--) {
+        for (let i = exercises.length - 1; i >= 3; i--) {
           if (classifyExercisePattern(exercises[i]).isHardResistance) {
             droppedIdx = i;
             break;
@@ -4018,65 +5329,154 @@ export function enforceRecoveryAndStimulusBalance(microcycle, options = {}) {
     return { ...day, exercises };
   });
 
-  // 4b. Weekly per-muscle MRV cap & weekly total hard set ceiling
+  // 4b. Hard Weekly <=23 Sets Per Muscle Group Enforcement + Level MRV & Weekly Total Ceilings
+  //     Counts ALL non-rest days (including low_cns days), ALL muscle groups (including core/arms/traps/calves),
+  //     direct sets, conservative synergist overlap, AND exact MuscleHeatmap weighted splits.
+  const HEATMAP_CAPS = Object.fromEntries(
+    MUSCLE_GROUPS.map((mg) => [
+      mg.id,
+      Math.min(
+        HARD_WEEKLY_MUSCLE_CAP,
+        Math.max(5, Math.round(mg.mrv * (isDeloadOrTaper ? 0.72 : 1)))
+      ),
+    ])
+  );
+  const overlapHardCap = Math.min(
+    HARD_WEEKLY_MUSCLE_CAP,
+    Math.max(8, Math.round(HARD_WEEKLY_MUSCLE_CAP * (isDeloadOrTaper ? 0.75 : 1)))
+  );
+
   const computeWeeklyUsage = () => {
-    const byMuscle = {};
-    let total = 0;
+    const directByMuscle = {};
+    const overlapByMuscle = {};
+    const heatmapByMuscle = {};
+    let totalHard = 0;
+
     for (const day of days) {
-      if (day?.is_rest_day || isLowCnsDayMeta(day)) continue;
-      for (const ex of day?.exercises || []) {
+      if (day?.is_rest_day || !Array.isArray(day?.exercises) || day.exercises.length === 0) continue;
+      const isRecovery = isLowCnsDayMeta(day);
+
+      for (const ex of day.exercises) {
         const meta = classifyExercisePattern(ex);
-        if (!meta.isHardResistance) continue;
-        const s = Number(ex?.sets) || 0;
-        total += s;
+        const heatmapClass = classifyHeatmapExercise(ex?.name || '');
+        const heatmapSets = Math.max(1, Number(ex?.sets) || 3);
+
+        if (heatmapClass?.split) {
+          for (const [mId, weight] of Object.entries(heatmapClass.split)) {
+            const eff = Math.round(heatmapSets * weight * 10) / 10;
+            heatmapByMuscle[mId] = Math.round(((heatmapByMuscle[mId] || 0) + eff) * 10) / 10;
+          }
+        }
+
+        if (meta.isPureStretchOrCardio) continue;
+        const s = Math.max(1, Number(ex?.sets) || 0);
+        if (!isRecovery && meta.isHardResistance) {
+          totalHard += s;
+        }
         for (const m of meta.muscles) {
-          byMuscle[m] = (byMuscle[m] || 0) + s;
+          directByMuscle[m] = (directByMuscle[m] || 0) + s;
+          overlapByMuscle[m] = (overlapByMuscle[m] || 0) + s;
+        }
+        for (const syn of meta.synergistMuscles || []) {
+          overlapByMuscle[syn] = Math.round(((overlapByMuscle[syn] || 0) + s * 0.5) * 10) / 10;
         }
       }
     }
-    return { byMuscle, total };
+
+    return { directByMuscle, overlapByMuscle, heatmapByMuscle, totalHard };
   };
 
-  for (let pass = 0; pass < 40; pass++) {
+  for (let pass = 0; pass < 300; pass++) {
     const usage = computeWeeklyUsage();
-    const overMuscle = Object.keys(usage.byMuscle).find((m) => usage.byMuscle[m] > mrvPerMuscle);
-    const overTotal = usage.total > weeklyHardTotalCap;
-    if (!overMuscle && !overTotal) break;
+    const overHeatmapMuscle = Object.keys(usage.heatmapByMuscle).find(
+      (m) => usage.heatmapByMuscle[m] > (HEATMAP_CAPS[m] ?? HARD_WEEKLY_MUSCLE_CAP)
+    );
+    const overDirectMuscle = Object.keys(usage.directByMuscle).find((m) => {
+      const cap = ['chest', 'back', 'shoulders', 'quads', 'posterior_legs'].includes(m)
+        ? mrvPerMuscle
+        : Math.min(HARD_WEEKLY_MUSCLE_CAP, Math.max(mrvPerMuscle, 14));
+      return usage.directByMuscle[m] > cap;
+    });
+    const overOverlapMuscle = Object.keys(usage.overlapByMuscle).find(
+      (m) => usage.overlapByMuscle[m] > overlapHardCap
+    );
+    const overTotal = usage.totalHard > weeklyHardTotalCap;
+
+    if (!overHeatmapMuscle && !overDirectMuscle && !overOverlapMuscle && !overTotal) break;
+
+    const sortedDayIndices = days
+      .map((day, idx) => ({
+        idx,
+        isRecovery: isLowCnsDayMeta(day) ? 1 : 0,
+        totalSets: (day?.exercises || []).reduce((acc, ex) => acc + (Number(ex?.sets) || 0), 0),
+      }))
+      .sort((a, b) => a.isRecovery - b.isRecovery || b.totalSets - a.totalSets)
+      .map((item) => item.idx);
+
+    const matchesTarget = (ex) => {
+      if (overHeatmapMuscle) {
+        const split = classifyHeatmapExercise(ex?.name || '')?.split;
+        return Boolean(split && split[overHeatmapMuscle] > 0);
+      }
+      const meta = classifyExercisePattern(ex);
+      if (overDirectMuscle) {
+        return !meta.isPureStretchOrCardio && meta.muscles.includes(overDirectMuscle);
+      }
+      if (overOverlapMuscle) {
+        return (
+          !meta.isPureStretchOrCardio &&
+          (meta.muscles.includes(overOverlapMuscle) ||
+            (meta.synergistMuscles || []).includes(overOverlapMuscle))
+        );
+      }
+      return meta.isHardResistance;
+    };
 
     let reduced = false;
-    // Trim 1 set from the highest-index accessory across primary days hitting overMuscle (or highest volume day)
-    for (let dIdx = days.length - 1; dIdx >= 0 && !reduced; dIdx--) {
-      const day = days[dIdx];
-      if (day?.is_rest_day || isLowCnsDayMeta(day) || !day?.exercises?.length) continue;
-      for (let eIdx = day.exercises.length - 1; eIdx >= 1; eIdx--) {
-        const ex = day.exercises[eIdx];
-        const meta = classifyExercisePattern(ex);
-        if (!meta.isHardResistance) continue;
-        if (overMuscle && !meta.muscles.includes(overMuscle)) continue;
-        const curSets = Number(ex.sets) || 0;
-        const minKeep = eIdx === 0 ? 3 : 2;
-        if (curSets > minKeep) {
-          days[dIdx].exercises[eIdx] = { ...ex, sets: curSets - 1 };
-          reduced = true;
-          break;
-        }
-      }
-    }
-    if (!reduced) {
-      // Remove lowest-priority redundant accessory (>= index 4) on highest-volume day hitting overMuscle
-      for (let dIdx = days.length - 1; dIdx >= 0 && !reduced; dIdx--) {
+
+    // Pass 1: trim sets down to minKeep (preserving >=2 on lead lift first, >=1 on others)
+    for (const strictFloor of [true, false]) {
+      if (reduced) break;
+      for (const dIdx of sortedDayIndices) {
+        if (reduced) break;
         const day = days[dIdx];
-        if (day?.is_rest_day || isLowCnsDayMeta(day) || !day?.exercises?.length) continue;
-        for (let eIdx = day.exercises.length - 1; eIdx >= 4; eIdx--) {
-          const meta = classifyExercisePattern(day.exercises[eIdx]);
-          if (!meta.isHardResistance) continue;
-          if (overMuscle && !meta.muscles.includes(overMuscle)) continue;
-          days[dIdx].exercises.splice(eIdx, 1);
-          reduced = true;
-          break;
+        if (day?.is_rest_day || !day?.exercises?.length) continue;
+        if (!overHeatmapMuscle && !overDirectMuscle && !overOverlapMuscle && isLowCnsDayMeta(day)) {
+          continue;
+        }
+        for (let eIdx = day.exercises.length - 1; eIdx >= 0; eIdx--) {
+          const ex = day.exercises[eIdx];
+          if (!matchesTarget(ex)) continue;
+          const curSets = Number(ex.sets) || 0;
+          const minKeep = strictFloor ? (isDeloadOrTaper ? 1 : eIdx === 0 ? 2 : 1) : 1;
+          if (curSets > minKeep) {
+            days[dIdx].exercises[eIdx] = { ...ex, sets: curSets - 1 };
+            reduced = true;
+            break;
+          }
         }
       }
     }
+
+    // Pass 2: if every matching exercise is already at 1 set, splice lowest-priority offender (never leaving 0 sets!)
+    if (!reduced) {
+      for (const minIdxKeep of [2, 1, 0]) {
+        if (reduced) break;
+        for (const dIdx of sortedDayIndices) {
+          if (reduced) break;
+          const day = days[dIdx];
+          if (day?.is_rest_day || !day?.exercises?.length) continue;
+          for (let eIdx = day.exercises.length - 1; eIdx >= minIdxKeep; eIdx--) {
+            if (eIdx === 0 && day.exercises.length <= 1) continue;
+            if (!matchesTarget(day.exercises[eIdx])) continue;
+            days[dIdx].exercises.splice(eIdx, 1);
+            reduced = true;
+            break;
+          }
+        }
+      }
+    }
+
     if (!reduced) break;
   }
 
@@ -4131,7 +5531,14 @@ export function applyPostWorkoutAdaptation({
     Number(currentProgram?.macrocycle?.athlete_profile?.session_minutes) ||
     parseSessionMinutesFromText(`${requirements} ${currentProgram?.goal || ''}`) ||
     60;
-  const scheduleFatigue = analyzeScheduleFatigue(resolvedWorkoutDays, effectiveSessionMinutes);
+  const level = currentProgram?.fitness_level || 'intermediate';
+  const age = currentProgram?.macrocycle?.athlete_profile?.age;
+  const highFatigue = trajectory === 'recovering';
+  const scheduleFatigue = analyzeScheduleFatigue(resolvedWorkoutDays, effectiveSessionMinutes, {
+    level,
+    age,
+    highFatigue,
+  });
 
   const targetWeekday = extractWeekdayFromDayName(dayName || '');
   const targetSuffix = stripLeadingDayPrefix(dayName || '').toLowerCase();
@@ -4190,6 +5597,11 @@ export function applyPostWorkoutAdaptation({
           isEveryDay: scheduleFatigue.isEveryDay,
           isRecoveryDay,
           sessionMinutes: effectiveSessionMinutes,
+          level,
+          age,
+          highFatigue,
+          maxSetsPerCompound: scheduleFatigue.maxSetsPerCompound,
+          maxSetsPerAccessory: scheduleFatigue.maxSetsPerAccessory,
         });
 
         return {
@@ -4237,7 +5649,9 @@ export function applyPostWorkoutAdaptation({
       },
       {
         trainingType,
-        level: currentProgram?.fitness_level || 'intermediate',
+        level,
+        age,
+        highFatigue,
         fitnessGoals,
         weightGoals,
         goalDescription: currentProgram?.goal,
@@ -4310,6 +5724,7 @@ export function evaluateLiveWorkoutPerformance({
   let totalCompletedSets = 0;
   let outperformedCount = 0;
   let underperformedCount = 0;
+  let hardCount = 0;
 
   const adjustedExercises = safePlanned.map((ex, idx) => {
     const logged =
@@ -4331,6 +5746,7 @@ export function evaluateLiveWorkoutPerformance({
     const loggedWeight = Number(logged?.weight_achieved);
     const hasLoggedWeight = Number.isFinite(loggedWeight) && loggedWeight > 0;
     const effort = String(logged?.effort || '').toLowerCase().trim();
+    if (effort === 'hard') hardCount++;
 
     let exerciseStatus = 'steady';
     const nextEx = { ...ex };
@@ -4341,7 +5757,7 @@ export function evaluateLiveWorkoutPerformance({
     } else if (isCustomLoggedReps && achievedNums.length > 0 && plannedRepMeta.min !== null) {
       const avgAchieved =
         achievedNums.reduce((sum, n) => sum + n, 0) / achievedNums.length;
-      if (avgAchieved >= plannedRepMeta.max + 1) {
+      if (avgAchieved >= plannedRepMeta.max + 1 && effort !== 'hard') {
         exerciseStatus = 'harder';
         outperformedCount++;
       } else if (avgAchieved >= plannedRepMeta.max && effort !== 'hard') {
@@ -4357,6 +5773,8 @@ export function evaluateLiveWorkoutPerformance({
       } else if (effort === 'hard' && avgAchieved <= plannedRepMeta.min) {
         exerciseStatus = 'easier';
         underperformedCount++;
+      } else if (effort === 'hard') {
+        exerciseStatus = 'hard_hold';
       }
     } else if (effort === 'easy' && setsCompleted >= plannedSets) {
       exerciseStatus = 'harder';
@@ -4364,6 +5782,8 @@ export function evaluateLiveWorkoutPerformance({
     } else if (effort === 'hard' && setsCompleted <= plannedSets) {
       exerciseStatus = 'easier';
       underperformedCount++;
+    } else if (effort === 'hard') {
+      exerciseStatus = 'hard_hold';
     }
 
     const setCap =
@@ -4381,7 +5801,7 @@ export function evaluateLiveWorkoutPerformance({
 
     if (exerciseStatus === 'harder') {
       const currentMax = plannedRepMeta.max ?? 10;
-      if (!plannedRepMeta.unit && currentMax >= 15 && plannedSets < setCap && !scheduleFatigue?.isEveryDay) {
+      if (!plannedRepMeta.unit && currentMax >= 15 && plannedSets < setCap && !scheduleFatigue?.isEveryDay && !scheduleFatigue?.isBeginner) {
         nextEx.sets = plannedSets + 1;
         nextEx.reps = bumpRepString(ex?.reps, 1, 5);
       } else {
@@ -4401,8 +5821,13 @@ export function evaluateLiveWorkoutPerformance({
         nextEx.sets = Math.min(setCap, plannedSets);
         nextEx.reps = bumpRepString(ex?.reps, -1, -5);
       }
-      nextEx.rest_seconds = Math.min(180, (Number(ex?.rest_seconds) || 75) + 15);
+      nextEx.rest_seconds = Math.min(240, (Number(ex?.rest_seconds) || 75) + 15);
       nextEx.notes = `${cleanPreviousNotes ? `${cleanPreviousNotes} • ` : ''}Live adaptation: Scaled target down slightly to rebuild clean reps with full recovery.`;
+    } else if (exerciseStatus === 'hard_hold') {
+      nextEx.sets = Math.min(setCap, plannedSets);
+      nextEx.reps = ex?.reps;
+      nextEx.rest_seconds = Math.min(240, (Number(ex?.rest_seconds) || 75) + 15);
+      nextEx.notes = `${cleanPreviousNotes ? `${cleanPreviousNotes} • ` : ''}Live adaptation: Effort rated hard — held reps steady and added +15s rest to protect recovery.`;
     } else {
       // Matched all prescribed sets cleanly -> apply steady progressive overload step
       nextEx.sets = Math.min(setCap, plannedSets);
@@ -4414,7 +5839,7 @@ export function evaluateLiveWorkoutPerformance({
 
     return {
       ...nextEx,
-      _adaptationStatus: exerciseStatus,
+      _adaptationStatus: exerciseStatus === 'hard_hold' ? 'steady' : exerciseStatus,
     };
   });
 
@@ -4424,7 +5849,11 @@ export function evaluateLiveWorkoutPerformance({
   let trajectory = 'steady';
   let direction = 'steady';
 
-  if (completionRatio < 0.85 || underperformedCount > outperformedCount) {
+  if (
+    completionRatio < 0.85 ||
+    underperformedCount > outperformedCount ||
+    (safePlanned.length > 0 && hardCount / safePlanned.length >= 0.5)
+  ) {
     trajectory = 'recovering';
     direction = 'easier';
   } else if (outperformedCount > underperformedCount) {
@@ -4501,7 +5930,10 @@ export function applyLivePerformanceAdaptation({
     Number(user?.session_minutes) ||
     parseSessionMinutesFromText(`${user?.training_requirements || ''} ${currentProgram?.goal || ''}`) ||
     60;
-  const scheduleFatigue = analyzeScheduleFatigue(workoutDays, effectiveSessionMinutes);
+  const scheduleFatigue = analyzeScheduleFatigue(workoutDays, effectiveSessionMinutes, {
+    level: currentProgram?.fitness_level || user?.fitness_level || 'intermediate',
+    age: currentProgram?.macrocycle?.athlete_profile?.age || user?.age,
+  });
 
   const evaluation = evaluateLiveWorkoutPerformance({
     plannedExercises,

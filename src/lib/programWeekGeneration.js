@@ -220,6 +220,23 @@ function rpcObject(data) {
  * ============================================================
  */
 
+function detectSystemicFatigueFromLogs(recentLogs = []) {
+  if (!Array.isArray(recentLogs) || recentLogs.length === 0) return false;
+  let highFatigueSessions = 0;
+  for (const log of recentLogs.slice(0, 4)) {
+    if (!log) continue;
+    const text = `${log.post_workout_checkin || ''} ${log.ai_adjustment_notes || ''}`.toLowerCase();
+    const hasTextSignal = /\b(?:exhaust|fatigue|burnout|overtrain|drained|worn\s*out|too\s*heavy|couldn'?t\s*finish|rpe\s*10)\b/.test(text);
+    const completed = Array.isArray(log.exercises_completed) ? log.exercises_completed : [];
+    const hardExCount = completed.filter((ex) => String(ex?.effort || '').toLowerCase() === 'hard').length;
+    const hardRatio = completed.length > 0 ? hardExCount / completed.length : 0;
+    if (hasTextSignal || hardRatio >= 0.5) {
+      highFatigueSessions++;
+    }
+  }
+  return highFatigueSessions >= 2;
+}
+
 function buildPromptData(
   profile,
   freshProgram,
@@ -282,6 +299,8 @@ function buildPromptData(
     parseSessionMinutesFromText(`${requirements} ${goalDescription}`) ||
     60;
 
+  const highFatigue = detectSystemicFatigueFromLogs(recentLogs);
+
   return {
     firstName: profile?.first_name || 'Athlete',
     language: profile?.language || 'English',
@@ -305,6 +324,7 @@ function buildPromptData(
     weightGoals,
     workoutDays,
     sessionMinutes,
+    highFatigue,
     movementBaseline,
     recentLogs: Array.isArray(recentLogs) ? recentLogs : [],
     previousWeekSummary,
@@ -984,6 +1004,16 @@ async function generateOneWeek(
    * Never trust the model to choose the correct week number.
    */
 
+  const weekConfig = {
+    weekNumber,
+    overload:
+      weekNumber === 4 || weekNumber === 8
+        ? 'recovery'
+        : weekNumber === 12
+          ? 'taper_pr'
+          : 'volume',
+  };
+
   const calibrationOptions = {
     trainingType,
     level: promptData.level,
@@ -998,9 +1028,11 @@ async function generateOneWeek(
     gender: promptData.gender,
     workoutDays: promptData.workoutDays,
     sessionMinutes: promptData.sessionMinutes,
+    highFatigue: promptData.highFatigue,
     movementBaseline,
     recentLogs,
     weekNumber,
+    weekConfig,
   };
 
   const sanitizedMicrocycle = sanitizeMicrocycleExclusions(
@@ -1017,7 +1049,11 @@ async function generateOneWeek(
 
       week_type:
         microcycle.week_type ||
-        (weekNumber % 4 === 0 ? 'Deload' : 'Progression'),
+        (weekNumber === 4 || weekNumber === 8
+          ? 'Deload'
+          : weekNumber === 12
+            ? 'Taper'
+            : 'Progression'),
     },
     calibrationOptions
   );
@@ -1161,8 +1197,13 @@ export async function ensureCurrentProgramWeek(
         requirements: user?.training_requirements || '',
         equipment: user?.available_equipment || '',
         currentSkills: user?.current_skills || '',
-        age: user?.age,
+        age: user?.age || programMacrocycle?.athlete_profile?.age,
         gender: user?.gender,
+        sessionMinutes:
+          Number(user?.session_minutes) ||
+          Number(programMacrocycle?.athlete_profile?.session_minutes) ||
+          parseSessionMinutesFromText(`${user?.training_requirements || ''} ${program.goal || ''}`) ||
+          undefined,
         workoutDays: expansionWorkoutDays,
       });
 

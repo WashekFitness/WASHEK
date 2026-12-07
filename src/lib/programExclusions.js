@@ -260,6 +260,7 @@ export function detectUserExclusions(text = '') {
       noCalfRaises: false,
       noPlyoOrJumping: false,
       noRunning: false,
+      noCardio: false,
       noHanging: false,
       customExcludedTerms: [],
     };
@@ -299,6 +300,8 @@ export function detectUserExclusions(text = '') {
       hasAvoid('(?:jump(?:ing|s)?|plyo(?:metrics?)?|box\\s+jumps?|burpees?)'),
     noRunning:
       hasAvoid('(?:run(?:ning)?|jog(?:ging)?|sprint(?:ing|s)?|treadmill)'),
+    noCardio:
+      hasAvoid('(?:cardio|conditioning|zone\\s*2|hiit|cycling|biking|jump\\s+rope)'),
     noHanging:
       hasAvoid('(?:hanging\\s+(?:leg|knee)\\s+raises?|dead\\s+hangs?|hanging)'),
     customExcludedTerms: extractCustomExcludedTerms(text),
@@ -395,6 +398,7 @@ export function isExerciseUnsafeForAthlete(name = '', exclusions = {}, prefs = {
   if (exclusions.noCalfRaises && /\bcalf\b/.test(lower)) return true;
   if (exclusions.noPlyoOrJumping && /\bjump|plyo|burpee/.test(lower)) return true;
   if (exclusions.noRunning && /\brun|sprint|jog|treadmill/.test(lower)) return true;
+  if (exclusions.noCardio && /\b(?:zone\s*2|cardio|conditioning|stationary\s*bike|brisk\s*walk|jump\s*rope|shadow\s*conditioning|hiit)\b/.test(lower)) return true;
   if (exclusions.noHanging && /\bhanging\b|dead\s+hang/.test(lower)) return true;
 
   if (Array.isArray(exclusions.customExcludedTerms) && exclusions.customExcludedTerms.length > 0) {
@@ -406,7 +410,19 @@ export function isExerciseUnsafeForAthlete(name = '', exclusions = {}, prefs = {
   // Equipment constraints
   if (eq.bodyweightOnly && /barbell|dumbbell|cable|machine|pulldown|leg\s+press|goblet/.test(lower)) return true;
   if (eq.noBarbell && /\bbarbell\b/.test(lower)) return true;
+  if (eq.noDumbbells && /\bdumbbells?\b/.test(lower)) return true;
+  if (
+    eq.noBench &&
+    /\b(?:(?:flat|incline|decline|dumbbell|barbell)\s+)?bench\s+(?:press|dips?|fly)|chest[\s-]?supported\s+dumbbell|incline\s+dumbbell|standing\s+incline\s+dumbbell\b/.test(
+      lower
+    ) &&
+    !/floor\s+press/.test(lower)
+  ) {
+    return true;
+  }
   if (eq.noCablesOrMachines && /\b(?:cable|machine|lat\s+pulldown|leg\s+press|face\s+pull|pushdown)\b/.test(lower)) return true;
+  if (eq.noBands && /\bband(?:ed|s)?\b/.test(lower)) return true;
+  if (eq.noRings && /\bring(?:s)?\b/.test(lower)) return true;
   if (eq.noPullupBar && /\bpull[\s-]?up|chin[\s-]?up|hanging|dead\s+hang\b/.test(lower)) return true;
   if (eq.noDipBars && /\bparallel\s+bar\s+dips?|weighted\s+(?:parallel\s+bar\s+)?dips?\b/.test(lower)) return true;
 
@@ -451,12 +467,28 @@ export function isExerciseUnsafeForAthlete(name = '', exclusions = {}, prefs = {
  */
 export const PREMIER_UPPER_WEIGHTS = [
   {
+    name: 'Neutral-Grip Dumbbell Floor Press',
+    sets: 3,
+    reps: '8-10',
+    rest_seconds: 90,
+    notes: 'Control 3s eccentric until triceps touch floor, press cleanly without bench dependency.',
+    activation_cue: 'Keep elbows tucked at 45-degree angle and lats packed.',
+  },
+  {
     name: 'Incline Dumbbell Bench Press',
     sets: 3,
     reps: '8-10',
     rest_seconds: 90,
     notes: 'Set bench to 30 degrees. Control 3s eccentric and press to full pectoral contraction.',
     activation_cue: 'Keep elbows tucked at 45-degree angle.',
+  },
+  {
+    name: 'Standing Dumbbell Overhead Press',
+    sets: 3,
+    reps: '8-10',
+    rest_seconds: 90,
+    notes: 'Press vertically overhead without arching lumbar spine, 1-2 RIR.',
+    activation_cue: 'Squeeze glutes and brace ribs tightly toward pelvis.',
   },
   {
     name: 'Chest-Supported Dumbbell Row',
@@ -475,12 +507,12 @@ export const PREMIER_UPPER_WEIGHTS = [
     activation_cue: 'Depress traps and isolate medial deltoids.',
   },
   {
-    name: 'Standing Incline Dumbbell Bicep Curl',
+    name: 'Standing Dumbbell Bicep Curls',
     sets: 3,
     reps: '10-12',
     rest_seconds: 60,
-    notes: 'Deep stretch at bottom, supinate wrists at top for peak bicep contraction.',
-    activation_cue: 'Keep upper arms strictly perpendicular to floor.',
+    notes: 'Full elbow extension at bottom, supinate wrists cleanly at top without swinging.',
+    activation_cue: 'Keep upper arms pinned cleanly beside ribs.',
   },
   {
     name: 'Triceps Cable Rope Pushdowns',
@@ -776,7 +808,7 @@ export function sanitizeMicrocycleExclusions(microcycle, options = {}) {
         activation_cue: 'Depress shoulder blades away from ears.',
       });
     } else if (/pull[\s-]?up|chin[\s-]?up|\brow\b|pulldown|curl|skullcrusher|triceps/.test(lower)) {
-      if (allowWeightsHere && !inj.lowerBackSensitive) {
+      if (allowWeightsHere && !inj.lowerBackSensitive && !eq.noBench && !eq.noDumbbells) {
         candidates.push({
           name: 'Chest-Supported Dumbbell Row',
           sets,
@@ -786,14 +818,26 @@ export function sanitizeMicrocycleExclusions(microcycle, options = {}) {
           activation_cue: 'Retract shoulder blades before driving elbows back.',
         });
       }
+      if (allowWeightsHere && !eq.noDumbbells) {
+        candidates.push({
+          name: 'Single-Arm Supported Dumbbell Row',
+          sets,
+          reps: '8-12 each',
+          rest_seconds: 75,
+          notes: 'Brace free hand on sturdy support or knee, pull elbow cleanly toward hip.',
+          activation_cue: 'Keep torso square and depress shoulder blade.',
+        });
+      }
       candidates.push({
         name: allowWeightsHere && !eq.noCablesOrMachines
           ? 'Neutral-Grip Lat Pulldown'
-          : 'Inverted Australian Pull-ups',
+          : eq.noPullupBar && eq.noRings
+            ? 'Prone Y-T-W Scapular Raises (or Doorway Towel Rows)'
+            : 'Inverted Australian Pull-ups',
         sets,
-        reps: '10-12',
+        reps: eq.noPullupBar && eq.noRings && (!allowWeightsHere || eq.noCablesOrMachines) ? '12-15' : '10-12',
         rest_seconds: 75,
-        notes: 'Smooth vertical/scapular pull respecting discipline & joint comfort.',
+        notes: 'Smooth vertical/scapular pull respecting discipline, equipment & joint comfort.',
         activation_cue: 'Lead with elbows and depress shoulder blades.',
       });
     }
@@ -898,12 +942,19 @@ export function sanitizeMicrocycleExclusions(microcycle, options = {}) {
   const prefsForSchedule = prefs;
   const scheduleFatigue = analyzeScheduleFatigue(
     resolvedDaysForSchedule,
-    prefsForSchedule.sessionMinutes
+    prefsForSchedule.sessionMinutes,
+    {
+      level: options.level || options.fitnessLevel || 'intermediate',
+      age: options.age,
+      highFatigue: options.highFatigue,
+    }
   );
   const volumeTarget = computeSessionVolumeTarget({
     sessionMinutes: prefsForSchedule.sessionMinutes,
     level: options.level || options.fitnessLevel || 'intermediate',
+    age: options.age,
     scheduleFatigue,
+    highFatigue: options.highFatigue,
   });
 
   const updatedDays = microcycle.days.map((day) => {
@@ -1010,6 +1061,7 @@ export function sanitizeMicrocycleExclusions(microcycle, options = {}) {
     return {
       ...day,
       ...(isLowCnsDay ? { fatigue_tier: 'low_cns' } : {}),
+      ...(day?.user_requested_focus ? { user_requested_focus: day.user_requested_focus } : {}),
       day_name: dayName,
       workout_type: workoutType,
       exercises,

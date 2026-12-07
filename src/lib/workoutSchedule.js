@@ -211,9 +211,14 @@ export function resolveWorkoutDays(options = {}) {
 
 /**
  * Analyzes a weekly workout day schedule for consecutive training streaks and
- * high-frequency systemic/CNS fatigue risk (e.g. 5, 6, or 7 days/week).
+ * high-frequency systemic/CNS fatigue risk (e.g. 5, 6, or 7 days/week),
+ * modulated by athlete experience level, age (masters), and recent fatigue flags.
  */
-export function analyzeScheduleFatigue(workoutDaysInput = [], sessionMinutesInput = null) {
+export function analyzeScheduleFatigue(
+  workoutDaysInput = [],
+  sessionMinutesInput = null,
+  profileOptions = {}
+) {
   const workoutDays = resolveWorkoutDays({ workoutDays: workoutDaysInput });
   const count = workoutDays.length;
   const activeIndices = new Set(workoutDays.map((d) => WEEKDAYS.indexOf(d)).filter((i) => i >= 0));
@@ -233,43 +238,72 @@ export function analyzeScheduleFatigue(workoutDaysInput = [], sessionMinutesInpu
     maxConsecutiveDays = Math.min(7, maxConsecutiveDays);
   }
 
+  const levelStr = String(
+    profileOptions?.level || profileOptions?.fitnessLevel || 'intermediate'
+  )
+    .trim()
+    .toLowerCase();
+  const isBeginner = levelStr === 'beginner';
+  const ageNum = Number(profileOptions?.age);
+  const isMasters45 = Number.isFinite(ageNum) && ageNum >= 45;
+  const isMasters55 = Number.isFinite(ageNum) && ageNum >= 55;
+  const highFatigue = Boolean(profileOptions?.highFatigue);
+
   const isEveryDay = count === 7;
-  const isHighFrequency = count >= 6 || maxConsecutiveDays >= 5;
+  const isHighFrequency = count >= 6 || maxConsecutiveDays >= 4;
   const parsedDuration = Number(sessionMinutesInput);
   const hasMicroBudget = Number.isFinite(parsedDuration) && parsedDuration > 0 && parsedDuration <= 25;
   const hasExtendedBudget = Number.isFinite(parsedDuration) && parsedDuration >= 70;
   const hasLongBudget = Number.isFinite(parsedDuration) && parsedDuration >= 105;
   const hasMarathonBudget = Number.isFinite(parsedDuration) && parsedDuration >= 140;
 
-  const maxSetsPerCompound = hasMicroBudget
+  let maxSetsPerCompound = hasMicroBudget
     ? 3
-    : isEveryDay
-      ? (hasLongBudget ? 4 : 3)
-      : count >= 5 || hasExtendedBudget
-        ? (hasLongBudget ? 4 : 4)
-        : 4;
-  const maxSetsPerAccessory = hasMicroBudget
-    ? 2
-    : isEveryDay
+    : isBeginner
       ? 3
-      : count === 6
-        ? (hasExtendedBudget ? 3 : 3)
-        : hasMarathonBudget
+      : isEveryDay
+        ? (hasLongBudget ? 4 : 3)
+        : count >= 5 || hasExtendedBudget
+          ? (isMasters55 ? 3 : 4)
+          : 4;
+  let maxSetsPerAccessory = hasMicroBudget
+    ? 2
+    : isBeginner
+      ? (hasLongBudget ? 3 : 2)
+      : isEveryDay || count === 6
+        ? 3
+        : hasMarathonBudget && !isMasters45
           ? 4
           : 3;
-  const maxHardSetsPerSession = hasMicroBudget
+
+  let maxHardSetsPerSession = hasMicroBudget
     ? 9
     : isEveryDay
-      ? (hasMarathonBudget ? 20 : hasLongBudget ? 18 : hasExtendedBudget ? 16 : 15)
+      ? (hasMarathonBudget ? 19 : hasLongBudget ? 17 : hasExtendedBudget ? 15 : 14)
       : count === 6
-        ? (hasMarathonBudget ? 21 : hasLongBudget ? 19 : 17)
+        ? (hasMarathonBudget ? 20 : hasLongBudget ? 18 : 16)
         : hasMarathonBudget
-          ? 24
+          ? 22
           : hasLongBudget
-            ? 22
+            ? 20
             : hasExtendedBudget
-              ? 20
-              : 18;
+              ? 18
+              : 17;
+
+  if (isBeginner) {
+    maxHardSetsPerSession = Math.min(maxHardSetsPerSession, hasMicroBudget ? 8 : hasLongBudget ? 14 : 13);
+  } else if (isMasters55) {
+    maxHardSetsPerSession = Math.max(8, Math.round(maxHardSetsPerSession * 0.8));
+  } else if (isMasters45) {
+    maxHardSetsPerSession = Math.max(9, Math.round(maxHardSetsPerSession * 0.88));
+  }
+
+  if (highFatigue) {
+    maxSetsPerCompound = Math.max(2, maxSetsPerCompound - 1);
+    maxSetsPerAccessory = Math.max(2, maxSetsPerAccessory - 1);
+    maxHardSetsPerSession = Math.max(8, Math.round(maxHardSetsPerSession * 0.8));
+  }
+
   const maxExercisesPerSession = hasMicroBudget
     ? 3
     : hasMarathonBudget
@@ -278,11 +312,7 @@ export function analyzeScheduleFatigue(workoutDaysInput = [], sessionMinutesInpu
         ? (isEveryDay ? 9 : 10)
         : hasExtendedBudget
           ? (isEveryDay ? 8 : 9)
-          : isEveryDay
-            ? 6
-            : count === 6
-              ? 6
-              : 6;
+          : 6;
 
   return {
     workoutDays,
@@ -290,6 +320,10 @@ export function analyzeScheduleFatigue(workoutDaysInput = [], sessionMinutesInpu
     maxConsecutiveDays,
     isEveryDay,
     isHighFrequency,
+    isBeginner,
+    isMasters45,
+    isMasters55,
+    highFatigue,
     maxSetsPerCompound,
     maxSetsPerAccessory,
     maxHardSetsPerSession,
@@ -305,7 +339,9 @@ export function analyzeScheduleFatigue(workoutDaysInput = [], sessionMinutesInpu
 export function computeSessionVolumeTarget({
   sessionMinutes = null,
   level = 'intermediate',
+  age = null,
   scheduleFatigue = null,
+  highFatigue = false,
 } = {}) {
   const numericMins = Number(sessionMinutes);
   const explicit = Number.isFinite(numericMins) && numericMins >= 15;
@@ -313,43 +349,65 @@ export function computeSessionVolumeTarget({
   const isEveryDay = Boolean(scheduleFatigue?.isEveryDay);
   const isHighFrequency = Boolean(scheduleFatigue?.isHighFrequency || isEveryDay);
   const isBeginner = String(level || '').toLowerCase() === 'beginner';
+  const ageNum = Number(age);
+  const isMasters = Number.isFinite(ageNum) && ageNum >= 45;
+
+  const scaleHardCap = (rawCap) => {
+    let cap = rawCap;
+    if (isBeginner) cap = Math.min(cap, targetMinutes <= 35 ? 10 : targetMinutes >= 105 ? 13 : 12);
+    else if (isMasters) cap = Math.round(cap * 0.85);
+    if (highFatigue) cap = Math.round(cap * 0.8);
+    return Math.max(6, cap);
+  };
+
+  const scaleMinSets = (rawMin, maxCap) => {
+    let minS = isBeginner ? Math.min(rawMin, Math.max(6, maxCap - 3)) : rawMin;
+    if (isMasters || highFatigue) minS = Math.min(minS, Math.max(6, maxCap - 2));
+    return Math.max(6, Math.min(minS, maxCap));
+  };
 
   if (targetMinutes >= 165) {
-    // 165–180 min (3 hours): optimal non-overtraining strength/hypertrophy volume + full rest + prehab + extended Zone 2 work capacity
+    const hardCap = scaleHardCap(isEveryDay ? 16 : isHighFrequency ? 17 : 18);
     return {
       targetMinutes,
       explicit,
       tier: 'marathon',
-      minExercises: isEveryDay ? 8 : 10,
-      maxExercises: isEveryDay ? 10 : 12,
-      minSets: isEveryDay ? 16 : isBeginner ? 16 : 18,
-      maxSets: isEveryDay ? 22 : isBeginner ? 20 : 24,
-      maxHardResistanceSets: isEveryDay ? 20 : isHighFrequency ? 21 : isBeginner ? 18 : 24,
-      compoundSets: isEveryDay ? 4 : isBeginner ? 3 : 4,
-      secondarySets: 3,
-      accessorySets: 3,
-      zone2Minutes: isEveryDay ? 50 : 40,
+      minExercises: isEveryDay ? 6 : 7,
+      maxExercises: isEveryDay ? 8 : 9,
+      minSets: scaleMinSets(13, hardCap),
+      maxSets: hardCap,
+      maxHardResistanceSets: hardCap,
+      compoundSets: isBeginner ? 3 : isEveryDay ? 3 : 4,
+      secondarySets: isBeginner ? 2 : 3,
+      accessorySets: isBeginner ? 2 : 3,
+      compoundRestSeconds: 210,
+      secondaryRestSeconds: 150,
+      accessoryRestSeconds: 90,
+      zone2Minutes: isEveryDay || isBeginner ? 45 : 35,
       recoveryExercises: 6,
       recoveryMinutes: isEveryDay ? 120 : 100,
-      recoveryZone2Minutes: isEveryDay ? 55 : 40,
+      recoveryZone2Minutes: isEveryDay ? 50 : 40,
     };
   }
 
   if (targetMinutes >= 135) {
-    // 135–164 min (2.5 hours): Extended 5-block session balancing stimulus and CNS longevity
+    const hardCap = scaleHardCap(isEveryDay ? 15 : isHighFrequency ? 16 : 18);
     return {
       targetMinutes,
       explicit,
       tier: 'ultra',
-      minExercises: isEveryDay ? 7 : 9,
-      maxExercises: isEveryDay ? 9 : 11,
-      minSets: isEveryDay ? 15 : isBeginner ? 15 : 18,
-      maxSets: isEveryDay ? 20 : isBeginner ? 19 : 23,
-      maxHardResistanceSets: isEveryDay ? 18 : isHighFrequency ? 20 : isBeginner ? 18 : 23,
-      compoundSets: isEveryDay ? 4 : isBeginner ? 3 : 4,
-      secondarySets: 3,
-      accessorySets: 3,
-      zone2Minutes: isEveryDay ? 40 : 30,
+      minExercises: isEveryDay ? 6 : 7,
+      maxExercises: isEveryDay ? 8 : 9,
+      minSets: scaleMinSets(13, hardCap),
+      maxSets: hardCap,
+      maxHardResistanceSets: hardCap,
+      compoundSets: isBeginner ? 3 : isEveryDay ? 3 : 4,
+      secondarySets: isBeginner ? 2 : 3,
+      accessorySets: isBeginner ? 2 : 3,
+      compoundRestSeconds: 210,
+      secondaryRestSeconds: 150,
+      accessoryRestSeconds: 90,
+      zone2Minutes: isEveryDay || isBeginner ? 35 : 25,
       recoveryExercises: 6,
       recoveryMinutes: 95,
       recoveryZone2Minutes: isEveryDay ? 45 : 35,
@@ -357,20 +415,23 @@ export function computeSessionVolumeTarget({
   }
 
   if (targetMinutes >= 105) {
-    // 105–134 min (2 hours): Comprehensive 4-block session
+    const hardCap = scaleHardCap(isEveryDay ? 15 : isHighFrequency ? 16 : 17);
     return {
       targetMinutes,
       explicit,
       tier: 'extended',
-      minExercises: isEveryDay ? 6 : 8,
-      maxExercises: isEveryDay ? 8 : 10,
-      minSets: isEveryDay ? 15 : isBeginner ? 14 : 17,
-      maxSets: isEveryDay ? 19 : isBeginner ? 18 : 22,
-      maxHardResistanceSets: isEveryDay ? 18 : isHighFrequency ? 19 : 22,
-      compoundSets: isEveryDay ? 3 : 4,
-      secondarySets: 3,
-      accessorySets: 3,
-      zone2Minutes: isEveryDay ? 25 : 20,
+      minExercises: isEveryDay ? 6 : 6,
+      maxExercises: isEveryDay ? 7 : 8,
+      minSets: scaleMinSets(12, hardCap),
+      maxSets: hardCap,
+      maxHardResistanceSets: hardCap,
+      compoundSets: isBeginner || isEveryDay ? 3 : 4,
+      secondarySets: isBeginner ? 2 : 3,
+      accessorySets: isBeginner ? 2 : 3,
+      compoundRestSeconds: 180,
+      secondaryRestSeconds: 135,
+      accessoryRestSeconds: 90,
+      zone2Minutes: isEveryDay || isBeginner ? 25 : 20,
       recoveryExercises: 6,
       recoveryMinutes: Math.min(85, Math.round(targetMinutes * 0.7)),
       recoveryZone2Minutes: 30,
@@ -378,20 +439,23 @@ export function computeSessionVolumeTarget({
   }
 
   if (targetMinutes >= 85) {
-    // 85–104 min (90 min): Extended multi-block session
+    const hardCap = scaleHardCap(isEveryDay ? 14 : isHighFrequency ? 16 : 17);
     return {
       targetMinutes,
       explicit,
       tier: 'long_90',
-      minExercises: isEveryDay ? 6 : 7,
-      maxExercises: isEveryDay ? 7 : 9,
-      minSets: isEveryDay ? 14 : 18,
-      maxSets: isEveryDay ? 19 : 23,
-      maxHardResistanceSets: isEveryDay ? 17 : isHighFrequency ? 19 : 22,
-      compoundSets: isEveryDay ? 3 : 4,
-      secondarySets: 3,
-      accessorySets: 3,
-      zone2Minutes: 15,
+      minExercises: isEveryDay ? 5 : 6,
+      maxExercises: isEveryDay ? 7 : 8,
+      minSets: scaleMinSets(12, hardCap),
+      maxSets: hardCap,
+      maxHardResistanceSets: hardCap,
+      compoundSets: isBeginner || isEveryDay ? 3 : 4,
+      secondarySets: isBeginner ? 2 : 3,
+      accessorySets: isBeginner ? 2 : 3,
+      compoundRestSeconds: 180,
+      secondaryRestSeconds: 120,
+      accessoryRestSeconds: 90,
+      zone2Minutes: isBeginner ? 20 : 15,
       recoveryExercises: 6,
       recoveryMinutes: 65,
       recoveryZone2Minutes: 25,
@@ -399,20 +463,23 @@ export function computeSessionVolumeTarget({
   }
 
   if (targetMinutes >= 68) {
-    // 68–84 min (75 min): Structured extended session
+    const hardCap = scaleHardCap(isEveryDay ? 14 : isHighFrequency ? 15 : 16);
     return {
       targetMinutes,
       explicit,
       tier: 'long_75',
-      minExercises: isEveryDay ? 5 : 6,
-      maxExercises: isEveryDay ? 7 : 8,
-      minSets: isEveryDay ? 14 : 16,
-      maxSets: isEveryDay ? 18 : 21,
-      maxHardResistanceSets: isEveryDay ? 16 : isHighFrequency ? 18 : 20,
-      compoundSets: isEveryDay ? 3 : 4,
-      secondarySets: 3,
-      accessorySets: 3,
-      zone2Minutes: 10,
+      minExercises: isEveryDay ? 5 : 5,
+      maxExercises: isEveryDay ? 6 : 7,
+      minSets: scaleMinSets(12, hardCap),
+      maxSets: hardCap,
+      maxHardResistanceSets: hardCap,
+      compoundSets: isBeginner || isEveryDay ? 3 : 4,
+      secondarySets: isBeginner ? 2 : 3,
+      accessorySets: isBeginner ? 2 : 3,
+      compoundRestSeconds: 150,
+      secondaryRestSeconds: 105,
+      accessoryRestSeconds: 75,
+      zone2Minutes: isBeginner ? 15 : 10,
       recoveryExercises: 5,
       recoveryMinutes: 50,
       recoveryZone2Minutes: 20,
@@ -420,19 +487,22 @@ export function computeSessionVolumeTarget({
   }
 
   if (targetMinutes >= 50) {
-    // 50–67 min (60 min / Standard full session)
+    const hardCap = scaleHardCap(isEveryDay ? 13 : isHighFrequency ? 15 : 16);
     return {
       targetMinutes,
       explicit,
       tier: 'standard',
       minExercises: isEveryDay ? 4 : 5,
       maxExercises: isEveryDay ? 5 : 6,
-      minSets: isEveryDay ? 13 : 15,
-      maxSets: isEveryDay ? 17 : 20,
-      maxHardResistanceSets: isEveryDay ? 15 : isHighFrequency ? 17 : 19,
-      compoundSets: isEveryDay ? 3 : 4,
-      secondarySets: 3,
-      accessorySets: 3,
+      minSets: scaleMinSets(11, hardCap),
+      maxSets: hardCap,
+      maxHardResistanceSets: hardCap,
+      compoundSets: isBeginner || isEveryDay ? 3 : 4,
+      secondarySets: isBeginner ? 2 : 3,
+      accessorySets: isBeginner ? 2 : 3,
+      compoundRestSeconds: 135,
+      secondaryRestSeconds: 90,
+      accessoryRestSeconds: 60,
       zone2Minutes: 10,
       recoveryExercises: 4,
       recoveryMinutes: 40,
@@ -441,19 +511,22 @@ export function computeSessionVolumeTarget({
   }
 
   if (targetMinutes >= 38) {
-    // 38–49 min (45 min): Compact focused session
+    const hardCap = scaleHardCap(isEveryDay ? 12 : 14);
     return {
       targetMinutes,
       explicit,
       tier: 'compact',
       minExercises: 4,
       maxExercises: 5,
-      minSets: 12,
-      maxSets: 16,
-      maxHardResistanceSets: isEveryDay ? 14 : 16,
+      minSets: scaleMinSets(10, hardCap),
+      maxSets: hardCap,
+      maxHardResistanceSets: hardCap,
       compoundSets: 3,
-      secondarySets: 3,
-      accessorySets: 3,
+      secondarySets: isBeginner ? 2 : 3,
+      accessorySets: isBeginner ? 2 : 3,
+      compoundRestSeconds: 120,
+      secondaryRestSeconds: 90,
+      accessoryRestSeconds: 60,
       zone2Minutes: 0,
       recoveryExercises: 4,
       recoveryMinutes: 35,
@@ -462,19 +535,22 @@ export function computeSessionVolumeTarget({
   }
 
   if (targetMinutes >= 26) {
-    // 26–37 min (30 min): Express session
+    const hardCap = scaleHardCap(isEveryDay ? 10 : 12);
     return {
       targetMinutes,
       explicit,
       tier: 'express',
       minExercises: 3,
       maxExercises: 4,
-      minSets: 9,
-      maxSets: 13,
-      maxHardResistanceSets: isEveryDay ? 12 : 13,
+      minSets: scaleMinSets(8, hardCap),
+      maxSets: hardCap,
+      maxHardResistanceSets: hardCap,
       compoundSets: 3,
-      secondarySets: 3,
+      secondarySets: 2,
       accessorySets: 2,
+      compoundRestSeconds: 90,
+      secondaryRestSeconds: 75,
+      accessoryRestSeconds: 60,
       zone2Minutes: 0,
       recoveryExercises: 3,
       recoveryMinutes: 25,
@@ -493,8 +569,11 @@ export function computeSessionVolumeTarget({
     maxSets: 9,
     maxHardResistanceSets: 9,
     compoundSets: 3,
-    secondarySets: 3,
+    secondarySets: 2,
     accessorySets: 2,
+    compoundRestSeconds: 75,
+    secondaryRestSeconds: 60,
+    accessoryRestSeconds: 45,
     zone2Minutes: 0,
     recoveryExercises: 3,
     recoveryMinutes: 20,
@@ -684,8 +763,89 @@ function hasPartInjury(text = '', partPattern) {
 }
 
 /**
+ * Parses explicit weekday-specific training requests from user text, e.g.:
+ * - "I want Wednesday to be a balance day, training handstands and overall balance"
+ * - "Make Friday a cardio and core day"
+ * - "Monday chest & arms, Wednesday legs"
+ */
+export function parseDaySpecificDirectives(text = '') {
+  if (!text || typeof text !== 'string') return {};
+  const directives = {};
+  const clauses = text
+    .split(/[\n.;!?]+|(?:\band\s+(?:make|have|set|keep|on)\s+)/i)
+    .map((c) => c.trim())
+    .filter(Boolean);
+
+  for (const clause of clauses) {
+    const lower = clause.toLowerCase();
+    // Skip negation clauses like "no workouts on Sunday"
+    if (/\b(?:no|skip|off|don'?t|do\s+not)\s+(?:workout|train|session|exercise)/i.test(lower)) {
+      continue;
+    }
+
+    const matchedDays = [];
+    for (const { day, pattern } of WEEKDAY_PATTERNS) {
+      if (pattern.test(lower)) matchedDays.push(day);
+    }
+    if (matchedDays.length === 0) continue;
+
+    // Require an intent signal connecting the weekday to a specific focus/activity
+    const hasIntentKeyword =
+      /\b(?:balance|handstand|cardio|conditioning|endurance|running|run|jog|hiit|mobility|flexibility|stretch(?:ing)?|yoga|recovery|active\s+recovery|rest|core|abs?|legs?|glutes?|lower\s+body|posterior|push|pull|chest|back|shoulders?|arms?|biceps?|triceps?|upper\s+body|full\s+body|skills?|calisthenics|weights?)\b/i.test(
+        lower
+      );
+    if (!hasIntentKeyword) continue;
+
+    let category = null;
+    if (/\b(?:balance|handstand|single[\s-]?leg\s+balance|proprioception)\b/i.test(lower)) {
+      category = 'balance';
+    } else if (/\b(?:active\s+recovery|recovery\s+day|mobility|flexibility|stretch(?:ing)?|yoga|joint\s+care)\b/i.test(lower)) {
+      category = 'recovery_mobility';
+    } else if (/\b(?:cardio|conditioning|endurance|running|run|jog|hiit|stamina|zone\s*2)\b/i.test(lower)) {
+      category = 'cardio_conditioning';
+    } else if (/\b(?:core|abs?|abdominals?|midsection)\b/i.test(lower) && !/\b(?:chest|back|legs?|push|pull|upper|shoulders?|arms?)\b/i.test(lower)) {
+      category = 'core_balance';
+    } else if (/\b(?:legs?|glutes?|lower\s+body|posterior|squat|hamstrings?|quads?|calves?)\b/i.test(lower)) {
+      category = 'legs';
+    } else if (/\b(?:chest|push)\b/i.test(lower) && !/\b(?:back|pull)\b/i.test(lower)) {
+      category = 'push';
+    } else if (/\b(?:back|pull|lats?)\b/i.test(lower) && !/\b(?:chest|push)\b/i.test(lower)) {
+      category = 'pull';
+    } else if (/\b(?:arms?|biceps?|triceps?|shoulders?|delts?|upper\s+body)\b/i.test(lower)) {
+      category = 'upper';
+    } else if (/\bskills?\b/i.test(lower)) {
+      category = 'skill';
+    } else if (/\bfull\s+body\b/i.test(lower)) {
+      category = 'full_body';
+    }
+
+    if (!category) continue;
+
+    for (const day of matchedDays) {
+      directives[day] = {
+        weekday: day,
+        category,
+        rawText: clause,
+        wantsHandstand: /\bhandstand\b/i.test(lower),
+        wantsBalance: /\b(?:balance|stability|proprioception)\b/i.test(lower),
+        wantsCardio: /\b(?:cardio|conditioning|endurance|running|run|jog|hiit|zone\s*2)\b/i.test(lower),
+        wantsMobility: /\b(?:mobility|flexibility|stretch(?:ing)?|yoga)\b/i.test(lower),
+        wantsCore: /\b(?:core|abs?|abdominals?)\b/i.test(lower),
+        wantsArms: /\b(?:arms?|biceps?|triceps?)\b/i.test(lower),
+        wantsShoulders: /\b(?:shoulders?|delts?)\b/i.test(lower),
+        wantsChest: /\b(?:chest|pecs?)\b/i.test(lower),
+        wantsBack: /\b(?:back|lats?)\b/i.test(lower),
+      };
+    }
+  }
+
+  return directives;
+}
+
+/**
  * Extracts structured training preferences (session duration, equipment constraints,
- * focus muscle priorities, and injury flags) from free-text onboarding responses.
+ * focus muscle priorities, day-specific directives, specialty goals, and injury flags)
+ * from free-text onboarding responses.
  */
 export function parseOnboardingPreferences(options = {}) {
   const equipmentText = String(options.equipment || options.available_equipment || '').toLowerCase();
@@ -700,8 +860,25 @@ export function parseOnboardingPreferences(options = {}) {
     .filter(Boolean)
     .join('. ')
     .toLowerCase();
+  const rawReqAndGoalText = [
+    options.requirements,
+    options.training_requirements,
+    options.goalDescription,
+    options.primary_goal,
+    options.goal,
+    options.notes,
+  ]
+    .filter(Boolean)
+    .join('. ');
   const skillsText = String(options.currentSkills || options.current_skills || '').toLowerCase();
   const combinedSafetyText = [reqText, equipmentText, skillsText].filter(Boolean).join('. ');
+  const goalTokens = [
+    ...(Array.isArray(options.fitnessGoals) ? options.fitnessGoals : []),
+    ...(Array.isArray(options.weightGoals) ? options.weightGoals : []),
+  ]
+    .map((g) => String(g || '').toLowerCase())
+    .join(' ');
+  const allGoalText = `${goalTokens} ${reqText} ${skillsText}`;
 
   // Session duration (minutes): honor explicit text duration or structured sessionMinutes
   const textMinutes = parseSessionMinutesFromText(reqText);
@@ -725,28 +902,51 @@ export function parseOnboardingPreferences(options = {}) {
     /\b(?:no\s+equipment|bodyweight\s+only|none|floor\s+only|nothing|calisthenics\s+only)\b/.test(
       equipmentText
     );
+  const hasSpecificEquipmentList = equipmentText.trim().length > 0 && !hasFullGym;
+  const hasRings = /\b(?:gymnastic\s+)?rings?\b/.test(equipmentText);
+  const hasBands = /\b(?:resistance\s+)?bands?\b/.test(equipmentText);
+  const hasKettlebells = /\bkettlebells?\b|\bkb\b/.test(equipmentText);
+  const hasParallettes = /\bparallettes?\b/.test(equipmentText);
   const noBarbell =
     bodyweightOnly ||
-    /\b(?:no\s+barbell|dumbbells?\s+only|home\s+gym.*dumbbells?|only\s+dumbbells?)\b/.test(
+    /\b(?:no\s+barbell|dumbbells?\s+only|kettlebells?\s+only|home\s+gym.*dumbbells?|only\s+dumbbells?)\b/.test(
       equipmentText
     ) ||
-    (!hasFullGym &&
-      equipmentText.trim().length > 0 &&
-      /\bdumbbells?\b/.test(equipmentText) &&
-      !/\bbarbell|squat\s+rack|bench\s+press\s+rack\b/.test(equipmentText));
+    (hasSpecificEquipmentList &&
+      !/\bbarbell|squat\s+rack|power\s+rack|olympic|bench\s+press\s+rack\b/.test(equipmentText));
+  const noDumbbells =
+    bodyweightOnly ||
+    /\bno\s+dumbbells?\b/.test(equipmentText + ' ' + reqText) ||
+    (hasSpecificEquipmentList &&
+      !/\bdumbbells?|db\b|free\s+weights?|home\s+gym\b/.test(equipmentText));
+  const noBench =
+    bodyweightOnly ||
+    /\bno\s+(?:weight\s+)?bench\b/.test(equipmentText + ' ' + reqText) ||
+    (hasSpecificEquipmentList &&
+      !/\bbench|adjustable\s+bench|flat\s+bench|incline\s+bench|home\s+gym\b/.test(equipmentText));
   const noCablesOrMachines =
     bodyweightOnly ||
-    /\b(?:no\s+cables?|no\s+machines?|dumbbells?\s+only|home\s+gym)\b/.test(equipmentText) ||
-    (!hasFullGym &&
-      equipmentText.trim().length > 0 &&
+    /\b(?:no\s+cables?|no\s+machines?|dumbbells?\s+only|kettlebells?\s+only|home\s+gym)\b/.test(equipmentText) ||
+    (hasSpecificEquipmentList &&
       !/\bcable|machine|lat\s+pulldown|pulldown\b/.test(equipmentText));
+  const noBands =
+    bodyweightOnly ||
+    /\bno\s+(?:resistance\s+)?bands?\b/.test(equipmentText + ' ' + reqText) ||
+    (hasSpecificEquipmentList && !hasBands);
+  const noRings =
+    bodyweightOnly ||
+    /\bno\s+(?:gymnastic\s+)?rings?\b/.test(equipmentText + ' ' + reqText) ||
+    (hasSpecificEquipmentList && !hasRings);
   const noPullupBar =
     /\bno\s+pull[\s-]?up\s+bar|without\s+pull[\s-]?up\s+bar\b/.test(equipmentText + ' ' + reqText) ||
-    bodyweightOnly;
+    bodyweightOnly ||
+    (hasSpecificEquipmentList &&
+      !/\bpull[\s-]?up|chin[\s-]?up|bar\b|rack|rig|doorway|home\s+gym\b/.test(equipmentText));
   const noDipBars =
-    /\bno\s+dip\s+bars?\b/.test(equipmentText + ' ' + reqText) || bodyweightOnly;
-  const hasRings = /\brings?|gymnastic\s+rings?\b/.test(equipmentText);
-  const hasBands = /\bbands?|resistance\s+bands?\b/.test(equipmentText);
+    /\bno\s+dip\s+bars?\b/.test(equipmentText + ' ' + reqText) ||
+    bodyweightOnly ||
+    (hasSpecificEquipmentList &&
+      !/\bdip\s+bars?|parallel\s+bars?|p-?bars?|dip\s+station|rings?|home\s+gym\b/.test(equipmentText));
 
   // Comprehensive injury / joint precaution detection
   const shoulderSensitive =
@@ -804,17 +1004,47 @@ export function parseOnboardingPreferences(options = {}) {
     /\b(?:legs?|quads?|glutes?|hamstrings?|calves?)\b/.test(reqText);
   const focusCore = /\b(?:core|abs?|abdominals?|six[\s-]?pack|midsection)\b/.test(reqText);
 
+  // Explicit specialty goals & requirements
+  const dayDirectives = parseDaySpecificDirectives(rawReqAndGoalText);
+  const wantsBalance =
+    /\b(?:balance|proprioception|stability|single[\s-]?leg\s+balance)\b/.test(allGoalText) ||
+    Object.values(dayDirectives).some((d) => d.wantsBalance);
+  const wantsMobilityFlexibility = /\b(?:mobility|flexibility|stretch(?:ing)?|splits?|pancake|pike\s+stretch|posture|general_health|general\s+health)\b/.test(
+    allGoalText
+  );
+  const wantsCardioEndurance =
+    !/\bno\s+(?:cardio|conditioning|endurance)\b/.test(reqText) &&
+    /\b(?:improve_endurance|lose_weight|body_recomp|endurance|stamina|cardio|conditioning|aerobic|fat\s*loss|hiit|5k|10k|marathon|running)\b/.test(
+      allGoalText
+    );
+  const wantsCoreEverySession =
+    /\b(?:core|abs?|abdominals?)\s+(?:every|each)\s+(?:day|session|workout)\b|\b(?:daily|every\s+day)\s+(?:core|abs?)\b/.test(
+      reqText
+    );
+  const wantsHypertrophy = /\b(?:gain_muscle|muscle_growth|aesthetics|hypertrophy|body_recomp|size|mass|physique)\b/.test(
+    allGoalText
+  );
+  const wantsStrength = /\b(?:get_stronger|gain_strength|strength|power|1rm|stronger)\b/.test(
+    allGoalText
+  );
+
   return {
     sessionMinutes,
     equipmentConstraints: {
       hasFullGym,
       bodyweightOnly,
       noBarbell,
+      noDumbbells,
+      noBench,
       noCablesOrMachines,
+      noBands,
+      noRings,
       noPullupBar,
       noDipBars,
       hasRings,
       hasBands,
+      hasKettlebells,
+      hasParallettes,
     },
     injuries: {
       shoulderSensitive,
@@ -836,6 +1066,15 @@ export function parseOnboardingPreferences(options = {}) {
       legs: focusLegs,
       core: focusCore,
     },
+    specialGoals: {
+      wantsBalance,
+      wantsMobilityFlexibility,
+      wantsCardioEndurance,
+      wantsCoreEverySession,
+      wantsHypertrophy,
+      wantsStrength,
+    },
+    dayDirectives,
     skillsText,
   };
 }

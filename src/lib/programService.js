@@ -440,9 +440,9 @@ export async function generateNewProgram(options = {}) {
       week_end: 8,
     },
     {
-      name: 'Peak Mastery & PRs',
+      name: 'Peak, Assessment & Consolidation',
       focus:
-        'Maximal motor unit recruitment, peak performance expression, and benchmark PR testing.',
+        'Refine peak strength, skill mastery, and fatigue clearance with safe submaximal Week 12 progress assessment.',
       weeks: 4,
       intensity: 'high',
       week_start: 9,

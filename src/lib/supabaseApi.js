@@ -3551,12 +3551,28 @@ async function streamAI({
       };
     }
 
-    if (res.status === 503 || res.status === 504) {
+    if (res.status === 502 || res.status === 503 || res.status === 504) {
       const errData = await res.json().catch(() => ({}));
+      const code = errData?.error_code || (res.status === 503 ? 'AI_HIGH_DEMAND' : res.status === 504 ? 'AI_TIMEOUT' : 'AI_GENERATION_FAILED');
+      if (
+        code === 'GEMINI_API_KEY_MISSING' ||
+        code === 'GEMINI_API_KEY_INVALID' ||
+        code === 'GEMINI_PERMISSION_DENIED' ||
+        code === 'SUBSCRIPTION_REQUIRED' ||
+        code === 'FEATURE_REQUIRES_PLAN' ||
+        code === 'KAEL_LIMIT_REACHED'
+      ) {
+        return {
+          __ai_error: true,
+          message: errData?.error || 'AI service configuration error.',
+          code,
+          details: errData,
+        };
+      }
       lastStreamFailure = {
         __ai_error: true,
         message: errData?.error || 'Streaming failed.',
-        code: errData?.error_code || (res.status === 503 ? 'AI_HIGH_DEMAND' : 'AI_TIMEOUT'),
+        code,
         details: errData,
       };
     }
@@ -3609,7 +3625,10 @@ async function streamAI({
         if (
           fatalStreamError.error_code === 'SUBSCRIPTION_REQUIRED' ||
           fatalStreamError.error_code === 'FEATURE_REQUIRES_PLAN' ||
-          fatalStreamError.error_code === 'KAEL_LIMIT_REACHED'
+          fatalStreamError.error_code === 'KAEL_LIMIT_REACHED' ||
+          fatalStreamError.error_code === 'GEMINI_API_KEY_MISSING' ||
+          fatalStreamError.error_code === 'GEMINI_API_KEY_INVALID' ||
+          fatalStreamError.error_code === 'GEMINI_PERMISSION_DENIED'
         ) {
           return {
             __ai_error: true,
@@ -3804,7 +3823,11 @@ async function invokeAI({
     // Authoritative backend tier & quota enforcement
     if (!res.ok) {
       const errData = await res.json().catch(() => ({}));
-      if (res.status === 403 || errData?.error_code === 'SUBSCRIPTION_REQUIRED') {
+      if (
+        errData?.error_code === 'SUBSCRIPTION_REQUIRED' ||
+        errData?.error_code === 'FEATURE_REQUIRES_PLAN' ||
+        (res.status === 403 && !errData?.error_code)
+      ) {
         return {
           __ai_error: true,
           message: errData?.error || 'An upgraded plan is required to access this feature.',

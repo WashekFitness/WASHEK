@@ -12,6 +12,7 @@
 import { getCachedActiveProgram, getCachedLogs } from '@/lib/cacheStore';
 import { parseExerciseVolumeMetrics } from '@/lib/muscleDistribution';
 import {
+  estimateDayDurationMinutes,
   parseSessionMinutesFromText,
   resolveWorkoutDays,
 } from '@/lib/workoutSchedule';
@@ -157,9 +158,9 @@ function resolveNutritionGoalProfile(user, trainingType = 'calisthenics') {
     return {
       key: 'recomp',
       label: dualCutGain ? 'Fat-Loss & Muscle Recomp' : 'Body Recomposition',
-      goalMultiplier: dualCutGain ? 0.93 : 0.96,
-      proteinPerLb: 1.12,
-      fatPercentage: wantsEndurance ? 0.23 : 0.25,
+      goalMultiplier: dualCutGain ? 0.94 : 0.97,
+      proteinPerLb: 1.00,
+      fatPercentage: wantsEndurance ? 0.24 : 0.26,
       wantsLose,
       wantsGain,
       wantsEndurance,
@@ -170,18 +171,18 @@ function resolveNutritionGoalProfile(user, trainingType = 'calisthenics') {
 
   // 2. Fat Loss / Cutting
   if (wantsLose) {
-    let goalMultiplier = 0.82;
+    let goalMultiplier = 0.85;
     if (timeframeWeeks > 0 && timeframeWeeks <= 10) {
-      goalMultiplier = 0.80;
+      goalMultiplier = 0.82;
     } else if (timeframeWeeks >= 20) {
-      goalMultiplier = 0.86;
+      goalMultiplier = 0.88;
     }
     return {
       key: 'lose',
       label: wantsEndurance ? 'Athletic Fat Loss' : 'Fat Loss',
       goalMultiplier,
-      proteinPerLb: wantsEndurance ? 1.08 : 1.12,
-      fatPercentage: wantsEndurance || wantsStrength ? 0.23 : 0.25,
+      proteinPerLb: wantsEndurance ? 0.98 : 1.02,
+      fatPercentage: wantsEndurance || wantsStrength ? 0.24 : 0.25,
       wantsLose: true,
       wantsGain: false,
       wantsEndurance,
@@ -192,18 +193,18 @@ function resolveNutritionGoalProfile(user, trainingType = 'calisthenics') {
 
   // 3. Muscle Gain / Hypertrophy
   if (wantsGain) {
-    let goalMultiplier = 1.11;
+    let goalMultiplier = 1.08;
     if (wantsAesthetics || wantsSkills || trainingType === 'calisthenics' || timeframeWeeks >= 24) {
-      goalMultiplier = 1.08; // Clean lean surplus preserving relative bodyweight strength & aesthetics
+      goalMultiplier = 1.06; // Clean lean surplus preserving relative bodyweight strength & aesthetics
     } else if (timeframeWeeks > 0 && timeframeWeeks <= 10) {
-      goalMultiplier = 1.14;
+      goalMultiplier = 1.10;
     }
     return {
       key: 'gain',
-      label: goalMultiplier <= 1.09 ? 'Lean Muscle Growth' : 'Muscle & Mass Growth',
+      label: goalMultiplier <= 1.07 ? 'Lean Muscle Growth' : 'Muscle & Mass Growth',
       goalMultiplier,
-      proteinPerLb: wantsStrength ? 1.04 : 1.00,
-      fatPercentage: wantsEndurance ? 0.22 : 0.25,
+      proteinPerLb: wantsStrength ? 0.96 : 0.94,
+      fatPercentage: wantsEndurance ? 0.23 : 0.25,
       wantsLose: false,
       wantsGain: true,
       wantsEndurance,
@@ -218,8 +219,8 @@ function resolveNutritionGoalProfile(user, trainingType = 'calisthenics') {
       key: 'recomp',
       label: 'Aesthetic Conditioning',
       goalMultiplier: 0.98,
-      proteinPerLb: 1.08,
-      fatPercentage: 0.24,
+      proteinPerLb: 0.98,
+      fatPercentage: 0.25,
       wantsLose: false,
       wantsGain: false,
       wantsEndurance,
@@ -233,9 +234,9 @@ function resolveNutritionGoalProfile(user, trainingType = 'calisthenics') {
     return {
       key: 'endurance',
       label: 'Endurance & Work Capacity',
-      goalMultiplier: 1.05,
-      proteinPerLb: 0.96,
-      fatPercentage: 0.22,
+      goalMultiplier: 1.04,
+      proteinPerLb: 0.88,
+      fatPercentage: 0.23,
       wantsLose: false,
       wantsGain: false,
       wantsEndurance: true,
@@ -251,8 +252,8 @@ function resolveNutritionGoalProfile(user, trainingType = 'calisthenics') {
       key: 'strength',
       label: wantsSkills ? 'Skill & Relative Strength' : 'Strength & Power',
       goalMultiplier: rawIronStrength ? 1.03 : 1.01,
-      proteinPerLb: 1.04,
-      fatPercentage: 0.25,
+      proteinPerLb: 0.94,
+      fatPercentage: 0.26,
       wantsLose: false,
       wantsGain: false,
       wantsEndurance: false,
@@ -266,7 +267,7 @@ function resolveNutritionGoalProfile(user, trainingType = 'calisthenics') {
     key: 'maintenance',
     label: 'Performance Maintenance',
     goalMultiplier: 1.00,
-    proteinPerLb: 0.96,
+    proteinPerLb: 0.86,
     fatPercentage: 0.27,
     wantsLose: false,
     wantsGain: false,
@@ -303,16 +304,32 @@ function resolvePlannedWorkload(mergedUser, program, currentWeek, trainingType, 
     parseSessionMinutesFromText(textPool) ||
     0;
 
-  const sessionMinutes = explicitSessionMinutes > 0
+  let sessionMinutes = explicitSessionMinutes > 0
     ? Math.max(15, Math.min(240, explicitSessionMinutes))
     : 60;
 
   let primarySessions = workoutDays.length;
   let lowCnsSessions = 0;
+  let weeklyHardSets = 0;
+  let weeklyLowerBodySets = 0;
+  let weeklyCompoundSets = 0;
+  let weeklyCardioMinutes = 0;
+  let weeklyPlannedMinutesFromProgram = 0;
+
+  const activeWeekType = String(activeWeekCycle?.week_type || '').toLowerCase();
+  const isDeloadWeek =
+    Number(currentWeek) === 4 ||
+    Number(currentWeek) === 8 ||
+    /deload/.test(activeWeekType);
+  const isTaperWeek =
+    Number(currentWeek) === 12 ||
+    /taper|assessment/.test(activeWeekType);
 
   if (activeWeekCycle && Array.isArray(activeWeekCycle.days) && activeWeekCycle.days.length > 0) {
     let pCount = 0;
     let rCount = 0;
+    let primaryEstSum = 0;
+
     for (const day of activeWeekCycle.days) {
       if (!day || day.is_rest_day || !Array.isArray(day.exercises) || day.exercises.length === 0) {
         continue;
@@ -324,10 +341,59 @@ function resolvePlannedWorkload(mergedUser, program, currentWeek, trainingType, 
         );
       if (isLow) rCount++;
       else pCount++;
+
+      const estMins = estimateDayDurationMinutes(day);
+      weeklyPlannedMinutesFromProgram += estMins;
+      if (!isLow) primaryEstSum += estMins;
+
+      for (const ex of day.exercises) {
+        if (!ex?.name) continue;
+        const lowerName = String(ex.name).toLowerCase();
+        const lowerReps = String(ex.reps || '').toLowerCase();
+        const setsCount = Math.max(1, Number(ex.sets) || 3);
+
+        const minMatch = lowerReps.match(/(\d+)(?:\s*[-–]\s*(\d+))?\s*min(?:utes?)?\b/);
+        if (minMatch) {
+          const lowM = Number(minMatch[1]);
+          const highM = minMatch[2] ? Number(minMatch[2]) : lowM;
+          weeklyCardioMinutes += Math.round(((lowM + highM) / 2) * (setsCount > 1 ? 1 : 1));
+          continue;
+        }
+
+        const isMobilityOrPrehab =
+          /stretch|mobility|90[\s/-]*90|thoracic|world'?s\s*greatest|wrist|forearm\s*tendon|scapular\s*shrug|dead\s*hang|shoulder\s*dislocate|arm\s*circle|face\s*pull|y[\s-]*t[\s-]*w|tibialis/.test(
+            lowerName
+          );
+        if (isMobilityOrPrehab) continue;
+
+        weeklyHardSets += setsCount;
+
+        if (
+          /squat|deadlift|\brdl\b|lunge|hip\s*thrust|glute\s*bridge|leg\s*press|leg\s*curl|leg\s*extension|nordic|pistol|step[\s-]?up|calf/.test(
+            lowerName
+          )
+        ) {
+          weeklyLowerBodySets += setsCount;
+        }
+        if (
+          /bench|overhead\s*press|shoulder\s*press|pull[\s-]*up|chin[\s-]*up|\bdip\b|\bdips\b|\brow\b|muscle[\s-]*up|planche|front\s*lever|handstand|hspu|squat|deadlift|\brdl\b|hip\s*thrust/.test(
+            lowerName
+          )
+        ) {
+          weeklyCompoundSets += setsCount;
+        }
+        if (/zone\s*2|conditioning|jump\s*rope|farmer\s*carry|suitcase\s*carry|burpee|sprint/.test(lowerName)) {
+          weeklyCardioMinutes += Math.round(setsCount * 2);
+        }
+      }
     }
+
     if (pCount + rCount > 0) {
       primarySessions = pCount;
       lowCnsSessions = rCount;
+      if (explicitSessionMinutes === 0 && pCount > 0 && primaryEstSum > 0) {
+        sessionMinutes = Math.max(20, Math.min(180, Math.round(primaryEstSum / pCount)));
+      }
     }
   } else if (workoutDays.length >= 7) {
     primarySessions = 5;
@@ -348,14 +414,42 @@ function resolvePlannedWorkload(mergedUser, program, currentWeek, trainingType, 
   else if (fitnessLevel === 'elite') levelFactor = 1.12;
 
   const primaryLoadPerDay =
-    (Math.min(sessionMinutes, 90) * 0.0056 + Math.max(0, sessionMinutes - 90) * 0.0030) *
+    (Math.min(sessionMinutes, 90) * 0.0046 + Math.max(0, sessionMinutes - 90) * 0.0018) *
     discFactor *
     levelFactor;
   const recoveryLoadPerDay =
-    Math.min(sessionMinutes, 90) * 0.0028 + Math.max(0, sessionMinutes - 90) * 0.0020;
+    Math.min(sessionMinutes, 90) * 0.0024 + Math.max(0, sessionMinutes - 90) * 0.0014;
 
-  const weeklyTrainingLoad =
+  let weeklyTrainingLoad =
     primarySessions * primaryLoadPerDay + lowCnsSessions * recoveryLoadPerDay;
+
+  // Fine-tune training expenditure directly from actual active-week workout composition
+  if (weeklyHardSets > 0 || weeklyCardioMinutes > 0) {
+    const expectedBaselineSets = Math.max(12, primarySessions * 14);
+    const setRatio = Math.min(1.25, Math.max(0.75, weeklyHardSets / expectedBaselineSets));
+    const lowerBodyShare = weeklyHardSets > 0 ? weeklyLowerBodySets / weeklyHardSets : 0;
+    const compoundShare = weeklyHardSets > 0 ? weeklyCompoundSets / weeklyHardSets : 0;
+    const cardioBonus = Math.min(0.14, (weeklyCardioMinutes / 120) * 0.10);
+    const compositionScalar = Math.min(
+      1.10,
+      Math.max(
+        0.88,
+        0.94 +
+          (setRatio - 1) * 0.15 +
+          lowerBodyShare * 0.06 +
+          compoundShare * 0.04 +
+          cardioBonus
+      )
+    );
+    weeklyTrainingLoad *= compositionScalar;
+  }
+
+  // Modulate active expenditure during Deload (Weeks 4 & 8) and Week 12 Taper
+  if (isDeloadWeek) {
+    weeklyTrainingLoad *= 0.80;
+  } else if (isTaperWeek) {
+    weeklyTrainingLoad *= 0.88;
+  }
 
   const hasExplicitSchedule =
     Boolean(program) ||
@@ -364,19 +458,22 @@ function resolvePlannedWorkload(mergedUser, program, currentWeek, trainingType, 
 
   let activityMultiplier;
   if (hasExplicitSchedule) {
-    activityMultiplier = Math.min(1.92, Math.max(1.32, 1.32 + weeklyTrainingLoad / 7));
+    activityMultiplier = Math.min(1.78, Math.max(1.28, 1.30 + weeklyTrainingLoad / 7));
   } else {
-    let fallback = 1.48;
-    if (trainingType === 'weights') fallback = 1.55;
-    else if (trainingType === 'hybrid') fallback = 1.65;
-    else if (trainingType === 'weighted_calisthenics') fallback = 1.52;
-    if (fitnessLevel === 'advanced') fallback *= 1.05;
-    else if (fitnessLevel === 'elite') fallback *= 1.10;
+    let fallback = 1.45;
+    if (trainingType === 'weights') fallback = 1.50;
+    else if (trainingType === 'hybrid') fallback = 1.58;
+    else if (trainingType === 'weighted_calisthenics') fallback = 1.48;
+    if (fitnessLevel === 'advanced') fallback *= 1.04;
+    else if (fitnessLevel === 'elite') fallback *= 1.08;
     else if (fitnessLevel === 'beginner') fallback *= 0.95;
-    activityMultiplier = Math.min(1.92, fallback);
+    activityMultiplier = Math.min(1.78, Math.max(1.28, fallback));
   }
 
-  const weeklyTrainingMinutes = (primarySessions + lowCnsSessions) * sessionMinutes;
+  const weeklyTrainingMinutes =
+    weeklyPlannedMinutesFromProgram > 0
+      ? Math.round(weeklyPlannedMinutesFromProgram)
+      : (primarySessions + lowCnsSessions) * sessionMinutes;
 
   return {
     workoutDaysCount: primarySessions + lowCnsSessions,
@@ -384,6 +481,12 @@ function resolvePlannedWorkload(mergedUser, program, currentWeek, trainingType, 
     lowCnsSessions,
     sessionMinutes,
     weeklyTrainingMinutes,
+    weeklyHardSets,
+    weeklyLowerBodySets,
+    weeklyCompoundSets,
+    weeklyCardioMinutes,
+    isDeloadWeek,
+    isTaperWeek,
     activityMultiplier,
     hasExplicitSchedule,
   };
@@ -392,25 +495,31 @@ function resolvePlannedWorkload(mergedUser, program, currentWeek, trainingType, 
 /**
  * Compute reconciled P/C/F grams so Atwater calories always equal 4P + 4C + 9F.
  */
-function buildReconciledMacros(targetCalories, effectiveProteinLbs, proteinPerLb, fatPercentage) {
+function buildReconciledMacros(targetCalories, effectiveProteinLbs, proteinPerLb, fatPercentage, isCut = false) {
   const rawProtein = effectiveProteinLbs * proteinPerLb;
-  const maxProteinForBalance = Math.floor((targetCalories * 0.40) / 4);
-  const minProteinForMass = Math.min(maxProteinForBalance, Math.max(85, Math.round(effectiveProteinLbs * 0.80)));
+  const maxProteinForBalance = Math.floor((targetCalories * 0.35) / 4);
+  const maxProteinAbsolute = Math.min(260, Math.round(effectiveProteinLbs * 1.08));
+  const minProteinForMass = Math.min(
+    maxProteinForBalance,
+    Math.max(75, Math.round(effectiveProteinLbs * 0.78))
+  );
   const protein = Math.round(
-    Math.max(minProteinForMass, Math.min(rawProtein, maxProteinForBalance, 320))
+    Math.max(minProteinForMass, Math.min(rawProtein, maxProteinForBalance, maxProteinAbsolute))
   );
 
-  const minHealthyFat = Math.max(35, Math.round(effectiveProteinLbs * 0.28));
+  const minHealthyFat = Math.max(40, Math.round(effectiveProteinLbs * 0.30));
+  const maxHealthyFat = Math.floor((targetCalories * 0.35) / 9);
   const rawFat = Math.round((targetCalories * fatPercentage) / 9);
-  let fat = Math.max(minHealthyFat, rawFat);
+  let fat = Math.min(maxHealthyFat, Math.max(minHealthyFat, rawFat));
 
-  const minCarbEnergy = 75 * 4;
+  const minCarbGrams = isCut ? 60 : 85;
+  const minCarbEnergy = minCarbGrams * 4;
   if (targetCalories - protein * 4 - fat * 9 < minCarbEnergy) {
     const maxAffordableFat = Math.floor((targetCalories - protein * 4 - minCarbEnergy) / 9);
     fat = Math.max(35, Math.min(fat, maxAffordableFat));
   }
 
-  const carbs = Math.max(50, Math.round((targetCalories - protein * 4 - fat * 9) / 4));
+  const carbs = Math.max(minCarbGrams, Math.round((targetCalories - protein * 4 - fat * 9) / 4));
   const calories = protein * 4 + carbs * 4 + fat * 9;
 
   return { calories, protein, carbs, fat };
@@ -476,17 +585,43 @@ export function calcNutritionGoals(user, options = {}) {
     trainingType
   );
 
-  // Shift dietary fat slightly lower into carbs when planned volume creates high weekly glycogen demand
+  // Shift dietary fat vs carb split based on actual glycogen & aerobic demand in the programmed workouts
   let effectiveFatPct = goalProfile.fatPercentage;
-  if (workload.weeklyTrainingMinutes >= 750 || workload.sessionMinutes >= 135) {
-    effectiveFatPct = Math.max(0.21, effectiveFatPct - 0.03);
-  } else if (workload.weeklyTrainingMinutes >= 420 || workload.sessionMinutes >= 90) {
+  if (workload.isDeloadWeek) {
+    effectiveFatPct = Math.min(0.28, effectiveFatPct + 0.02);
+  } else if (
+    workload.weeklyTrainingMinutes >= 750 ||
+    workload.sessionMinutes >= 135 ||
+    workload.weeklyCardioMinutes >= 120 ||
+    workload.weeklyHardSets >= 90
+  ) {
+    effectiveFatPct = Math.max(0.20, effectiveFatPct - 0.03);
+  } else if (
+    workload.weeklyTrainingMinutes >= 420 ||
+    workload.sessionMinutes >= 90 ||
+    workload.weeklyCardioMinutes >= 60 ||
+    workload.weeklyHardSets >= 70
+  ) {
     effectiveFatPct = Math.max(0.21, effectiveFatPct - 0.02);
   }
 
-  const rawCalories = Math.round(estimatedMaintenance * goalProfile.goalMultiplier);
+  // Keep muscle protein synthesis supported when weekly hard resistance sets or lower-body load are high
+  const proteinBoost =
+    workload.weeklyHardSets >= 75 || workload.weeklyLowerBodySets >= 26 ? 0.03 : 0;
+  const calibratedProteinPerLb = goalProfile.proteinPerLb + proteinBoost;
+
+  let rawCalories = Math.round(estimatedMaintenance * goalProfile.goalMultiplier);
+  if (goalProfile.key === 'lose') {
+    const maxSafeDeficit = goalProfile.goalMultiplier <= 0.82 ? 620 : 520;
+    rawCalories = Math.max(rawCalories, Math.round(estimatedMaintenance - maxSafeDeficit));
+  } else if (goalProfile.key === 'gain') {
+    const minSurplus = Math.round(estimatedMaintenance + 160);
+    const maxSurplus = Math.round(estimatedMaintenance + 340);
+    rawCalories = Math.min(maxSurplus, Math.max(minSurplus, rawCalories));
+  }
+
   const genderMinCalories = gender === 'female' ? 1250 : 1450;
-  const conservativeMinimum = Math.max(genderMinCalories, Math.round(bmr * 1.18));
+  const conservativeMinimum = Math.max(genderMinCalories, Math.round(bmr * 1.20));
   const baseTargetCalories = Math.max(rawCalories, conservativeMinimum);
 
   // Use lean reference ceiling only when weight is markedly above healthy athletic BMI (>29.4)
@@ -501,8 +636,9 @@ export function calcNutritionGoals(user, options = {}) {
   const baseMacros = buildReconciledMacros(
     baseTargetCalories,
     effectiveProteinLbs,
-    goalProfile.proteinPerLb,
-    effectiveFatPct
+    calibratedProteinPerLb,
+    effectiveFatPct,
+    goalProfile.key === 'lose'
   );
 
   // ── ADAPTIVE NUTRITION (Progress+): ACTUAL TRAINING OUTPUT + FATIGUE BUFFER ──
@@ -582,74 +718,85 @@ export function calcNutritionGoals(user, options = {}) {
 
   const isCut = goalProfile.key === 'lose';
   const isRecomp = goalProfile.key === 'recomp';
-  const cutScale = isCut ? 0.35 : isRecomp ? 0.65 : 1.0;
+  const cutScale = isCut ? 0.25 : isRecomp ? 0.6 : 1.0;
+
+  // Baseline already includes planned weekly workout TDEE (activityMultiplier).
+  // Avoid double-counting planned workouts: only add meaningful extra fuel when logged volume
+  // exceeds the planned weekly resistance workload (or small recovery buffer on fatigue signals).
+  const plannedWeeklySets = Math.max(12, workload.weeklyHardSets || workload.primarySessions * 12);
+  const excessSets = Math.max(0, recentSetsCount - plannedWeeklySets);
 
   if (recentWorkoutsCount === 0 || recentSetsCount === 0) {
-    demandTier = 'Basal Recovery';
-    demandBadge = 'Rest Base';
-    statusTitle = `Baseline Target · ${goalProfile.label}`;
+    const programDemandDetail =
+      workload.weeklyHardSets > 0
+        ? ` (${workload.weeklyHardSets} programmed sets${workload.weeklyCardioMinutes > 0 ? ` + ${workload.weeklyCardioMinutes}m conditioning` : ''}${workload.isDeloadWeek ? ' · Week ' + currentWeek + ' Deload' : workload.isTaperWeek ? ' · Week 12 Assessment Taper' : ''})`
+        : '';
+    demandTier = workload.isDeloadWeek ? 'Deload Recovery' : 'Basal Recovery';
+    demandBadge = workload.isDeloadWeek ? 'Deload Base' : 'Rest Base';
+    statusTitle = workload.isDeloadWeek
+      ? `Deload Recovery Target · ${goalProfile.label}`
+      : `Baseline Target · ${goalProfile.label}`;
     phaseDescription =
-      `Calibrated to your body stats, ${goalProfile.label.toLowerCase()} goal, and ${workload.workoutDaysCount}×${workload.sessionMinutes}m training plan. Adaptive surplus is paused until sessions are logged.`;
-  } else if (recentWorkoutsCount <= 2 && recentSetsCount < 16) {
+      `Calibrated to your body stats, ${goalProfile.label.toLowerCase()} goal, and ${workload.workoutDaysCount}×${workload.sessionMinutes}m training plan${programDemandDetail}.`;
+  } else if (excessSets === 0 && recentWorkoutsCount <= 2) {
     demandTier = 'Active Maintenance';
-    demandBadge = 'Light Output';
-    statusTitle = `Light Training Fueling · ${goalProfile.label}`;
-    phaseDescription = `Calibrated to your logged volume (${recentSetsCount} sets across ${recentWorkoutsCount} session${recentWorkoutsCount === 1 ? '' : 's'}). Supporting recovery while keeping your ${goalProfile.label.toLowerCase()} target locked in.`;
-    adaptiveCalorieDelta = isCut ? 0 : Math.round((35 + recentSetsCount * 1.5) * cutScale);
-    adaptiveProteinDelta = Math.round(4 + recentSetsCount * 0.15);
-    adaptiveCarbDelta = isCut ? 0 : Math.round((5 + recentSetsCount * 0.25) * cutScale);
-    adaptiveFatDelta = isCut ? 0 : 1;
-  } else if (recentWorkoutsCount <= 4 && recentSetsCount <= 36) {
+    demandBadge = 'On Plan';
+    statusTitle = `Consistent Fueling · ${goalProfile.label}`;
+    phaseDescription = `Aligned with your planned ${workload.workoutDaysCount}-day load (${recentSetsCount} sets logged across ${recentWorkoutsCount} session${recentWorkoutsCount === 1 ? '' : 's'}).`;
+    adaptiveCalorieDelta = 0;
+    adaptiveProteinDelta = 0;
+    adaptiveCarbDelta = 0;
+    adaptiveFatDelta = 0;
+  } else if (excessSets === 0) {
     demandTier = 'Optimal Stimulus';
     demandBadge = 'Optimal Output';
     statusTitle = `Optimal Training Fueling · ${goalProfile.label}`;
     phaseDescription = isCut
-      ? `Calibrated to your logged workload (${recentSetsCount} sets, ${recentMinutes}m). Preserves lean mass with extra protein while strictly protecting your fat-loss deficit.`
-      : `Calibrated to your actual completed workload (${recentSetsCount} sets, ${recentRepsCount} reps over ${recentMinutes}m). Fueling peak protein synthesis and muscle glycogen.`;
-    adaptiveCalorieDelta = Math.round((80 + Math.min(60, recentSetsCount * 1.6)) * (isCut ? 0.25 : cutScale));
-    adaptiveProteinDelta = Math.round(8 + Math.min(6, recentSetsCount * 0.18));
-    adaptiveCarbDelta = Math.round((10 + Math.min(8, recentSetsCount * 0.25)) * (isCut ? 0.2 : cutScale));
-    adaptiveFatDelta = isCut ? 0 : Math.round((2 + Math.min(2, recentSetsCount * 0.05)) * cutScale);
+      ? `Aligned with your logged workload (${recentSetsCount} sets, ${recentMinutes}m). Preserves lean mass while keeping your fat-loss deficit exact.`
+      : `Aligned with your planned training load (${recentSetsCount} sets, ${recentRepsCount} reps over ${recentMinutes}m) with a light glycogen recovery nudge.`;
+    adaptiveCalorieDelta = isCut ? 0 : Math.round(28 * cutScale);
+    adaptiveProteinDelta = isCut ? 2 : 2;
+    adaptiveCarbDelta = isCut ? 0 : Math.round(5 * cutScale);
+    adaptiveFatDelta = 0;
   } else {
     demandTier = 'High Demand';
-    demandBadge = 'High Output';
-    statusTitle = `High-Volume Performance Fueling · ${goalProfile.label}`;
-    const extraSets = Math.max(0, recentSetsCount - 36);
+    demandBadge = 'Surplus Output';
+    statusTitle = `Extra-Output Recovery Fueling · ${goalProfile.label}`;
     phaseDescription = isCut
-      ? `High logged output (${recentSetsCount} sets, ${recentMinutes}m). Adds a targeted protein & glycogen buffer against muscle loss without breaking your fat-loss trajectory.`
-      : `Calibrated to your heavy training output (${recentSetsCount} sets, ${recentMinutes}m). Accelerating systemic recovery, replenishing depleted glycogen, and mitigating catabolism.`;
-    adaptiveCalorieDelta = Math.round((145 + Math.min(90, extraSets * 2.0)) * cutScale);
-    adaptiveProteinDelta = Math.round(14 + Math.min(8, extraSets * 0.22));
-    adaptiveCarbDelta = Math.round((20 + Math.min(14, extraSets * 0.35)) * cutScale);
-    adaptiveFatDelta = isCut ? 0 : Math.round((3 + Math.min(2, extraSets * 0.05)) * cutScale);
+      ? `Logged output exceeded baseline by ${excessSets} sets (${recentSetsCount} total). Adds a small protein/glycogen recovery buffer without erasing your fat-loss deficit.`
+      : `Logged output exceeded your planned ${plannedWeeklySets}-set baseline by ${excessSets} sets. Adding targeted carbs and protein to prevent underfueling.`;
+    adaptiveCalorieDelta = Math.round(Math.min(110, 35 + excessSets * 2.5) * cutScale);
+    adaptiveProteinDelta = Math.round(Math.min(8, 2 + excessSets * 0.25));
+    adaptiveCarbDelta = Math.round(Math.min(15, 4 + excessSets * 0.4) * cutScale);
+    adaptiveFatDelta = isCut ? 0 : Math.round(Math.min(2, excessSets * 0.08) * cutScale);
   }
 
   let fatigueCalorieDelta = 0;
   let fatigueProteinDelta = 0;
   let fatigueCarbDelta = 0;
   if (hasHighFatigue && recentWorkoutsCount > 0) {
-    fatigueProteinDelta = 5;
-    fatigueCarbDelta = isCut ? 3 : 6;
+    fatigueProteinDelta = 3;
+    fatigueCarbDelta = isCut ? 2 : 5;
     fatigueCalorieDelta = fatigueProteinDelta * 4 + fatigueCarbDelta * 4;
-    phaseDescription += ' Includes tissue-repair & glycogen buffer from your logged effort/fatigue signals.';
+    phaseDescription += ' Includes a modest tissue-repair & glycogen buffer from logged high-effort sessions.';
   }
 
   let consistencyCalorieDelta = 0;
   let consistencyProteinDelta = 0;
   if (!isCut && totalWorkoutsCount >= 24) {
-    consistencyCalorieDelta = 32;
-    consistencyProteinDelta = 4;
-  } else if (!isCut && totalWorkoutsCount >= 12) {
     consistencyCalorieDelta = 20;
-    consistencyProteinDelta = 3;
+    consistencyProteinDelta = 2;
+  } else if (!isCut && totalWorkoutsCount >= 12) {
+    consistencyCalorieDelta = 12;
+    consistencyProteinDelta = 1;
   }
 
-  const totalProteinDelta = adaptiveProteinDelta + fatigueProteinDelta + consistencyProteinDelta;
-  const totalCarbDelta = adaptiveCarbDelta + fatigueCarbDelta + Math.round(consistencyCalorieDelta / 8);
-  const totalFatDelta = adaptiveFatDelta;
+  const totalProteinDelta = Math.min(12, adaptiveProteinDelta + fatigueProteinDelta + consistencyProteinDelta);
+  const totalCarbDelta = Math.min(22, adaptiveCarbDelta + fatigueCarbDelta + Math.round(consistencyCalorieDelta / 8));
+  const totalFatDelta = Math.min(3, adaptiveFatDelta);
 
   const finalProtein = Math.max(baseMacros.protein + totalProteinDelta, 50);
-  const finalCarbs = Math.max(baseMacros.carbs + totalCarbDelta, 50);
+  const finalCarbs = Math.max(baseMacros.carbs + totalCarbDelta, isCut ? 55 : 65);
   const finalFat = Math.max(baseMacros.fat + totalFatDelta, 35);
   const finalCalories = finalProtein * 4 + finalCarbs * 4 + finalFat * 9;
   const totalCalorieDelta = Math.max(0, finalCalories - baseMacros.calories);

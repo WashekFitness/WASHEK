@@ -38,17 +38,17 @@ import { LEGAL_VERSION } from '@/lib/legalConfig';
 import { toast } from 'sonner';
 
 const levels = [
-  { value: 'beginner', label: 'Beginner', desc: '0–6 months training', icon: Flame, placeholder: 'e.g. 10 push-ups, bodyweight squats, a few jumping pull-ups...' },
-  { value: 'intermediate', label: 'Intermediate', desc: '6–24 months', icon: Zap, placeholder: 'e.g. 8 pull-ups, 15 dips, can hold an L-sit for 5s...' },
-  { value: 'advanced', label: 'Advanced', desc: '2–5 years', icon: Target, placeholder: 'e.g. muscle-ups, 30s handstand, working on front lever...' },
-  { value: 'elite', label: 'Elite', desc: '5+ years', icon: Trophy, placeholder: 'e.g. straddle planche, full front lever 5s, learning flag...' },
+  { value: 'beginner', label: 'Beginner', desc: '0–6 months training', icon: Flame, placeholder: 'Required — e.g. 10 push-ups, bodyweight squats, a few jumping pull-ups...' },
+  { value: 'intermediate', label: 'Intermediate', desc: '6–24 months', icon: Zap, placeholder: 'Required — e.g. 8 pull-ups, 15 dips, can hold an L-sit for 5s...' },
+  { value: 'advanced', label: 'Advanced', desc: '2–5 years', icon: Target, placeholder: 'Required — e.g. muscle-ups, 30s handstand, working on front lever...' },
+  { value: 'elite', label: 'Elite', desc: '5+ years', icon: Trophy, placeholder: 'Required — e.g. straddle planche, full front lever 5s, learning flag...' },
 ];
 
 const weightLevels = [
-  { value: 'beginner', label: 'Beginner', desc: '0–6 months weight training', icon: Flame, placeholder: 'e.g. new to the gym, learning squat/bench/deadlift technique, mostly machines or basic dumbbell work...' },
-  { value: 'intermediate', label: 'Intermediate', desc: '6–24 months weight training', icon: Zap, placeholder: 'e.g. comfortable with compound lifts, know basic gym movements, have established working weights...' },
-  { value: 'advanced', label: 'Advanced', desc: '2–5 years weight training', icon: Target, placeholder: 'e.g. consistent strength/hypertrophy training, experienced with free weights, structured progression...' },
-  { value: 'elite', label: 'Elite', desc: '5+ years weight training', icon: Trophy, placeholder: 'e.g. advanced strength/hypertrophy programming, highly experienced with compounds and specialized techniques...' },
+  { value: 'beginner', label: 'Beginner', desc: '0–6 months weight training', icon: Flame, placeholder: 'Required — e.g. new to the gym, learning squat/bench/deadlift technique, mostly machines or basic dumbbell work...' },
+  { value: 'intermediate', label: 'Intermediate', desc: '6–24 months weight training', icon: Zap, placeholder: 'Required — e.g. comfortable with compound lifts, know basic gym movements, have established working weights...' },
+  { value: 'advanced', label: 'Advanced', desc: '2–5 years weight training', icon: Target, placeholder: 'Required — e.g. consistent strength/hypertrophy training, experienced with free weights, structured progression...' },
+  { value: 'elite', label: 'Elite', desc: '5+ years weight training', icon: Trophy, placeholder: 'Required — e.g. advanced strength/hypertrophy programming, highly experienced with compounds and specialized techniques...' },
 ];
 
 const GOAL_ICONS = { Dumbbell, Scale, Trophy, Wind, Target, Heart, PersonStanding, Flame, Zap };
@@ -345,6 +345,11 @@ export default function Onboarding() {
     }
     if (guardAge < 18 && !acceptedParentConsent) {
       toast.error('Parent or legal guardian permission is required for athletes under 18.');
+      return;
+    }
+    if (!level || !currentSkills.trim()) {
+      toast.error('Please select your current level and describe what you can currently do.');
+      setStep(3);
       return;
     }
     if (!acceptedHealthWaiver) {
@@ -1099,16 +1104,18 @@ export default function Onboarding() {
     parsedStep2Age <= 120 &&
     (!isMinorTeen || acceptedParentConsent);
 
+  const hasCurrentLevelDetails = currentSkills.trim().length > 0;
+
   // Step 3 continue condition
   const step3Valid =
     trainingType === 'weights'
-      ? level && currentSkills.trim().length >= 2 && weightGoals.length > 0
+      ? Boolean(level) && hasCurrentLevelDetails && weightGoals.length > 0
       : hasSkills
-        ? level &&
-          currentSkills.trim().length >= 2 &&
+        ? Boolean(level) &&
+          hasCurrentLevelDetails &&
           (!hasWeightGoals ||
             weightGoals.length > 0)
-        : weightGoals.length > 0;
+        : Boolean(level) && hasCurrentLevelDetails && weightGoals.length > 0;
 
   // Step 4 (generate) condition
   const step4Valid =
@@ -1645,12 +1652,12 @@ export default function Onboarding() {
                                 wantsSkills
                                   ? placeholder
                                   : value === 'beginner'
-                                    ? 'e.g. 10 push-ups, bodyweight squats, a few jumping pull-ups...'
+                                    ? 'Required — e.g. 10 push-ups, bodyweight squats, a few jumping pull-ups...'
                                     : value === 'intermediate'
-                                      ? 'e.g. 8 pull-ups, 15 dips, 20 push-ups, split squats...'
+                                      ? 'Required — e.g. 8 pull-ups, 15 dips, 20 push-ups, split squats...'
                                       : value === 'advanced'
-                                        ? 'e.g. 15+ pull-ups, weighted dips, deep pistol squats...'
-                                        : 'e.g. 20+ strict pull-ups, heavy weighted dips, high-rep bodyweight mastery...'
+                                        ? 'Required — e.g. 15+ pull-ups, weighted dips, deep pistol squats...'
+                                        : 'Required — e.g. 20+ strict pull-ups, heavy weighted dips, high-rep bodyweight mastery...'
                               }
                               className="text-sm resize-none min-h-[72px] rounded-2xl border-primary/40 bg-primary/5 focus:border-primary leading-relaxed"
                               onClick={e =>
@@ -1658,14 +1665,11 @@ export default function Onboarding() {
                               }
                             />
 
-                            <div className="flex items-center justify-between text-xs text-muted-foreground mt-1 pl-1">
-                              <span>
-                                {wantsSkills
-                                  ? 'What skills & moves can you currently do?'
-                                  : 'What exercises & reps can you currently do?'}
-                              </span>
-                              <span className="text-primary font-semibold">Required</span>
-                            </div>
+                            <p className="text-xs text-muted-foreground mt-1 pl-1">
+                              {wantsSkills
+                                ? 'What skills & moves can you currently do?'
+                                : 'What exercises & reps can you currently do?'}
+                            </p>
                           </div>
                         )}
                       </div>
@@ -1799,12 +1803,9 @@ export default function Onboarding() {
                               }
                             />
 
-                            <div className="flex items-center justify-between text-xs text-muted-foreground mt-1 pl-1">
-                              <span>
-                                What lifts, exercises, machines, or training experience do you currently have?
-                              </span>
-                              <span className="text-primary font-semibold">Required</span>
-                            </div>
+                            <p className="text-xs text-muted-foreground mt-1 pl-1">
+                              What lifts, exercises, machines, or training experience do you currently have?
+                            </p>
                           </div>
                         )}
                       </div>
@@ -2162,7 +2163,7 @@ export default function Onboarding() {
                       if (detectedMins) setSessionMinutes(detectedMins);
                     }
                   }}
-                  placeholder={`e.g. "About 90 min or 2 hours per session. I have a history of lower back pain so I want to be careful with heavy deadlifts. I also want to focus on my chest since it's lagging."`}
+                  placeholder={`e.g. "I'd like Friday to be a balance-focused day working on handstands, stability, and coordination. I have a history of lower back pain so I want to be careful with heavy deadlifts. I also want to focus on my chest since it's lagging."`}
                   className="min-h-[80px] text-sm resize-none bg-card border-border focus:border-primary rounded-xl p-3 leading-relaxed"
                 />
 

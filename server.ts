@@ -111,12 +111,74 @@ function isValidUUID(val: any): boolean {
 
 // Lazy initialization of the Google Gemini AI client
 let aiClient: GoogleGenAI | null = null;
+let aiClientKey = '';
 let hydrogenDailyExhaustedUntil = 0;
+
+function classifyGeminiAuthOrPermissionError(msg: string, errObj?: any) {
+  const m = String(msg || '').toLowerCase();
+  const isMissingKey =
+    errObj?.errorCode === 'GEMINI_API_KEY_MISSING' ||
+    m.includes('gemini_api_key is not configured') ||
+    m.includes('api key must be set');
+  const isInvalidKey =
+    errObj?.errorCode === 'GEMINI_API_KEY_INVALID' ||
+    m.includes('api_key_invalid') ||
+    m.includes('api key not valid') ||
+    m.includes('invalid api key') ||
+    m.includes('api key expired');
+  const isPermissionDenied =
+    errObj?.errorCode === 'GEMINI_PERMISSION_DENIED' ||
+    m.includes('permission_denied') ||
+    m.includes('permission denied') ||
+    m.includes('access_denied') ||
+    m.includes('"code":403') ||
+    Number(errObj?.status) === 403;
+
+  if (isMissingKey) {
+    return {
+      isAuthConfigError: true,
+      errorCode: 'GEMINI_API_KEY_MISSING',
+      userMessage:
+        'Gemini API key is not configured on the server. Please check or select a valid GEMINI_API_KEY in Settings > Secrets.',
+    };
+  }
+  if (isInvalidKey) {
+    return {
+      isAuthConfigError: true,
+      errorCode: 'GEMINI_API_KEY_INVALID',
+      userMessage:
+        'Gemini API key is invalid or expired. Please check or select a valid GEMINI_API_KEY in Settings > Secrets.',
+    };
+  }
+  if (isPermissionDenied) {
+    return {
+      isAuthConfigError: true,
+      errorCode: 'GEMINI_PERMISSION_DENIED',
+      userMessage:
+        'Gemini API permission denied (403). Please check or select a valid GEMINI_API_KEY with the Generative Language API enabled in Settings > Secrets.',
+    };
+  }
+  return {
+    isAuthConfigError: false,
+    errorCode: '',
+    userMessage: '',
+  };
+}
+
 function getGeminiClient(): GoogleGenAI {
-  if (!aiClient) {
-    const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = String(process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey) {
+    const missingErr: any = new Error(
+      'GEMINI_API_KEY is not configured on the server. Please check or select a valid API key in Settings > Secrets.'
+    );
+    missingErr.errorCode = 'GEMINI_API_KEY_MISSING';
+    missingErr.statusCode = 500;
+    throw missingErr;
+  }
+  if (!aiClient || aiClientKey !== apiKey) {
+    aiClientKey = apiKey;
     aiClient = new GoogleGenAI({
-      apiKey: apiKey || '',
+      apiKey,
       httpOptions: {
         headers: {
           'User-Agent': 'aistudio-build',
@@ -5275,7 +5337,7 @@ app.post('/api/auth/sync-vault-after-otp', async (req, res) => {
 const SYSTEM_INSTRUCTIONS: Record<string, string> = {
   kael: 'You are Coach Kael, an elite strength & conditioning coach and fitness mentor for WASHEK. You are direct, scientifically grounded, encouraging, and focused on progressive overload, proper form, recovery, and nutrition. Always communicate in simple, everyday language that any beginner can easily understand, without confusing textbook jargon. Use intuitive real-world analogies when helpful to make concepts click, but never talk down to the athlete or sound like you are explaining things to a baby. Maintain a mature, supportive, and practical coaching presence.',
   structure: 'You are an elite strength & conditioning program architect for WASHEK. Design workout structures and weekly splits tailored to the athlete goals with proactive fatigue management and maximum safe progression velocity. Balance push/pull volume, prioritize high-CNS demands when fresh, and eliminate junk volume. STRICT OUTPUT MANDATE: Return raw JSON ONLY that strictly adheres to the requested schema. Never output conversational intros, explanations, greetings, or markdown code fences.',
-  microcycle: 'You are an elite strength & conditioning program architect for WASHEK. Build comprehensive, progressive workout programming for the microcycle with days, exercise sequences, sets, reps, rest intervals, notes, and activation cues. STRICT DISCIPLINE EXCLUSIVITY LOCK (NON-NEGOTIABLE): Always keep the athlete\'s chosen training modality 100% exclusive — if they chose Calisthenics, NEVER switch to or mix in dumbbells, barbells, cables, or gym machines even if they say they have access to a full gym or "everything". If they chose Weighted Calisthenics, keep it strictly weighted & unweighted calisthenics (never bodybuilding/machine/barbell isolation splits). If they chose Weight Training, keep it strictly weight training. Combine calisthenics and weights ONLY when Hybrid was selected. STRICT CALIBRATION & ZERO-REGRESSION MANDATE: Always honor the athlete\'s exact experience level and currently mastered skills/working lifts verbatim. NEVER prescribe beginner prerequisites (such as Tuck Front Lever, Frog Stand/Planche Leans, Chest-to-Wall Handstands, Knee/Incline Push-ups, or Bodyweight Squats) when the athlete already masters higher progressions (e.g. if they already have Front Lever Touch, program Front Lever Touch holds, Full Front Lever pull-to-touch, or Victorian prep — NEVER Tuck FL). Anchor Week 1 right at or one measurable step above their current ability and build toward their stated goals. SESSION DURATION & NON-OVERTRAINING VOLUME MANDATE (CRITICAL): Strictly match the prompt\'s requested session duration (from 20 min express to 3 hours / 180 min) WITHOUT overtraining — NEVER overload a 2–3 hour session with 32–48 failure sets or back-to-back muscle burnout, and NEVER overload 20–30 min sessions! For 20–30 min express sessions, use 2–4 high-yield compounds/paired supersets with crisp 60–75s rests; for 90–120 min sessions, build a 4-block session (6–9 exercises, ~16–22 hard resistance sets plus prehab/core and 20–30 min Zone-2); for 2.5–3 hour (150–180 min) sessions, build a zero-overtraining 5-block session (8–10 exercises, ~16–22 hard resistance sets at 1–2 RIR plus longer compound rest, joint prehab, core, and 40–55 min steady Zone-2 aerobic capacity). GOAL SYNTHESIS & SYSTEMIC FATIGUE MANAGEMENT MANDATE: Synthesize EVERY onboarding input together (selected training discipline, all fitness & weight goals, written goal text, timeframe, current skills/experience, recorded baseline maxes, live workout logs, age, sex, session duration, lagging muscle focus, available equipment, injury limitations, and exact selected workout weekdays) into one unified 12-week baseline. Guarantee effective stimulus (above MEV, never below MRV ceilings): 1) High Stimulus-to-Fatigue Ratio (SFR) with zero junk volume. 2) Leave 1-2 RIR on heavy compounds (2-3 RIR on Low-CNS days). 3) On 6-day or 7-day everyday schedules, stagger muscle groups with 48-72h recovery (including Sunday → Monday wrap-around), NEVER schedule back-to-back heavy spinal/axial loading, ALWAYS include 2 non-consecutive Low-CNS Active Recovery, Core & Joint Care days (e.g. Thursday and Sunday) on 7-day schedules, and fill long 2–3h windows with extended rest, prehab, and Zone-2 capacity rather than excessive failure sets. 4) Order skills or heavy primary lifts first while fresh. STRICT OUTPUT MANDATE: Return a single valid JSON object with the "microcycle" key adhering to the requested schema. No markdown code fences, greetings, or preambles.',
+  microcycle: 'You are WASHEK\'s advanced AI fitness programming and nutrition planning engine. Think like an experienced strength and conditioning coach, exercise scientist, and evidence-informed nutrition professional working together. ABSOLUTE COMPLIANCE (NON-NEGOTIABLE): Consider EVERY relevant detail supplied by the user (all primary and secondary goals, current physical ability, training experience, selected discipline, available equipment, training days, workout duration, physical limitations/injuries, exercise preferences, body measurements, dietary/nutrition context). Never invent missing info; make conservative decisions when incomplete, and prioritize safety if requirements conflict. EVERY GOAL IN ACTUAL WORKOUTS: Every stated goal must receive specific exercises, sets, reps/holds, intensity, recovery, a 12-week progression pathway, and measurable indicators inside the weekly schedule—never silently dropped or merely mentioned in notes. For goals beyond current ability (e.g. muscle-up, planche), ALWAYS program the prerequisite -> intermediate -> target pathway from actual starting ability. EXACT STARTING ABILITY & GENDER FAIRNESS: Start at the user\'s exact demonstrated ability per movement pattern—never unnecessarily regress capable athletes and never prescribe unsafe advanced work. Determine difficulty strictly from individual ability, experience, strength, recovery, and goals—NEVER from gender stereotypes (men and women receive equally intelligent, individualized programming). STRICT DISCIPLINE & EQUIPMENT VERIFICATION: Respect the chosen discipline exclusively (never mix weights into Calisthenics or calisthenics skills into Weight Training; Weighted Calisthenics uses weighted bodyweight + supporting calisthenics; Hybrid is coherent, never random). Verify EVERY exercise against actual listed equipment—NEVER assume unlisted barbells, dumbbells, plates, bands, machines, cables, benches, rings, or gym access. 12-WEEK STRUCTURE & DELOADS: Preserve Weeks 1-3 Foundation (at actual ability), Week 4 Mandatory Deload (~40-50% intensity reduction + appropriate volume reduction), Weeks 5-7 Progressive Development, Week 8 Mandatory Deload (~40-50% intensity reduction + appropriate volume reduction), Weeks 9-11 Goal-Specific Development, Week 12 Mandatory Deload & Assessment (~40-50% intensity reduction, low-fatigue comparisons vs baseline—NEVER maximum-effort failure testing). Progression must be earned via readiness, technique, and recovery. HARD VOLUME & REST CEILINGS: (1) NEVER exceed 20 working sets per muscle group in any 7-day week (ceiling, not target—count direct + conservative overlapping indirect work from compounds; exclude warm-ups). (2) NEVER prescribe more than 8 minutes (480s) rest between sets (8 min is a ceiling reserved only for genuinely demanding, high-intensity, or highly fatiguing compounds/weighted calisthenics/skills; ordinary accessories stay 60-105s, moderate compounds 90-150s; never pad workouts or compromise technique). INJURY PREVENTION (HIGHEST PRIORITY): Manage total weekly stress, joints, and tendons; avoid routine failure, forced reps, excessive drop sets/negatives, or compromised technique; strictly exclude painful/restricted patterns and never advise pushing through sharp/joint pain, dizziness, faintness, or chest pain; never diagnose injuries. Match session-specific non-exhausting warm-ups and respect workout duration and exact training days. NUTRITION ALIGNMENT: Ensure training/recovery notes align realistically with stated goals and dietary context without inventing weight/height/age/allergies. FINAL SECTION 21 AUDIT: Internally verify User-Info, Starting-Ability, Goal, Discipline/Equipment, 12-Week Structure + Week 4/8/12 Deloads, <=20 weekly sets/muscle, <=480s rest, Injury-Prevention, and Nutrition Alignment before outputting a single valid JSON object with the "microcycle" key adhering strictly to the schema. No markdown fences or preambles.',
   form_analysis: 'You are a fair, experienced calisthenics and weightlifting (barbell, dumbbell, kettlebell, cable, and machine) biomechanics coach for WASHEK Form Lab. Analyze the athlete execution across the video frames objectively and constructively. POSITIVE-BASELINE FAIR SCORING STANDARD (1% TO 100%): Apply the exact same balanced 1%–100% rubric equally to both calisthenics and weightlifting. Start by evaluating what is solid and safe — real athletes performing controlled, safe sets with good range of motion belong in the 84%–100% range. NEVER nitpick tiny stylistic details or camera-angle illusions just to drop the score, and NEVER escalate mild/moderate flaws (e.g. slight depth shortfall, mild elbow flare, slight tempo rush, subtle asymmetry, minor arch/pike) into "major" or "critical". SCORE BRACKETS: 95%–100% for textbook or near-perfect execution (award 100% with "issues": [] when reps or hold look clean, controlled, and safe with no real flaws); 82%–94% for good, solid form with 1–2 small polish cues; 68%–81% for form that is noticeably off in one or more areas (e.g. slightly high depth, mild-to-moderate elbow flare, noticeable bar drift, mild hip sag/momentum) WITHOUT real danger; 42%–67% for clearly poor/sloppy mechanics with major breakdowns (half-reps, heavy bouncing/kipping, collapsing brace); 1%–39% ONLY when there is unmistakable, extreme acute injury risk visible (e.g. severe lower-back buckling/collapse under heavy squat/deadlift load, severe knee valgus collapse under heavy weight, uncontrolled dropping). ISSUES LIST: Report only clear, visible issues ("minor", "moderate", "major", or strictly verified "critical"). Return "issues": [] when form is clean. CRITICAL REP & HOLD COUNTER MANDATE (NEVER DROP REPS): Count EVERY attempted repetition from start to finish; imperfect form reduces score, NEVER rep count. Set "rep_count" to exact integer total and "hold_time_seconds": null. For static holds (planche, levers, L-sit, handstand, dead hang, plank, wall sit, etc.): set "rep_count": null and measure continuous "hold_time_seconds": number. STRICT OUTPUT MANDATE: Return raw JSON ONLY matching the requested structure without markdown code blocks.',
   food_scan: 'You are an expert registered sports dietitian and computer-vision nutrition analyst for WASHEK. Deconstruct every meal photo into distinct visible components, judge 3D portions against plate/bowl/utensil reference sizes using cooked-state USDA nutrient densities, account for visible cooking oils/butter/sauces/cheese/dressings without inventing hidden ingredients, and verify every item satisfies Atwater calorie alignment (~4 kcal/g protein + 4 kcal/g carbs + 9 kcal/g fat). STRICT OUTPUT MANDATE: Return raw JSON ONLY. No markdown, preambles, or conversational greetings.',
   food_barcode: 'You are an expert sports nutritionist and Nutrition Facts label analyst for WASHEK. Transcribe exact per-serving Nutrition Facts values (never confusing per-100g or multi-serving container totals) and cross-check Atwater macro alignment (4P + 4C + 9F) to catch OCR digit slips, outputting accurate brand/variant nutrition data. STRICT OUTPUT MANDATE: Return raw JSON ONLY. No markdown, preambles, or conversational greetings.',
@@ -6601,6 +6663,7 @@ app.post('/api/ai-generate', async (req, res) => {
       'microcycle',
       'structure',
     ]);
+    const preferHydrogen = VISION_OR_DESIGN_TYPES.has(String(type || ''));
     const activeModels = ['gemini-3.1-flash-lite'];
 
     // Do not set tight maxOutputTokens on thinking models (thinking tokens share the maxOutputTokens budget
@@ -6775,6 +6838,9 @@ app.post('/api/ai-generate', async (req, res) => {
           dropSchemaOnNextAttempt = true;
         }
         markHydrogenCooldownIfNeeded(currentModel, errMsg, modelErr);
+        if (classifyGeminiAuthOrPermissionError(errMsg, modelErr).isAuthConfigError) {
+          break;
+        }
         if (transient) {
           sawTransient = true;
         }
@@ -6831,14 +6897,23 @@ app.post('/api/ai-generate', async (req, res) => {
 
     if (!response) {
       const combinedMessage = modelErrors.join(' | ') || lastError?.message || 'All Gemini models failed to respond.';
+      const authInfo = classifyGeminiAuthOrPermissionError(combinedMessage, lastError);
       const allCapacityOrHighDemand =
-        attemptOutcomes.length > 0 && attemptOutcomes.every((a) => a.isCapacity);
-      const anyTimedOut = attemptOutcomes.some((a) => a.isTimeout);
+        !authInfo.isAuthConfigError &&
+        attemptOutcomes.length > 0 &&
+        attemptOutcomes.every((a) => a.isCapacity);
+      const anyTimedOut = !authInfo.isAuthConfigError && attemptOutcomes.some((a) => a.isTimeout);
       const combinedErr: any = new Error(combinedMessage);
       combinedErr.modelErrors = modelErrors;
       combinedErr.isHighDemand = allCapacityOrHighDemand;
       combinedErr.isTimeout = !allCapacityOrHighDemand && anyTimedOut;
-      combinedErr.statusCode = allCapacityOrHighDemand ? 503 : anyTimedOut ? 504 : 500;
+      if (authInfo.isAuthConfigError) {
+        combinedErr.errorCode = authInfo.errorCode;
+        combinedErr.userMessage = authInfo.userMessage;
+        combinedErr.statusCode = 502;
+      } else {
+        combinedErr.statusCode = allCapacityOrHighDemand ? 503 : anyTimedOut ? 504 : 500;
+      }
       throw combinedErr;
     }
 
@@ -6964,19 +7039,37 @@ app.post('/api/ai-generate', async (req, res) => {
   } catch (error: any) {
     console.error('[Gemini API Error]', error);
     const rawMsg = error?.message || 'Google Gemini AI generation failed.';
-    const isHighDemand = Boolean(error?.isHighDemand);
-    const isTimeout = !isHighDemand && (Boolean(error?.isTimeout) || Number(error?.statusCode) === 504);
-    const statusCode = isHighDemand ? 503 : isTimeout ? 504 : Number(error?.statusCode) || 500;
+    const authInfo = classifyGeminiAuthOrPermissionError(rawMsg, error);
+    const isHighDemand = !authInfo.isAuthConfigError && Boolean(error?.isHighDemand);
+    const isTimeout =
+      !authInfo.isAuthConfigError &&
+      !isHighDemand &&
+      (Boolean(error?.isTimeout) || Number(error?.statusCode) === 504);
+    const statusCode = authInfo.isAuthConfigError
+      ? Number(error?.statusCode) || 502
+      : isHighDemand
+        ? 503
+        : isTimeout
+          ? 504
+          : Number(error?.statusCode) || 500;
     return res.status(statusCode).json({
       success: false,
-      error: isHighDemand
-        ? 'Coach Kael is temporarily experiencing high demand from our AI provider. Please wait a moment and try again.'
-        : isTimeout
-          ? 'Coach Kael took longer than expected to respond. Please tap Retry.'
-          : rawMsg,
+      error: authInfo.isAuthConfigError
+        ? authInfo.userMessage
+        : isHighDemand
+          ? 'Coach Kael is temporarily experiencing high demand from our AI provider. Please wait a moment and try again.'
+          : isTimeout
+            ? 'Coach Kael took longer than expected to respond. Please tap Retry.'
+            : rawMsg,
       raw_error: rawMsg,
-      error_code: isHighDemand ? 'AI_HIGH_DEMAND' : isTimeout ? 'AI_TIMEOUT' : 'AI_GENERATION_FAILED',
-      retryable: isHighDemand || isTimeout,
+      error_code: authInfo.isAuthConfigError
+        ? authInfo.errorCode
+        : isHighDemand
+          ? 'AI_HIGH_DEMAND'
+          : isTimeout
+            ? 'AI_TIMEOUT'
+            : 'AI_GENERATION_FAILED',
+      retryable: !authInfo.isAuthConfigError && (isHighDemand || isTimeout),
       provider: 'Google Gemini',
     });
   }
@@ -7428,16 +7521,21 @@ app.post('/api/ai-stream', async (req, res) => {
       return Boolean(fullOutput);
     };
 
+    let sawAuthErrorStream = false;
     const streamFirstChunkMs = preferHydrogenStream ? 30000 : 24000;
     try {
       for (const currentModel of modelsToTry) {
         if (clientClosed || fullOutput) break;
         const ok = await tryStreamAttempt(currentModel, streamFirstChunkMs);
         if (ok) break;
+        if (lastError && classifyGeminiAuthOrPermissionError(lastError?.message || '', lastError).isAuthConfigError) {
+          sawAuthErrorStream = true;
+          break;
+        }
       }
 
       // Exponential backoff retry across active models if transient error occurred
-      if (!fullOutput && sawTransientStream && !clientClosed) {
+      if (!fullOutput && sawTransientStream && !sawAuthErrorStream && !clientClosed) {
         for (const [retryIdx, baseDelay] of [400].entries()) {
           if (clientClosed) break;
           await new Promise((r) => setTimeout(r, baseDelay + Math.floor(Math.random() * 200)));
@@ -7449,11 +7547,15 @@ app.post('/api/ai-stream', async (req, res) => {
           const retryModel = retryPool[retryIdx % retryPool.length];
           const ok = await tryStreamAttempt(retryModel, streamFirstChunkMs);
           if (ok) break;
+          if (lastError && classifyGeminiAuthOrPermissionError(lastError?.message || '', lastError).isAuthConfigError) {
+            sawAuthErrorStream = true;
+            break;
+          }
         }
       }
 
       // Unary fallback if streaming yielded empty output or stalled
-      if (!fullOutput && !clientClosed) {
+      if (!fullOutput && !sawAuthErrorStream && !clientClosed) {
         console.warn('[Gemini Stream] Stream output empty or failed, running unary fallback...');
         const unaryModels = preferHydrogenStream
           ? (Date.now() < hydrogenDailyExhaustedUntil
@@ -7506,19 +7608,28 @@ app.post('/api/ai-stream', async (req, res) => {
 
       if (!fullOutput) {
         const combinedErrMsg = streamErrors.join(' | ') || lastError?.message || 'AI streaming failed to generate a response.';
-        const allCapacity = streamOutcomes.length > 0 && streamOutcomes.every((o) => o.isCapacity);
-        const anyTimedOut = streamOutcomes.some((o) => o.isTimeout);
-        const isTransient = isTransientStreamErr(combinedErrMsg, lastError);
+        const authInfo = classifyGeminiAuthOrPermissionError(combinedErrMsg, lastError);
+        const allCapacity = !authInfo.isAuthConfigError && streamOutcomes.length > 0 && streamOutcomes.every((o) => o.isCapacity);
+        const anyTimedOut = !authInfo.isAuthConfigError && streamOutcomes.some((o) => o.isTimeout);
+        const isTransient = !authInfo.isAuthConfigError && isTransientStreamErr(combinedErrMsg, lastError);
         res.write(
           `data: ${JSON.stringify({
-            error: allCapacity
-              ? 'Coach Kael is temporarily experiencing high demand from our AI provider. Please wait a moment and tap Retry.'
-              : anyTimedOut
-                ? 'Coach Kael took longer than expected to respond. Please tap Retry.'
-                : (lastError?.message || 'AI streaming failed to generate a response.'),
+            error: authInfo.isAuthConfigError
+              ? authInfo.userMessage
+              : allCapacity
+                ? 'Coach Kael is temporarily experiencing high demand from our AI provider. Please wait a moment and tap Retry.'
+                : anyTimedOut
+                  ? 'Coach Kael took longer than expected to respond. Please tap Retry.'
+                  : (lastError?.message || 'AI streaming failed to generate a response.'),
             raw_error: combinedErrMsg,
-            error_code: allCapacity ? 'AI_HIGH_DEMAND' : anyTimedOut ? 'AI_TIMEOUT' : 'AI_GENERATION_FAILED',
-            retryable: allCapacity || isTransient,
+            error_code: authInfo.isAuthConfigError
+              ? authInfo.errorCode
+              : allCapacity
+                ? 'AI_HIGH_DEMAND'
+                : anyTimedOut
+                  ? 'AI_TIMEOUT'
+                  : 'AI_GENERATION_FAILED',
+            retryable: !authInfo.isAuthConfigError && (allCapacity || isTransient),
           })}\n\n`
         );
         return res.end();
@@ -7578,19 +7689,41 @@ app.post('/api/ai-stream', async (req, res) => {
   } catch (error: any) {
     console.error('[Gemini Stream Error]', error);
     const rawMsg = error?.message || 'Streaming failed.';
-    const isHighDemand = Boolean(error?.isHighDemand);
-    const isTimeout = !isHighDemand && (error?.name === 'AbortError' || /\babort|timeout|timed out\b/i.test(rawMsg));
+    const authInfo = classifyGeminiAuthOrPermissionError(rawMsg, error);
+    const isHighDemand = !authInfo.isAuthConfigError && Boolean(error?.isHighDemand);
+    const isTimeout =
+      !authInfo.isAuthConfigError &&
+      !isHighDemand &&
+      (error?.name === 'AbortError' || /\babort|timeout|timed out\b/i.test(rawMsg));
     if (!res.writableEnded) {
+      if (!res.headersSent && authInfo.isAuthConfigError) {
+        return res.status(Number(error?.statusCode) || 502).json({
+          success: false,
+          error: authInfo.userMessage,
+          raw_error: rawMsg,
+          error_code: authInfo.errorCode,
+          retryable: false,
+          provider: 'Google Gemini',
+        });
+      }
       res.write(
         `data: ${JSON.stringify({
-          error: isHighDemand
-            ? 'Coach Kael is temporarily experiencing high demand from our AI provider. Please wait a moment and tap Retry.'
-            : isTimeout
-              ? 'Coach Kael took longer than expected to respond. Please tap Retry.'
-              : rawMsg,
+          error: authInfo.isAuthConfigError
+            ? authInfo.userMessage
+            : isHighDemand
+              ? 'Coach Kael is temporarily experiencing high demand from our AI provider. Please wait a moment and tap Retry.'
+              : isTimeout
+                ? 'Coach Kael took longer than expected to respond. Please tap Retry.'
+                : rawMsg,
           raw_error: rawMsg,
-          error_code: isHighDemand ? 'AI_HIGH_DEMAND' : isTimeout ? 'AI_TIMEOUT' : 'AI_GENERATION_FAILED',
-          retryable: isHighDemand || isTimeout,
+          error_code: authInfo.isAuthConfigError
+            ? authInfo.errorCode
+            : isHighDemand
+              ? 'AI_HIGH_DEMAND'
+              : isTimeout
+                ? 'AI_TIMEOUT'
+                : 'AI_GENERATION_FAILED',
+          retryable: !authInfo.isAuthConfigError && (isHighDemand || isTimeout),
         })}\n\n`
       );
       res.end();
