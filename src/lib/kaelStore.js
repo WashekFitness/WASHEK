@@ -210,8 +210,8 @@ function readDeletedChatIds(userKey) {
   return deleted;
 }
 
-function writeDeletedChatId(userKey, chatId) {
-  if (!chatId || typeof localStorage === 'undefined') return;
+function writeDeletedChatIds(userKey, chatIds = []) {
+  if (!Array.isArray(chatIds) || chatIds.length === 0 || typeof localStorage === 'undefined') return;
   const keys = [STORAGE_DELETED_CHATS_PREFIX + 'all'];
   if (userKey) keys.push(STORAGE_DELETED_CHATS_PREFIX + userKey);
   for (const key of new Set(keys)) {
@@ -219,12 +219,51 @@ function writeDeletedChatId(userKey, chatId) {
       const raw = localStorage.getItem(key);
       const arr = raw ? JSON.parse(raw) : [];
       const set = new Set(Array.isArray(arr) ? arr : []);
-      set.add(chatId);
-      localStorage.setItem(key, JSON.stringify(Array.from(set)));
+      chatIds.forEach((id) => {
+        if (typeof id === 'string' && id) set.add(id);
+      });
+      localStorage.setItem(key, JSON.stringify(Array.from(set).slice(-200)));
     } catch {
       // ignore
     }
   }
+}
+
+function writeDeletedChatId(userKey, chatId) {
+  if (!chatId) return;
+  writeDeletedChatIds(userKey, [chatId]);
+}
+
+let metaSyncTimer = null;
+function scheduleKaelMetaRemoteSync() {
+  if (!state.userKey || state.userKey === 'guest') return;
+  if (typeof window === 'undefined') return;
+  if (metaSyncTimer) window.clearTimeout(metaSyncTimer);
+  metaSyncTimer = window.setTimeout(() => {
+    metaSyncTimer = null;
+    try {
+      if (!state.userKey || state.userKey === 'guest') return;
+      const deletedIds = Array.from(readDeletedChatIds(state.userKey)).slice(-80);
+      const chats = (state.conversations || []).slice(0, 40).map((c) => ({
+        id: c.id,
+        title: c.title || 'New Chat',
+        created_at: c.created_at,
+        updated_at: c.updated_at || c.created_at,
+        last_message: String(c.last_message || '').slice(0, 80),
+      }));
+      supabaseApi.auth
+        .updateMe({
+          washek_kael_meta: {
+            chats,
+            deletedIds,
+            updatedAt: new Date().toISOString(),
+          },
+        })
+        .catch(() => {});
+    } catch {
+      // non-blocking metadata sync
+    }
+  }, 900);
 }
 
 function readCachedChats(userKey, deletedIds) {
@@ -698,7 +737,7 @@ export const kaelStore = {
     );
   },
 
-  async syncWithRemote(userId) {
+  async syncWithRemote(userId, options = {}) {
     const targetKey = normalizeUserKey(userId);
     this.ensureUser(targetKey);
 
@@ -706,13 +745,34 @@ export const kaelStore = {
       return activeRemoteSyncPromise;
     }
 
+    const { prefetchedMessages = null, remoteMeta = null } = options || {};
+
     activeRemoteSyncPromise = (async () => {
       try {
         // Also check IndexedDB snapshot in case localStorage was evicted
         const idbSnap = await readIndexedDBSnapshot(targetKey);
+
+        let effectiveMeta = remoteMeta;
+        if (!effectiveMeta && typeof localStorage !== 'undefined') {
+          try {
+            const rawU = localStorage.getItem('washek_user');
+            const parsedU = rawU ? JSON.parse(rawU) : null;
+            if (parsedU?.washek_kael_meta) {
+              effectiveMeta = parsedU.washek_kael_meta;
+            }
+          } catch {
+            // ignore
+          }
+        }
+
+        if (Array.isArray(effectiveMeta?.deletedIds) && effectiveMeta.deletedIds.length > 0) {
+          writeDeletedChatIds(targetKey, effectiveMeta.deletedIds);
+        }
         const deletedIds = readDeletedChatIds(targetKey);
 
-        const remoteMsgs = await supabaseApi.entities.KaelMessage.filter({}, 'created_at', 1000).catch(() => []);
+        const remoteMsgs = Array.isArray(prefetchedMessages)
+          ? prefetchedMessages
+          : await supabaseApi.entities.KaelMessage.filter({}, 'created_at', 1500).catch(() => []);
         const normalizedRemote = Array.isArray(remoteMsgs)
           ? remoteMsgs
               .filter((m) => m && m.id && !deletedIds.has(getMessageChatId(m)))
@@ -729,7 +789,7 @@ export const kaelStore = {
                   created_at: m.created_at || m.created_date || m.createdAt || new Date(0).toISOString(),
                   created_by: chatId,
                   isStreaming: false,
-                  _synced: Boolean(m._synced),
+                  _synced: m._synced !== false,
                 };
               })
           : [];
@@ -798,8 +858,31 @@ export const kaelStore = {
 
         const cachedChats = readCachedChats(targetKey, deletedIds);
         const idbChats = Array.isArray(idbSnap?.conversations) ? idbSnap.conversations : [];
+        const remoteMetaChats = Array.isArray(effectiveMeta?.chats) ? effectiveMeta.chats : [];
+
+        // Deduplicate & merge chat metadata (preserving custom titles and newest updated_at)
+        const chatMetaMap = new Map();
+        [...idbChats, ...cachedChats, ...remoteMetaChats, ...state.conversations].forEach((c) => {
+          if (!c || !c.id || deletedIds.has(c.id)) return;
+          const prev = chatMetaMap.get(c.id);
+          if (!prev) {
+            chatMetaMap.set(c.id, { ...c });
+          } else {
+            const cTime = new Date(c.updated_at || c.created_at || 0).getTime();
+            const prevTime = new Date(prev.updated_at || prev.created_at || 0).getTime();
+            const chosenTitle =
+              c.title && c.title !== 'New Chat' && (cTime >= prevTime || !prev.title || prev.title === 'New Chat')
+                ? c.title
+                : prev.title || c.title || 'New Chat';
+            chatMetaMap.set(c.id, {
+              ...(cTime >= prevTime ? { ...prev, ...c } : { ...c, ...prev }),
+              title: chosenTitle,
+            });
+          }
+        });
+
         const mergedChats = buildMergedThreads(
-          [...idbChats, ...cachedChats, ...state.conversations],
+          Array.from(chatMetaMap.values()),
           mergedMessages,
           deletedIds
         );
@@ -835,7 +918,7 @@ export const kaelStore = {
           }
         }
 
-        // Backfill any unsynced local messages (that are not yet confirmed in Supabase)
+        // Backfill any unsynced local messages (that are not yet confirmed in Supabase) in bounded parallel batches
         if (targetKey && targetKey !== 'guest') {
           const syncedRemoteIds = new Set(
             normalizedRemote.filter((m) => m._synced).map((m) => m.id)
@@ -853,21 +936,27 @@ export const kaelStore = {
           );
 
           const newlySyncedIds = new Set();
-          for (const msg of unsynced.slice(-40)) {
-            try {
-              const saved = await supabaseApi.entities.KaelMessage.create({
-                id: msg.id,
-                role: msg.role,
-                content: msg.content,
-                created_at: msg.created_at || msg.created_date,
-                created_by: msg.created_by || 'chat_initial',
-              });
-              if (saved?._synced) {
-                newlySyncedIds.add(msg.id);
-              }
-            } catch {
-              // ignore individual backfill failure
-            }
+          const backfillList = unsynced.slice(-200);
+          for (let i = 0; i < backfillList.length; i += 4) {
+            const batch = backfillList.slice(i, i + 4);
+            await Promise.all(
+              batch.map(async (msg) => {
+                try {
+                  const saved = await supabaseApi.entities.KaelMessage.create({
+                    id: msg.id,
+                    role: msg.role,
+                    content: msg.content,
+                    created_at: msg.created_at || msg.created_date,
+                    created_by: msg.created_by || 'chat_initial',
+                  });
+                  if (saved?._synced) {
+                    newlySyncedIds.add(msg.id);
+                  }
+                } catch {
+                  // ignore individual backfill failure
+                }
+              })
+            );
           }
 
           if (newlySyncedIds.size > 0) {
@@ -960,13 +1049,14 @@ export const kaelStore = {
       },
       { persist: true }
     );
+    scheduleKaelMetaRemoteSync();
     return newChat;
   },
 
   renameChat(chatId, newTitle) {
     const cleanTitle = (newTitle || '').trim() || 'Chat';
     const nextConversations = state.conversations.map((c) =>
-      c.id === chatId ? { ...c, title: cleanTitle } : c
+      c.id === chatId ? { ...c, title: cleanTitle, updated_at: new Date().toISOString() } : c
     );
     setState(
       {
@@ -975,6 +1065,7 @@ export const kaelStore = {
       },
       { persist: true }
     );
+    scheduleKaelMetaRemoteSync();
   },
 
   async deleteChat(chatId) {
@@ -1016,6 +1107,8 @@ export const kaelStore = {
       },
       { persist: true }
     );
+
+    scheduleKaelMetaRemoteSync();
 
     try {
       await supabaseApi.entities.KaelMessage.deleteChat(chatId);

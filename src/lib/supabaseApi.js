@@ -5,6 +5,7 @@ import {
   readNativeSupabaseStorageSession,
   syncClientSessionSafely,
   refreshSupabaseSessionLocked,
+  hasRecentSdkSyncFailure,
 } from '@/lib/supabase';
 import { getUserTimeZone, getCurrentMonthKey } from '@/lib/dateUtils';
 import { queryClientInstance } from '@/lib/query-client';
@@ -34,6 +35,7 @@ import {
   getCachedSavedMeals,
   removeCachedSavedMeal,
   getDeletedSavedMealIds,
+  clearGenericEntityCaches,
 } from '@/lib/cacheStore';
 import {
   storePhotoData,
@@ -433,6 +435,7 @@ function normalizeUser(authUser, profile = {}) {
     'protein_target',
     'carbs_target',
     'fat_target',
+    'washek_kael_meta',
   ];
   for (const key of syncableMetaKeys) {
     if (safeProfile[key] !== undefined && safeProfile[key] !== null) {
@@ -503,8 +506,7 @@ export function invalidateCurrentUserCache() {
 }
 
 export function resetClientAccountState(options = {}) {
-  // Preserve workouts, Kael chats, food logs, progress photos, and saved data across logout/login.
-  // Only clear transient auth session tokens.
+  // Only clear transient auth session tokens, plus optional generic/shared caches when switching accounts.
   if (typeof localStorage !== 'undefined') {
     try {
       const authKeysToRemove = [
@@ -514,6 +516,22 @@ export function resetClientAccountState(options = {}) {
         'washek_srv_session',
       ];
       authKeysToRemove.forEach((k) => localStorage.removeItem(k));
+
+      if (options?.clearEntityCaches) {
+        clearGenericEntityCaches();
+      }
+
+      if (options?.clearSettingsTimestamp) {
+        const rawSettings = localStorage.getItem('washek_app_settings');
+        if (rawSettings) {
+          const parsed = JSON.parse(rawSettings);
+          if (parsed && typeof parsed === 'object') {
+            delete parsed.settings_updated_at;
+            parsed.manualRestDays = {};
+            localStorage.setItem('washek_app_settings', JSON.stringify(parsed));
+          }
+        }
+      }
     } catch {
       // ignore
     }
@@ -523,12 +541,16 @@ export function resetClientAccountState(options = {}) {
   } catch {
     // ignore
   }
+  invalidateEnsureSessionCache();
   invalidateCurrentUserCache();
 }
 
 if (typeof window !== 'undefined') {
   window.addEventListener('washek_subscription_updated', invalidateCurrentUserCache);
-  window.addEventListener('washek_session_recovered', invalidateCurrentUserCache);
+  window.addEventListener('washek_session_recovered', () => {
+    invalidateEnsureSessionCache();
+    invalidateCurrentUserCache();
+  });
 }
 
 async function currentUser(forceFresh = false) {
@@ -1230,6 +1252,9 @@ const KNOWN_TABLE_COLUMNS = {
     'weight_lbs',
     'body_fat_estimate',
     'body_fat_numeric',
+    'label',
+    'custom_label',
+    'tags',
     'ai_insights',
     'created_at',
     'updated_at',
@@ -1492,98 +1517,151 @@ async function applyRecoveredServerSession(recoveredSession) {
   }
 }
 
+let inFlightEnsureSessionPromise = null;
+let lastEnsuredSession = null;
+let lastEnsuredAt = 0;
+const ENSURE_SESSION_TTL_MS = 2500;
+
+export function invalidateEnsureSessionCache() {
+  lastEnsuredSession = null;
+  lastEnsuredAt = 0;
+}
+
 async function ensureSupabaseSessionReady() {
-  try {
-    const { data: sessionData } = await supabase.auth.getSession();
-    if (isFreshSupabaseSession(sessionData?.session)) {
-      return sessionData.session;
-    }
-
-    const nativeSession = readNativeSupabaseStorageSession();
-    let parsedUser = null;
-    try {
-      parsedUser = JSON.parse(typeof localStorage !== 'undefined' ? localStorage.getItem('washek_user') || 'null' : 'null');
-    } catch {
-      parsedUser = null;
-    }
-    const refreshTok =
-      sessionData?.session?.refresh_token ||
-      nativeSession?.refresh_token ||
-      (typeof localStorage !== 'undefined' ? localStorage.getItem('washek_refresh_token') || '' : '');
-    const storedTok =
-      typeof localStorage !== 'undefined' ? localStorage.getItem('washek_auth_token') || '' : '';
-
-    if (storedTok && !isVaultTokenString(storedTok) && storedTok.split('.').length === 3 && !isJwtExpiredSoon(storedTok)) {
-      const fallbackUser =
-        nativeSession?.user?.id
-          ? nativeSession.user
-          : parsedUser?.id
-            ? { id: ensureValidUuid(parsedUser.id), email: parsedUser.email || '' }
-            : undefined;
-      const synced = await syncClientSessionSafely({
-        access_token: storedTok,
-        refresh_token: refreshTok,
-        ...(fallbackUser ? { user: fallbackUser } : {}),
-      });
-      if (synced?.access_token && (synced?._sdkNotSynced || isFreshSupabaseSession(synced))) {
-        return synced;
-      }
-    }
-
-    if (refreshTok) {
-      const refreshed = await refreshSupabaseSessionLocked(refreshTok);
-      if (isFreshSupabaseSession(refreshed)) {
-        if (typeof window !== 'undefined') {
-          window.dispatchEvent(new CustomEvent('washek_session_recovered'));
-        }
-        return refreshed;
-      }
-    }
-
-    const srvTok =
-      typeof localStorage !== 'undefined' ? localStorage.getItem('washek_srv_session') || '' : '';
-    if (srvTok || (storedTok && !isVaultTokenString(storedTok) && storedTok.split('.').length === 3)) {
-      try {
-        const res = await fetch('/api/auth/refresh-supabase-session', {
-          method: 'POST',
-          credentials: 'include',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(storedTok ? { Authorization: `Bearer ${storedTok}` } : {}),
-            ...(srvTok ? { 'x-washek-server-session': srvTok } : {}),
-          },
-          body: JSON.stringify({
-            email: parsedUser?.email || undefined,
-            userId: parsedUser?.id || undefined,
-            ...(refreshTok ? { refreshToken: refreshTok } : {}),
-          }),
-        });
-        const data = await res.json().catch(() => null);
-        if (res.ok && data?.serverSessionToken) {
-          try {
-            localStorage.setItem('washek_srv_session', data.serverSessionToken);
-          } catch {
-            // ignore
-          }
-        }
-        if (res.ok && data?.session?.access_token) {
-          const synced = await applyRecoveredServerSession(data.session);
-          if (synced?.access_token) return synced;
-          return data.session;
-        }
-      } catch {
-        // ignore backend recovery note
-      }
-    }
-
-    // Never return an expired session as ready — return null so /api/entity/sync fallback runs instead of an empty RLS response
-    if (sessionData?.session?.user?.id && !isJwtExpiredSoon(sessionData.session.access_token)) {
-      return sessionData.session;
-    }
-  } catch {
-    // Non-blocking session hydration
+  if (
+    lastEnsuredSession?.access_token &&
+    Date.now() - lastEnsuredAt < ENSURE_SESSION_TTL_MS &&
+    !isJwtExpiredSoon(lastEnsuredSession.access_token)
+  ) {
+    return lastEnsuredSession;
   }
-  return null;
+
+  if (inFlightEnsureSessionPromise) {
+    return inFlightEnsureSessionPromise;
+  }
+
+  const run = (async () => {
+    try {
+      const { data: sessionData } = await supabase.auth.getSession();
+      if (isFreshSupabaseSession(sessionData?.session)) {
+        lastEnsuredSession = sessionData.session;
+        lastEnsuredAt = Date.now();
+        return sessionData.session;
+      }
+
+      const nativeSession = readNativeSupabaseStorageSession();
+      let parsedUser = null;
+      try {
+        parsedUser = JSON.parse(typeof localStorage !== 'undefined' ? localStorage.getItem('washek_user') || 'null' : 'null');
+      } catch {
+        parsedUser = null;
+      }
+      const refreshTok =
+        sessionData?.session?.refresh_token ||
+        nativeSession?.refresh_token ||
+        (typeof localStorage !== 'undefined' ? localStorage.getItem('washek_refresh_token') || '' : '');
+      const storedTok =
+        typeof localStorage !== 'undefined' ? localStorage.getItem('washek_auth_token') || '' : '';
+
+      if (storedTok && !isVaultTokenString(storedTok) && storedTok.split('.').length === 3 && !isJwtExpiredSoon(storedTok)) {
+        const fallbackUser =
+          nativeSession?.user?.id
+            ? nativeSession.user
+            : parsedUser?.id
+              ? { id: ensureValidUuid(parsedUser.id), email: parsedUser.email || '' }
+              : undefined;
+
+        if (hasRecentSdkSyncFailure(storedTok)) {
+          const fastFallback = {
+            access_token: storedTok,
+            refresh_token: refreshTok,
+            _sdkNotSynced: true,
+            ...(fallbackUser ? { user: fallbackUser } : {}),
+          };
+          lastEnsuredSession = fastFallback;
+          lastEnsuredAt = Date.now();
+          return fastFallback;
+        }
+
+        const synced = await syncClientSessionSafely({
+          access_token: storedTok,
+          refresh_token: refreshTok,
+          ...(fallbackUser ? { user: fallbackUser } : {}),
+        });
+        if (synced?.access_token && (synced?._sdkNotSynced || isFreshSupabaseSession(synced))) {
+          lastEnsuredSession = synced;
+          lastEnsuredAt = Date.now();
+          return synced;
+        }
+      }
+
+      if (refreshTok) {
+        const refreshed = await refreshSupabaseSessionLocked(refreshTok);
+        if (isFreshSupabaseSession(refreshed)) {
+          lastEnsuredSession = refreshed;
+          lastEnsuredAt = Date.now();
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('washek_session_recovered'));
+          }
+          return refreshed;
+        }
+      }
+
+      const srvTok =
+        typeof localStorage !== 'undefined' ? localStorage.getItem('washek_srv_session') || '' : '';
+      if (srvTok || (storedTok && !isVaultTokenString(storedTok) && storedTok.split('.').length === 3)) {
+        try {
+          const res = await fetch('/api/auth/refresh-supabase-session', {
+            method: 'POST',
+            credentials: 'include',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(storedTok ? { Authorization: `Bearer ${storedTok}` } : {}),
+              ...(srvTok ? { 'x-washek-server-session': srvTok } : {}),
+            },
+            body: JSON.stringify({
+              email: parsedUser?.email || undefined,
+              userId: parsedUser?.id || undefined,
+              ...(refreshTok ? { refreshToken: refreshTok } : {}),
+            }),
+          });
+          const data = await res.json().catch(() => null);
+          if (res.ok && data?.serverSessionToken) {
+            try {
+              localStorage.setItem('washek_srv_session', data.serverSessionToken);
+            } catch {
+              // ignore
+            }
+          }
+          if (res.ok && data?.session?.access_token) {
+            const synced = await applyRecoveredServerSession(data.session);
+            const resultSession = synced?.access_token ? synced : data.session;
+            lastEnsuredSession = resultSession;
+            lastEnsuredAt = Date.now();
+            return resultSession;
+          }
+        } catch {
+          // ignore backend recovery note
+        }
+      }
+
+      if (sessionData?.session?.user?.id && !isJwtExpiredSoon(sessionData.session.access_token)) {
+        lastEnsuredSession = sessionData.session;
+        lastEnsuredAt = Date.now();
+        return sessionData.session;
+      }
+    } catch {
+      // Non-blocking session hydration
+    }
+    return null;
+  })().finally(() => {
+    if (inFlightEnsureSessionPromise === run) {
+      inFlightEnsureSessionPromise = null;
+    }
+  });
+
+  inFlightEnsureSessionPromise = run;
+  return run;
 }
 
 const SERVER_SYNC_TABLES = new Set([
@@ -2867,19 +2945,53 @@ async function createSignedUrl(value, expiresIn = 3600) {
 
 async function createSignedUrls(values = [], expiresIn = 3600) {
   if (!Array.isArray(values) || values.length === 0) return [];
-  const paths = values.map(getStoragePath).filter(Boolean);
-  if (paths.length === 0) return [];
+  const cleanPaths = values.map(getStoragePath);
+  const uniquePaths = Array.from(new Set(cleanPaths.filter(Boolean)));
+  if (uniquePaths.length === 0) return values.map(() => null);
 
-  const results = [];
-  for (const p of paths) {
-    try {
-      const url = await createSignedUrl(p, expiresIn);
-      results.push(url);
-    } catch {
-      results.push(null);
+  let urlMap = {};
+  try {
+    const activeSession = await ensureSupabaseSessionReady().catch(() => null);
+    const headers = await getAuthenticatedServerHeaders({}, activeSession?.access_token || '');
+    const refreshTok =
+      activeSession?.refresh_token ||
+      (typeof localStorage !== 'undefined' ? localStorage.getItem('washek_refresh_token') || '' : '');
+    const res = await fetch('/api/storage/signed-urls', {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+      body: JSON.stringify({
+        paths: uniquePaths.slice(0, 150),
+        expiresIn,
+        ...(refreshTok ? { refreshToken: refreshTok } : {}),
+      }),
+    });
+    const json = await res.json().catch(() => null);
+    if (json?.recoveredSession?.access_token) {
+      await applyRecoveredServerSession(json.recoveredSession);
     }
+    if (res.ok && json?.urls && typeof json.urls === 'object') {
+      urlMap = json.urls;
+    }
+  } catch {
+    // Fall back cleanly if batch endpoint is temporarily unreachable
   }
-  return results;
+
+  const missingPaths = uniquePaths.filter((p) => !urlMap[p]);
+  if (missingPaths.length > 0 && missingPaths.length <= 12) {
+    await Promise.all(
+      missingPaths.map(async (p) => {
+        try {
+          const url = await createSignedUrl(p, expiresIn);
+          if (url) urlMap[p] = url;
+        } catch {
+          // ignore single path error
+        }
+      })
+    );
+  }
+
+  return cleanPaths.map((p) => (p ? urlMap[p] || null : null));
 }
 
 async function resolveMediaUrl(value, expiresIn = 3600) {
@@ -4220,8 +4332,8 @@ export const supabaseApi = {
       }
 
       // Mirror safe profile/preference updates to Supabase Auth user_metadata so fields like theme,
-      // manual_rest_days, avatar_url, calorie targets, etc. sync reliably across every device.
-      if (!user?._isLocalVault && activeSession?.user?.id && !activeSession?._sdkNotSynced) {
+      // manual_rest_days, washek_kael_meta, avatar_url, calorie targets, etc. sync reliably across every device.
+      if (!user?._isLocalVault) {
         try {
           const metaPatch = { ...safePatch, profile_updated_at: nowIso };
           delete metaPatch.photo_url;
@@ -4238,9 +4350,36 @@ export const supabaseApi = {
             metaPatch.settings_updated_at = safePatch.settings_updated_at || nowIso;
           }
           if (Object.keys(metaPatch).length > 0) {
-            const { data: updAuthData } = await supabase.auth.updateUser({ data: metaPatch });
-            if (updAuthData?.user) {
-              user = updAuthData.user;
+            let metaUpdated = false;
+            if (activeSession?.user?.id && !activeSession?._sdkNotSynced) {
+              try {
+                const { data: updAuthData, error: updAuthErr } = await supabase.auth.updateUser({ data: metaPatch });
+                if (!updAuthErr && updAuthData?.user) {
+                  user = updAuthData.user;
+                  metaUpdated = true;
+                }
+              } catch {
+                // fallback to server metadata sync below
+              }
+            }
+            if (!metaUpdated) {
+              const headers = await getAuthenticatedServerHeaders({}, activeSession?.access_token || '');
+              const refreshTok =
+                activeSession?.refresh_token ||
+                (typeof localStorage !== 'undefined' ? localStorage.getItem('washek_refresh_token') || '' : '');
+              const metaRes = await fetch('/api/auth/update-metadata', {
+                method: 'POST',
+                credentials: 'include',
+                headers,
+                body: JSON.stringify({
+                  metadata: metaPatch,
+                  ...(refreshTok ? { refreshToken: refreshTok } : {}),
+                }),
+              });
+              const metaJson = await metaRes.json().catch(() => null);
+              if (metaRes.ok && metaJson?.user?.id) {
+                user = metaJson.user;
+              }
             }
           }
         } catch {
@@ -4993,6 +5132,32 @@ export const supabaseApi = {
   },
 };
 
+export async function hydrateEntityRecordsBatch(table, remoteRows = [], validUserId = null) {
+  if (!table || !Array.isArray(remoteRows)) return [];
+  const deletedPhotoIds = table === 'progress_photos' ? getDeletedProgressPhotoSet() : null;
+  const filteredRemote = deletedPhotoIds
+    ? remoteRows.filter((item) => item?.id && !deletedPhotoIds.has(String(item.id)))
+    : remoteRows.filter((item) => item?.id);
+
+  for (const item of filteredRemote) {
+    const cleanItem = { ...item };
+    delete cleanItem._pendingRemoteSync;
+    delete cleanItem._remoteSyncError;
+    delete cleanItem._remoteSyncCode;
+    if (table === 'progress_photos') {
+      await storePhotoRecord(cleanItem).catch(() => {});
+    }
+    if (validUserId) {
+      saveLocalEntityRecord(table, validUserId, cleanItem);
+    }
+    const rowUid = cleanItem.user_id ? ensureValidUuid(cleanItem.user_id) : null;
+    if (rowUid && rowUid !== validUserId) {
+      saveLocalEntityRecord(table, rowUid, cleanItem);
+    }
+  }
+  return filteredRemote;
+}
+
 let inFlightEntityFlushPromise = null;
 
 export async function flushPendingEntitySync() {
@@ -5001,13 +5166,17 @@ export async function flushPendingEntitySync() {
   if (inFlightEntityFlushPromise) return inFlightEntityFlushPromise;
 
   inFlightEntityFlushPromise = (async () => {
+    let user = null;
     let validUserId = null;
     try {
-      const u = await requireUser();
-      validUserId = ensureValidUuid(u?.id);
+      user = await requireUser();
+      validUserId = ensureValidUuid(user?.id);
     } catch {
       return;
     }
+
+    // Flush any pending remote progress photo deletes first
+    await flushPendingProgressPhotoDeletes(user, validUserId).catch(() => {});
 
     const tablesToSync = [
       'workout_programs',
@@ -5016,6 +5185,9 @@ export async function flushPendingEntitySync() {
       'movement_baselines',
       'saved_meals',
       'progress_photos',
+      'kael_messages',
+      'form_analyses',
+      'weight_history',
     ];
     const seen = new Set();
     const pendingItems = [];
@@ -5028,6 +5200,56 @@ export async function flushPendingEntitySync() {
           pendingItems.push({ table, record: rec });
         }
       }
+    }
+
+    // Also inspect Kael message local caches for unsynced messages
+    try {
+      const kaelKeys = new Set([
+        `washek_kael_messages_${validUserId || 'guest'}`,
+        'washek_kael_messages_all',
+        'washek_kael_messages_guest',
+      ]);
+      for (const kKey of kaelKeys) {
+        const rawK = localStorage.getItem(kKey);
+        if (!rawK) continue;
+        const arrK = JSON.parse(rawK);
+        if (!Array.isArray(arrK)) continue;
+        for (const msg of arrK) {
+          if (
+            msg?.id &&
+            !msg._synced &&
+            !msg.isStreaming &&
+            !msg.isError &&
+            typeof msg.content === 'string' &&
+            msg.content.trim().length > 0 &&
+            !seen.has(`kael_messages:${msg.id}`)
+          ) {
+            seen.add(`kael_messages:${msg.id}`);
+            pendingItems.push({ table: 'kael_messages', record: msg, fromKaelCache: true });
+          }
+        }
+      }
+    } catch {
+      // ignore kael cache scan error
+    }
+
+    // Also include IndexedDB-stored progress_photos that still have local idb:// photo_url or _pendingRemoteSync
+    try {
+      const idbPhotos = await getAllPhotoRecords();
+      const deletedSet = getDeletedProgressPhotoSet();
+      for (const pRec of idbPhotos) {
+        if (!pRec?.id || deletedSet.has(String(pRec.id))) continue;
+        const isLocalOnlyPhotoUrl =
+          !pRec.photo_url ||
+          String(pRec.photo_url).startsWith('idb://') ||
+          String(pRec.photo_url).startsWith('data:');
+        if ((pRec._pendingRemoteSync === true || isLocalOnlyPhotoUrl) && !seen.has(`progress_photos:${pRec.id}`)) {
+          seen.add(`progress_photos:${pRec.id}`);
+          pendingItems.push({ table: 'progress_photos', record: pRec });
+        }
+      }
+    } catch {
+      // ignore idb scan error
     }
 
     // Check active program fallback cache in case it never synced remotely or used a non-UUID wp- id
@@ -5052,18 +5274,45 @@ export async function flushPendingEntitySync() {
     const activeSession = await ensureSupabaseSessionReady().catch(() => null);
     const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-    for (const { table, record, fromActiveProg } of pendingItems.slice(0, 25)) {
+    const processItem = async ({ table, record, fromActiveProg }) => {
       try {
+        let workingRecord = { ...record };
+
+        // Upload inline / IndexedDB progress photo binary to Supabase Storage before syncing the DB row
+        if (table === 'progress_photos') {
+          const rawUrl = String(workingRecord.photo_url || '');
+          const needsBinaryUpload = !rawUrl || rawUrl.startsWith('idb://') || rawUrl.startsWith('data:');
+          if (needsBinaryUpload && workingRecord.id) {
+            try {
+              const idbDataUrl = rawUrl.startsWith('data:') ? rawUrl : await getPhotoData(workingRecord.id);
+              if (idbDataUrl && idbDataUrl.startsWith('data:')) {
+                const resp = await fetch(idbDataUrl);
+                const blob = await resp.blob();
+                const ext = (blob.type && blob.type.split('/')[1]) || 'jpg';
+                const uploadObj = new File([blob], `progress_${workingRecord.id}.${ext}`, {
+                  type: blob.type || 'image/jpeg',
+                });
+                const uploaded = await uploadFile({ file: uploadObj, folder: 'progress-photos' });
+                if (uploaded?.path) {
+                  workingRecord.photo_url = uploaded.path;
+                }
+              }
+            } catch {
+              // If upload fails now, still sync metadata or retry next online event
+            }
+          }
+        }
+
         const targetId =
-          uuidRegex.test(String(record.id))
-            ? String(record.id)
+          uuidRegex.test(String(workingRecord.id))
+            ? String(workingRecord.id)
             : typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
               ? crypto.randomUUID()
-              : ensureValidUuid(String(record.id));
+              : ensureValidUuid(String(workingRecord.id));
         const cleanPayload = sanitizeForSupabase(table, {
-          ...record,
+          ...workingRecord,
           id: targetId,
-          user_id: activeSession?.user?.id || validUserId || record.user_id,
+          user_id: activeSession?.user?.id || validUserId || workingRecord.user_id,
         });
 
         let syncedRow = null;
@@ -5091,12 +5340,15 @@ export async function flushPendingEntitySync() {
         }
 
         if (syncedRow) {
-          const cleanedMerged = { ...record, ...syncedRow };
+          const cleanedMerged = { ...workingRecord, ...syncedRow };
           delete cleanedMerged._pendingRemoteSync;
           delete cleanedMerged._remoteSyncError;
           delete cleanedMerged._remoteSyncCode;
-          if (String(record.id) !== String(cleanedMerged.id)) {
-            removeLocalEntityRecord(table, validUserId, record.id);
+          if (table === 'kael_messages') {
+            cleanedMerged._synced = true;
+          }
+          if (String(workingRecord.id) !== String(cleanedMerged.id)) {
+            removeLocalEntityRecord(table, validUserId, workingRecord.id);
           }
           if (table === 'progress_photos') {
             await storePhotoRecord(cleanedMerged);
@@ -5111,8 +5363,14 @@ export async function flushPendingEntitySync() {
           }
         }
       } catch {
-        // retry on next recovery/logout
+        // retry on next recovery/online/sync event
       }
+    };
+
+    const itemsToProcess = pendingItems.slice(0, 150);
+    for (let i = 0; i < itemsToProcess.length; i += 4) {
+      const batch = itemsToProcess.slice(i, i + 4);
+      await Promise.all(batch.map(processItem));
     }
   })().finally(() => {
     inFlightEntityFlushPromise = null;
@@ -5125,9 +5383,17 @@ if (typeof window !== 'undefined') {
   window.addEventListener('washek_session_recovered', () => {
     flushPendingEntitySync().catch(() => {});
   });
+  window.addEventListener('online', () => {
+    flushPendingEntitySync().catch(() => {});
+  });
 }
 
 export {
   requireUser,
   currentUser,
+  getLocalEntityRecords,
+  saveLocalEntityRecord,
+  getAuthenticatedServerHeaders,
+  applyRecoveredServerSession,
+  getDeletedProgressPhotoSet,
 };

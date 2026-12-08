@@ -42,6 +42,8 @@ import {
 import { fetchServerEntitlement } from '@/lib/stripeCheckout';
 import { getCachedMessageStats } from '@/lib/messageLimit';
 import { markNewAccountForQuickStart } from '@/lib/quickStartTutorial';
+import { hydrateUserAccountData, resetSyncManagerState } from '@/lib/syncManager';
+import { kaelStore } from '@/lib/kaelStore';
 
 function preserveMonthlyKaelCount(nextUser, prevUser = null) {
   if (!nextUser || typeof nextUser !== 'object') return nextUser;
@@ -486,6 +488,7 @@ export const AuthProvider = ({ children }) => {
           if (profileUser) {
             setUser(profileUser);
             setIsAuthenticated(true);
+            hydrateUserAccountData(profileUser).catch(() => {});
             if (typeof window !== 'undefined') {
               window.dispatchEvent(new CustomEvent('washek_session_recovered'));
             }
@@ -1080,6 +1083,8 @@ export const AuthProvider = ({ children }) => {
 
     let active = true;
     let debounceTimer = null;
+    let kaelSyncTimer = null;
+    let lastVisibleHydrateAt = Date.now();
 
     const refreshFromRemote = async () => {
       if (!active) return;
@@ -1111,6 +1116,15 @@ export const AuthProvider = ({ children }) => {
       }, 250);
     };
 
+    const scheduleKaelRemoteSync = () => {
+      if (kaelSyncTimer) window.clearTimeout(kaelSyncTimer);
+      kaelSyncTimer = window.setTimeout(() => {
+        if (active) {
+          kaelStore.syncWithRemote(uid).catch(() => {});
+        }
+      }, 300);
+    };
+
     let channel = null;
     try {
       channel = supabase
@@ -1133,6 +1147,65 @@ export const AuthProvider = ({ children }) => {
             scheduleRefresh();
           }
         )
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'workout_logs', filter: `user_id=eq.${uid}` },
+          () => {
+            queryClientInstance.invalidateQueries({ queryKey: ['logs'] });
+            queryClientInstance.invalidateQueries({ queryKey: ['progress-workout-logs'] });
+            queryClientInstance.invalidateQueries({ queryKey: ['workout-program-cooldown'] });
+          }
+        )
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'nutrition_entries', filter: `user_id=eq.${uid}` },
+          () => {
+            queryClientInstance.invalidateQueries({ queryKey: ['nutrition'] });
+            queryClientInstance.invalidateQueries({ queryKey: ['progress-nutrition'] });
+          }
+        )
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'saved_meals', filter: `user_id=eq.${uid}` },
+          () => {
+            queryClientInstance.invalidateQueries({ queryKey: ['saved_meals'] });
+          }
+        )
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'progress_photos', filter: `user_id=eq.${uid}` },
+          () => {
+            queryClientInstance.invalidateQueries({ queryKey: ['progress-photos'] });
+          }
+        )
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'kael_messages', filter: `user_id=eq.${uid}` },
+          () => {
+            scheduleKaelRemoteSync();
+          }
+        )
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'weight_history', filter: `user_id=eq.${uid}` },
+          () => {
+            queryClientInstance.invalidateQueries({ queryKey: ['progress-photos'] });
+          }
+        )
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'movement_baselines', filter: `user_id=eq.${uid}` },
+          () => {
+            queryClientInstance.invalidateQueries({ queryKey: ['baselines'] });
+          }
+        )
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'form_analyses', filter: `user_id=eq.${uid}` },
+          () => {
+            queryClientInstance.invalidateQueries({ queryKey: ['form_analyses'] });
+          }
+        )
         .subscribe();
     } catch {
       // Realtime optional if unavailable
@@ -1146,14 +1219,28 @@ export const AuthProvider = ({ children }) => {
 
     const onOnline = () => {
       refreshFromRemote();
+      hydrateUserAccountData(userRef.current, { force: true }).catch(() => {});
+    };
+    const onVisibilityChange = () => {
+      if (
+        typeof document !== 'undefined' &&
+        document.visibilityState === 'visible' &&
+        Date.now() - lastVisibleHydrateAt > 60_000
+      ) {
+        lastVisibleHydrateAt = Date.now();
+        hydrateUserAccountData(userRef.current).catch(() => {});
+      }
     };
     window.addEventListener('online', onOnline);
+    document.addEventListener('visibilitychange', onVisibilityChange);
 
     return () => {
       active = false;
       if (debounceTimer) window.clearTimeout(debounceTimer);
+      if (kaelSyncTimer) window.clearTimeout(kaelSyncTimer);
       window.clearInterval(periodicId);
       window.removeEventListener('online', onOnline);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       if (channel) {
         try {
           supabase.removeChannel(channel);
@@ -1221,7 +1308,13 @@ export const AuthProvider = ({ children }) => {
         cleanEmail.split('@')[0] ||
         'Athlete';
 
-      resetClientAccountState({ preservePhotos: isSamePhotoOwner || !prevPhotoOwner });
+      const isSwitchingAccount = Boolean(prevPhotoOwner && !isSamePhotoOwner);
+      resetClientAccountState({
+        preservePhotos: isSamePhotoOwner || !prevPhotoOwner,
+        clearEntityCaches: isSwitchingAccount,
+        clearSettingsTimestamp: isSwitchingAccount,
+      });
+      resetSyncManagerState();
       clearSignupOnboardingPending();
       setSignupOnboardingPendingState(false);
 
@@ -1286,10 +1379,13 @@ export const AuthProvider = ({ children }) => {
           localStorage.setItem('washek_auth_token', data.session.access_token);
           if (data.session.refresh_token) {
             localStorage.setItem('washek_refresh_token', data.session.refresh_token);
-            await syncClientSessionSafely({
-              ...data.session,
-              user: data.session.user || data.user,
-            });
+            await Promise.race([
+              syncClientSessionSafely({
+                ...data.session,
+                user: data.session.user || data.user,
+              }).catch(() => null),
+              new Promise((resolve) => setTimeout(resolve, 300)),
+            ]);
           }
         } catch (tokenErr) {
           console.debug('[AUTH] Token storage note:', tokenErr);
@@ -1403,6 +1499,7 @@ export const AuthProvider = ({ children }) => {
       setUser(finalProfile);
       setIsAuthenticated(true);
       setIsLoadingAuth(false);
+      hydrateUserAccountData(finalProfile, { force: true }).catch(() => {});
       try {
         queryClientInstance.invalidateQueries();
         if (typeof window !== 'undefined') {
@@ -1499,7 +1596,14 @@ export const AuthProvider = ({ children }) => {
       );
 
       if (response.ok && data?.success !== false && (data?.user || data?.profile) && hasValidSessionToken) {
-        resetClientAccountState({ preservePhotos: Boolean(prevPhotoOwner && prevPhotoOwner === nextEmailLower) });
+        const sameOwnerSignup = Boolean(prevPhotoOwner && prevPhotoOwner === nextEmailLower);
+        const switchingAccountSignup = Boolean(prevPhotoOwner && !sameOwnerSignup);
+        resetClientAccountState({
+          preservePhotos: sameOwnerSignup || !prevPhotoOwner,
+          clearEntityCaches: switchingAccountSignup,
+          clearSettingsTimestamp: switchingAccountSignup,
+        });
+        resetSyncManagerState();
 
         const u = data.user || {};
         const p = data.profile || {};
@@ -1576,10 +1680,13 @@ export const AuthProvider = ({ children }) => {
           localStorage.setItem('washek_auth_token', data.session.access_token);
           if (data.session.refresh_token) {
             localStorage.setItem('washek_refresh_token', data.session.refresh_token);
-            await syncClientSessionSafely({
-              ...data.session,
-              user: data.session.user || data.user,
-            });
+            await Promise.race([
+              syncClientSessionSafely({
+                ...data.session,
+                user: data.session.user || data.user,
+              }).catch(() => null),
+              new Promise((resolve) => setTimeout(resolve, 300)),
+            ]);
           }
         } catch (tokenErr) {
           console.debug('[AUTH] Token store note:', tokenErr);
@@ -1588,6 +1695,9 @@ export const AuthProvider = ({ children }) => {
         setUser(finalProfile);
         setIsAuthenticated(true);
         setIsLoadingAuth(false);
+        if (!isBrandNewAccount) {
+          hydrateUserAccountData(finalProfile, { force: true }).catch(() => {});
+        }
         return finalProfile;
       }
 
@@ -1965,7 +2075,8 @@ export const AuthProvider = ({ children }) => {
     } catch {
       // non-blocking sync flush prior to clearing local caches
     }
-    resetClientAccountState({ preservePhotos: true });
+    resetSyncManagerState();
+    resetClientAccountState({ preservePhotos: true, clearEntityCaches: true, clearSettingsTimestamp: true });
     try {
       await Promise.allSettled([
         supabase.auth.signOut().catch(() => {}),
@@ -1988,6 +2099,7 @@ export const AuthProvider = ({ children }) => {
     explicitSignOutRef.current = false;
     lastLoadedTokenRef.current = session.access_token;
     invalidateCurrentUserCache();
+    resetSyncManagerState();
     try {
       localStorage.setItem('washek_auth_token', session.access_token);
       if (session.refresh_token) {
@@ -1996,10 +2108,13 @@ export const AuthProvider = ({ children }) => {
       if (serverSessionToken) {
         localStorage.setItem('washek_srv_session', serverSessionToken);
       }
-      await syncClientSessionSafely({
-        ...session,
-        refresh_token: session.refresh_token || localStorage.getItem('washek_refresh_token') || '',
-      });
+      await Promise.race([
+        syncClientSessionSafely({
+          ...session,
+          refresh_token: session.refresh_token || localStorage.getItem('washek_refresh_token') || '',
+        }).catch(() => null),
+        new Promise((resolve) => setTimeout(resolve, 300)),
+      ]);
     } catch {
       // ignore storage/session errors
     }
@@ -2019,6 +2134,7 @@ export const AuthProvider = ({ children }) => {
         // ignore
       }
       broadcastProfileSync('PROFILE_UPDATED', { user: updatedUser });
+      hydrateUserAccountData(updatedUser, { force: true }).catch(() => {});
     }
     return updatedUser;
   }, [formatAthleteUser, user]);

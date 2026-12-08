@@ -1,8 +1,11 @@
 import { useState } from 'react';
 import {
   Link,
+  useNavigate,
 } from 'react-router-dom';
 import { BRAND_LOGO_SRC, handleBrandLogoError } from '@/lib/brandLogo';
+import { useIsPublicLayout } from '@/components/layout/PublicPageLayout';
+import { LEGAL_CONFIG } from '@/lib/legalConfig';
 
 import {
   ArrowLeft,
@@ -33,7 +36,16 @@ import {
 
 
 export default function Contact() {
+  const isPublicLayout = useIsPublicLayout();
+  const navigate = useNavigate();
 
+  const handleBack = () => {
+    if (typeof window !== 'undefined' && window.history.state?.idx > 0) {
+      navigate(-1);
+      return;
+    }
+    navigate('/');
+  };
 
   const [
     form,
@@ -143,7 +155,7 @@ export default function Contact() {
         toast.error('Something went wrong', {
           description:
             error?.message ||
-            'Please try emailing washekfitness@gmail.com directly.',
+            `Please try emailing ${LEGAL_CONFIG.contactEmail} directly.`,
         });
 
       } finally {
@@ -167,92 +179,96 @@ export default function Contact() {
       "
     >
 
-      {/* Header */}
-
-      <div
-        className="
-          relative
-          z-30
-          flex
-          items-center
-          gap-3
-          mb-6
-          pt-2
-          pointer-events-auto
-        "
-      >
-
-        <Link
-          to="/"
-          aria-label="Back to home"
-          className="
-            relative
-            z-40
-            flex
-            items-center
-            justify-center
-            w-11
-            h-11
-            shrink-0
-            -ml-2
-            rounded-xl
-            text-muted-foreground
-            hover:text-foreground
-            hover:bg-muted/60
-            active:bg-muted
-            transition-colors
-            pointer-events-auto
-            touch-manipulation
-          "
-        >
-
-          <ArrowLeft
-            className="
-              w-5
-              h-5
-              pointer-events-none
-            "
-          />
-
-        </Link>
-
-
-        <Link
-          to="/"
+      {/* Header (Desktop inside AppLayout) */}
+      {!isPublicLayout && (
+        <div
           className="
             relative
             z-30
-            flex
+            hidden
+            sm:flex
             items-center
-            gap-2
+            gap-3
+            mb-6
+            pt-2
             pointer-events-auto
           "
         >
 
-          <img
-            src={BRAND_LOGO_SRC}
-            onError={handleBrandLogoError}
-            alt="WASHEK"
+          <button
+            type="button"
+            onClick={handleBack}
+            aria-label="Go back"
             className="
-              w-8
-              h-8
+              relative
+              z-40
+              flex
+              items-center
+              justify-center
+              w-11
+              h-11
+              shrink-0
+              -ml-2
               rounded-xl
-              object-contain
-              pointer-events-none
+              text-muted-foreground
+              hover:text-foreground
+              hover:bg-muted/60
+              active:bg-muted
+              transition-colors
+              pointer-events-auto
+              touch-manipulation
+              cursor-pointer
             "
-          />
+          >
 
-          <span className="
-            font-heading
-            font-bold
-            text-sm
-          ">
-            WASHEK
-          </span>
+            <ArrowLeft
+              className="
+                w-5
+                h-5
+                pointer-events-none
+              "
+            />
 
-        </Link>
+          </button>
 
-      </div>
+
+          <Link
+            to="/"
+            className="
+              relative
+              z-30
+              flex
+              items-center
+              gap-2
+              pointer-events-auto
+            "
+          >
+
+            <img
+              src={BRAND_LOGO_SRC}
+              onError={handleBrandLogoError}
+              alt="WASHEK"
+              className="
+                w-8
+                h-8
+                rounded-xl
+                object-contain
+                pointer-events-none
+              "
+            />
+
+            <span className="
+              font-heading
+              font-bold
+              text-sm
+            ">
+              WASHEK
+            </span>
+
+          </Link>
+
+        </div>
+      )}
 
 
       <h1 className="
@@ -280,7 +296,7 @@ export default function Contact() {
         {/* Direct email */}
 
         <a
-          href="mailto:washekfitness@gmail.com"
+          href={`mailto:${LEGAL_CONFIG.contactEmail}`}
           className="
             relative
             z-10
@@ -334,7 +350,7 @@ export default function Contact() {
               text-xs
               text-muted-foreground
             ">
-              washekfitness@gmail.com
+              {LEGAL_CONFIG.contactEmail}
             </p>
 
           </div>

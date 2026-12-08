@@ -525,10 +525,14 @@ export default function Login() {
               <Shield className="w-3.5 h-3.5 text-primary" />
               <span>Encrypted cloud persistence</span>
             </div>
-            <p className="text-[10px] text-muted-foreground/60">
-              Review our{' '}
-              <Link to="/terms" className="underline hover:text-foreground">Terms</Link> and{' '}
-              <Link to="/privacy" className="underline hover:text-foreground">Privacy Policy</Link>.
+            <p className="text-[10px] text-muted-foreground/70 text-center">
+              <Link to="/about" className="underline hover:text-foreground">About</Link>
+              {' · '}
+              <Link to="/contact" className="underline hover:text-foreground">Contact</Link>
+              {' · '}
+              <Link to="/terms" className="underline hover:text-foreground">Terms</Link>
+              {' · '}
+              <Link to="/privacy" className="underline hover:text-foreground">Privacy Policy</Link>
             </p>
           </div>
         </div>

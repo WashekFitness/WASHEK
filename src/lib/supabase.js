@@ -116,11 +116,22 @@ export async function refreshSupabaseSessionLocked(explicitRefreshToken = '') {
 
 let inFlightSyncPromise = null;
 let inFlightSyncToken = '';
+const timedOutSyncTokens = new Map();
+const SDK_SYNC_COOLDOWN_MS = 60_000;
+
+export function hasRecentSdkSyncFailure(token = '') {
+  if (!token) return false;
+  const ts = timedOutSyncTokens.get(token);
+  if (!ts) return false;
+  if (Date.now() - ts < SDK_SYNC_COOLDOWN_MS) return true;
+  timedOutSyncTokens.delete(token);
+  return false;
+}
 
 /**
  * Persists Supabase session tokens and synchronizes the client SDK without risking lock deadlocks.
  */
-export async function syncClientSessionSafely(session, timeoutMs = 4000) {
+export async function syncClientSessionSafely(session, timeoutMs = 1200) {
   if (!session?.access_token) return null;
   try {
     localStorage.setItem('washek_auth_token', session.access_token);
@@ -141,7 +152,7 @@ export async function syncClientSessionSafely(session, timeoutMs = 4000) {
       }
     })();
 
-  if (!refreshTok) {
+  if (!refreshTok || hasRecentSdkSyncFailure(session.access_token)) {
     return { ...session, _sdkNotSynced: true };
   }
 
@@ -162,10 +173,17 @@ export async function syncClientSessionSafely(session, timeoutMs = 4000) {
         ),
       ]);
       if (result?.timedOut || result?.error || !result?.data?.session?.access_token) {
+        timedOutSyncTokens.set(session.access_token, Date.now());
+        if (timedOutSyncTokens.size > 20) {
+          const oldestKey = timedOutSyncTokens.keys().next().value;
+          if (oldestKey) timedOutSyncTokens.delete(oldestKey);
+        }
         return { ...session, _sdkNotSynced: true };
       }
+      timedOutSyncTokens.delete(session.access_token);
       return result.data.session;
     } catch {
+      timedOutSyncTokens.set(session.access_token, Date.now());
       return { ...session, _sdkNotSynced: true };
     } finally {
       if (inFlightSyncToken === session.access_token) {
@@ -177,4 +195,5 @@ export async function syncClientSessionSafely(session, timeoutMs = 4000) {
 
   return await inFlightSyncPromise;
 }
+
 

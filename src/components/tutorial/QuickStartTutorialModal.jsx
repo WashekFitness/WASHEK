@@ -38,6 +38,8 @@ const NON_TUTORIAL_PATHS = [
   '/checkout/return',
   '/success',
   '/welcome',
+  '/about',
+  '/contact',
   '/terms',
   '/privacy',
 ];

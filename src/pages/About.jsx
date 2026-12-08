@@ -1,37 +1,52 @@
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { ArrowLeft } from 'lucide-react';
 import { BRAND_LOGO_SRC, handleBrandLogoError } from '@/lib/brandLogo';
+import { useIsPublicLayout } from '@/components/layout/PublicPageLayout';
 
 export default function About() {
+  const isPublicLayout = useIsPublicLayout();
+  const navigate = useNavigate();
+
+  const handleBack = () => {
+    if (typeof window !== 'undefined' && window.history.state?.idx > 0) {
+      navigate(-1);
+      return;
+    }
+    navigate('/');
+  };
+
   return (
     <div className="relative z-0 px-4 sm:px-6 pb-12 max-w-3xl mx-auto">
-      {/* Top Navigation (Desktop) */}
-      <div className="relative z-30 hidden sm:flex items-center justify-between gap-3 mb-8 pt-4 pointer-events-auto">
-        <div className="flex items-center gap-3">
-          <Link
-            to="/"
-            aria-label="Back to home"
-            className="flex items-center justify-center w-10 h-10 -ml-2 rounded-xl text-muted-foreground hover:text-foreground hover:bg-muted/60 active:bg-muted transition-colors pointer-events-auto touch-manipulation"
-          >
-            <ArrowLeft className="w-5 h-5 pointer-events-none" />
-          </Link>
+      {/* Top Navigation (Desktop inside AppLayout) */}
+      {!isPublicLayout && (
+        <div className="relative z-30 hidden sm:flex items-center justify-between gap-3 mb-8 pt-4 pointer-events-auto">
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={handleBack}
+              aria-label="Go back"
+              className="flex items-center justify-center w-10 h-10 -ml-2 rounded-xl text-muted-foreground hover:text-foreground hover:bg-muted/60 active:bg-muted transition-colors pointer-events-auto touch-manipulation cursor-pointer"
+            >
+              <ArrowLeft className="w-5 h-5 pointer-events-none" />
+            </button>
 
-          <Link
-            to="/"
-            className="flex items-center gap-2.5 pointer-events-auto"
-          >
-            <img
-              src={BRAND_LOGO_SRC}
-              onError={handleBrandLogoError}
-              alt="WASHEK"
-              className="w-8 h-8 rounded-xl object-contain shadow-sm pointer-events-none"
-            />
-            <span className="font-heading font-bold text-base tracking-wide text-foreground">
-              WASHEK
-            </span>
-          </Link>
+            <Link
+              to="/"
+              className="flex items-center gap-2.5 pointer-events-auto"
+            >
+              <img
+                src={BRAND_LOGO_SRC}
+                onError={handleBrandLogoError}
+                alt="WASHEK"
+                className="w-8 h-8 rounded-xl object-contain shadow-sm pointer-events-none"
+              />
+              <span className="font-heading font-bold text-base tracking-wide text-foreground">
+                WASHEK
+              </span>
+            </Link>
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Hero Section */}
       <div className="space-y-4 mb-10">

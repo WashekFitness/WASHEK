@@ -370,9 +370,46 @@ export function markSavedMealDeleted(id) {
   }
 }
 
+function collectSavedMealStorageKeys(userKey = null, includeUserScan = true) {
+  const normalizedKey = userKey ? String(userKey).trim() : '';
+  const keys = new Set([
+    STORAGE_KEYS.LATEST_SAVED_MEALS,
+    'washek_permanent_saved_meals',
+    'washek_saved_meals',
+    'washek_saved_meals_athlete',
+    'washek_saved_meals_guest',
+    'washek_entity_saved_meals_all',
+    'washek_entity_saved_meals_athlete',
+    'washek_entity_saved_meals_guest',
+  ]);
+  if (normalizedKey.toLowerCase() === 'washekfitness@gmail.com') {
+    keys.add('washek_saved_meals_washekfitness@gmail.com');
+  }
+  if (normalizedKey) {
+    keys.add(`washek_saved_meals_${normalizedKey}`);
+    keys.add(`washek_entity_saved_meals_${normalizedKey}`);
+    keys.add(`washek_saved_meals_${normalizedKey.toLowerCase()}`);
+    keys.add(`washek_entity_saved_meals_${normalizedKey.toLowerCase()}`);
+  }
+  if (includeUserScan && !normalizedKey) {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          if (k && (k.startsWith('washek_saved_meals_') || k.startsWith('washek_entity_saved_meals_'))) {
+            keys.add(k);
+          }
+        }
+      }
+    } catch {
+      // ignore enumeration errors
+    }
+  }
+  return Array.from(keys);
+}
+
 /**
  * Retrieve saved meals synchronously from local cache in 0ms.
- * Scans all candidate keys and local storage, guarantees non-deleted meals are always kept.
  */
 export function getCachedSavedMeals(userKey = null) {
   try {
@@ -380,35 +417,7 @@ export function getCachedSavedMeals(userKey = null) {
     const seenIds = new Set();
     const allMeals = [];
 
-    const candidateKeys = new Set([
-      STORAGE_KEYS.LATEST_SAVED_MEALS,
-      'washek_permanent_saved_meals',
-      'washek_saved_meals_athlete',
-      'washek_saved_meals_guest',
-      'washek_saved_meals_washekfitness@gmail.com',
-      'washek_entity_saved_meals_all',
-      'washek_entity_saved_meals_athlete',
-      'washek_entity_saved_meals_guest',
-    ]);
-
-    if (userKey) {
-      candidateKeys.add(`washek_saved_meals_${userKey}`);
-      candidateKeys.add(`washek_entity_saved_meals_${userKey}`);
-    }
-
-    // Scan all active localStorage keys matching saved meal prefixes
-    try {
-      if (typeof localStorage !== 'undefined') {
-        for (let i = 0; i < localStorage.length; i++) {
-          const k = localStorage.key(i);
-          if (k && (k.startsWith('washek_saved_meals_') || k.startsWith('washek_entity_saved_meals_'))) {
-            candidateKeys.add(k);
-          }
-        }
-      }
-    } catch (_kErr) {
-      // Ignore key enumeration error
-    }
+    const candidateKeys = collectSavedMealStorageKeys(userKey, !userKey);
 
     for (const key of candidateKeys) {
       try {
@@ -453,37 +462,6 @@ export function getCachedSavedMeals(userKey = null) {
   }
 }
 
-function collectSavedMealStorageKeys(userKey = null) {
-  const keys = new Set([
-    STORAGE_KEYS.LATEST_SAVED_MEALS,
-    'washek_permanent_saved_meals',
-    'washek_saved_meals',
-    'washek_saved_meals_athlete',
-    'washek_saved_meals_guest',
-    'washek_saved_meals_washekfitness@gmail.com',
-    'washek_entity_saved_meals_all',
-    'washek_entity_saved_meals_athlete',
-    'washek_entity_saved_meals_guest',
-  ]);
-  if (userKey) {
-    keys.add(`washek_saved_meals_${userKey}`);
-    keys.add(`washek_entity_saved_meals_${userKey}`);
-  }
-  try {
-    if (typeof localStorage !== 'undefined') {
-      for (let i = 0; i < localStorage.length; i++) {
-        const k = localStorage.key(i);
-        if (k && (k.startsWith('washek_saved_meals_') || k.startsWith('washek_entity_saved_meals_'))) {
-          keys.add(k);
-        }
-      }
-    }
-  } catch {
-    // ignore enumeration errors
-  }
-  return Array.from(keys);
-}
-
 /**
  * Save saved meals to local cache with anti-wipe protection.
  * Ensures existing saved meals are permanently preserved unless explicitly replaced on deliberate delete.
@@ -524,7 +502,7 @@ export function setCachedSavedMeals(meals, userKey = null, isExplicitReplace = f
 
     const serialized = JSON.stringify(finalMeals);
     const targetKeys = isExplicitReplace
-      ? collectSavedMealStorageKeys(userKey)
+      ? collectSavedMealStorageKeys(userKey, false)
       : [
           STORAGE_KEYS.LATEST_SAVED_MEALS,
           'washek_permanent_saved_meals',
@@ -554,7 +532,7 @@ export function removeCachedSavedMeal(id, userKey = null) {
   try {
     const idStr = String(id);
     markSavedMealDeleted(idStr);
-    const allKeys = collectSavedMealStorageKeys(userKey);
+    const allKeys = collectSavedMealStorageKeys(userKey, !userKey);
     for (const key of allKeys) {
       try {
         const raw = localStorage.getItem(key);
@@ -570,6 +548,59 @@ export function removeCachedSavedMeal(id, userKey = null) {
     }
   } catch (err) {
     console.debug('[cacheStore] removeCachedSavedMeal note:', err);
+  }
+}
+
+/**
+ * Clear shared/generic caches on logout or account switch so another user's data never bleeds across.
+ */
+export function clearGenericEntityCaches() {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    const genericKeys = [
+      ...Object.values(STORAGE_KEYS),
+      'washek_active_program',
+      'washek_permanent_saved_meals',
+      'washek_saved_meals',
+      'washek_saved_meals_athlete',
+      'washek_saved_meals_guest',
+      'washek_entity_saved_meals_all',
+      'washek_entity_saved_meals_athlete',
+      'washek_entity_saved_meals_guest',
+      'washek_deleted_saved_meal_ids',
+      'washek_kael_messages_all',
+      'washek_kael_messages_guest',
+      'washek_kael_messages_athlete',
+      'washek_kael_chats_all',
+      'washek_kael_chats_guest',
+      'washek_kael_chats_athlete',
+      'washek_kael_active_chat_all',
+      'washek_kael_active_chat_guest',
+      'washek_kael_deleted_chats_all',
+    ];
+    for (const k of genericKeys) {
+      try {
+        localStorage.removeItem(k);
+      } catch {
+        // ignore
+      }
+    }
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const k = localStorage.key(i);
+      if (
+        k &&
+        (k.endsWith('_all') || k.endsWith('_guest') || k.endsWith('_athlete')) &&
+        (k.startsWith('washek_entity_') || k.startsWith('washek_kael_'))
+      ) {
+        try {
+          localStorage.removeItem(k);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  } catch {
+    // ignore cleanup errors
   }
 }
 

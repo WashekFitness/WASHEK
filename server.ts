@@ -1964,6 +1964,8 @@ app.get('/api/health', (_req, res) => {
     model: 'gemini-3.1-flash-lite',
     hasKey: Boolean(process.env.GEMINI_API_KEY),
     billingProvider: 'stripe',
+    supabaseConfigured: Boolean(SUPABASE_URL && SUPABASE_ANON_KEY),
+    hasServiceRole: Boolean(process.env.SUPABASE_SERVICE_ROLE_KEY),
   });
 });
 
@@ -4250,6 +4252,91 @@ async function getSupabasePublicJwks(): Promise<any[]> {
     clearTimeout(timer);
   }
   return cachedJwks?.keys || [];
+}
+
+const verifiedActiveJwtCache = new Map<string, { id: string; email: string; user_metadata?: any; expMs: number; cachedAt: number }>();
+
+function cacheVerifiedJwtUser(token: string, user: { id: string; email?: string | null; user_metadata?: any }, expMs: number) {
+  if (!token || !user?.id) return;
+  const key = crypto.createHash('sha256').update(token).digest('hex');
+  if (verifiedActiveJwtCache.size >= 500) {
+    const oldest = verifiedActiveJwtCache.keys().next().value;
+    if (oldest) verifiedActiveJwtCache.delete(oldest);
+  }
+  verifiedActiveJwtCache.set(key, {
+    id: String(user.id),
+    email: String(user.email || '').toLowerCase().trim(),
+    user_metadata: user.user_metadata || undefined,
+    expMs,
+    cachedAt: Date.now(),
+  });
+}
+
+function getCachedVerifiedJwtUser(token: string) {
+  if (!token) return null;
+  const key = crypto.createHash('sha256').update(token).digest('hex');
+  const hit = verifiedActiveJwtCache.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.cachedAt > 60_000 || (hit.expMs && hit.expMs <= Date.now() + 5000)) {
+    verifiedActiveJwtCache.delete(key);
+    return null;
+  }
+  return hit;
+}
+
+async function verifyActiveSupabaseJwtLocally(token: string): Promise<{ id: string; email: string; user_metadata?: any; expMs: number } | null> {
+  try {
+    const cached = getCachedVerifiedJwtUser(token);
+    if (cached) return cached;
+
+    const parts = String(token || '').trim().split('.');
+    if (parts.length !== 3) return null;
+    const [headerB64, payloadB64, sigB64] = parts;
+    const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf-8'));
+    const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf-8'));
+
+    if (!payload?.sub) return null;
+    const expectedIss = `${SUPABASE_URL.replace(/\/+$/, '')}/auth/v1`;
+    if (payload.iss !== expectedIss) return null;
+
+    const expMs = Number(payload.exp || 0) * 1000;
+    if (!Number.isFinite(expMs) || expMs <= Date.now() + 5000) {
+      return null;
+    }
+
+    const alg = String(header?.alg || '');
+    if (!['ES256', 'RS256', 'EdDSA'].includes(alg)) {
+      return null;
+    }
+
+    const keys = await getSupabasePublicJwks();
+    const matchingKey = keys.find((k) => (!header.kid || k.kid === header.kid) && (!k.alg || k.alg === alg)) || keys[0];
+    if (!matchingKey) return null;
+
+    const pubKey = crypto.createPublicKey({ key: matchingKey, format: 'jwk' });
+    const signingInput = Buffer.from(`${headerB64}.${payloadB64}`, 'utf-8');
+    const rawSig = Buffer.from(sigB64, 'base64url');
+
+    const ok =
+      alg === 'ES256'
+        ? crypto.verify('sha256', signingInput, { key: pubKey, dsaEncoding: 'ieee-p1363' }, rawSig)
+        : alg === 'EdDSA'
+          ? crypto.verify(null, signingInput, pubKey, rawSig)
+          : crypto.verify('sha256', signingInput, pubKey, rawSig);
+
+    if (!ok) return null;
+
+    const user = {
+      id: String(payload.sub),
+      email: String(payload.email || '').toLowerCase().trim(),
+      user_metadata: payload.user_metadata && typeof payload.user_metadata === 'object' ? payload.user_metadata : undefined,
+      expMs,
+    };
+    cacheVerifiedJwtUser(token, user, expMs);
+    return user;
+  } catch {
+    return null;
+  }
 }
 
 async function verifyExpiredSupabaseJwt(token: string, expectedEmail?: string): Promise<{ userId: string; email: string } | null> {
@@ -8107,16 +8194,24 @@ async function resolveVerifiedServerIdentity(req: express.Request): Promise<{
   let verifiedUser: any = null;
   let userClient: any | null = null;
   let recoveredSession: any | null = null;
+  let activeAccessToken = origIsJwt ? origToken : '';
   if (origIsJwt) {
-    try {
-      const client = createStatelessSupabase(origToken);
-      const { data, error } = await client.auth.getUser(origToken);
-      if (!error && data?.user?.id) {
-        verifiedUser = data.user;
-        userClient = client;
+    const localVerified = await verifyActiveSupabaseJwtLocally(origToken);
+    if (localVerified?.id) {
+      verifiedUser = localVerified;
+      userClient = createStatelessSupabase(origToken);
+    } else {
+      try {
+        const client = createStatelessSupabase(origToken);
+        const { data, error } = await client.auth.getUser(origToken);
+        if (!error && data?.user?.id) {
+          verifiedUser = data.user;
+          userClient = client;
+          cacheVerifiedJwtUser(origToken, data.user, Date.now() + 60_000);
+        }
+      } catch {
+        // ignore invalid/expired JWT and check JWKS / server session below
       }
-    } catch {
-      // ignore invalid/expired JWT and check JWKS / server session below
     }
   }
 
@@ -8204,6 +8299,7 @@ async function resolveVerifiedServerIdentity(req: express.Request): Promise<{
     userClient,
     adminDb,
     recoveredSession,
+    accessToken: recoveredSession?.access_token || activeAccessToken || '',
   };
 }
 
@@ -8418,6 +8514,86 @@ app.post('/api/storage/signed-url', async (req, res) => {
   }
 });
 
+app.post('/api/storage/signed-urls', async (req, res) => {
+  try {
+    const identity = await resolveVerifiedServerIdentity(req);
+    if (!identity.verified || !identity.uid) {
+      return res.status(401).json({ success: false, error: 'Authentication required.' });
+    }
+    const db = identity.adminDb || identity.userClient;
+    if (!db) {
+      return res.status(401).json({
+        success: false,
+        code: 'SUPABASE_SESSION_EXPIRED',
+        error: 'Cloud session expired. Please sign in again.',
+      });
+    }
+
+    const rawPaths = Array.isArray(req.body?.paths) ? req.body.paths.slice(0, 150) : [];
+    const expiresIn = Math.min(Math.max(Number(req.body?.expiresIn) || 3600, 60), 604800);
+    const envBucket = process.env.VITE_SUPABASE_MEDIA_BUCKET || process.env.SUPABASE_MEDIA_BUCKET || 'user-media';
+    const buckets = Array.from(new Set([envBucket, 'user-media', 'washek-media', 'media'].filter(Boolean)));
+
+    const normalizedEntries: Array<{ raw: string; clean: string }> = [];
+    for (const rawVal of rawPaths) {
+      const clean = getServerStoragePath(rawVal);
+      if (clean && isOwnedStoragePath(clean, identity.uid, identity.rawUserId)) {
+        normalizedEntries.push({ raw: String(rawVal), clean });
+      }
+    }
+
+    const urls: Record<string, string> = {};
+    let remaining = Array.from(new Set(normalizedEntries.map((e) => e.clean)));
+
+    for (const bucket of buckets) {
+      if (remaining.length === 0) break;
+      const cleanToTarget = new Map<string, string>();
+      const targetToClean = new Map<string, string>();
+      for (const cleanPath of remaining) {
+        const targetPath = cleanPath.startsWith(`${bucket}/`) ? cleanPath.slice(bucket.length + 1) : cleanPath;
+        cleanToTarget.set(cleanPath, targetPath);
+        targetToClean.set(targetPath, cleanPath);
+      }
+
+      try {
+        const targetList = Array.from(cleanToTarget.values());
+        const { data, error } = await db.storage.from(bucket).createSignedUrls(targetList, expiresIn);
+        if (!error && Array.isArray(data)) {
+          const unresolved: string[] = [];
+          for (const item of data) {
+            const origClean = item?.path ? targetToClean.get(item.path) || item.path : '';
+            if (origClean && item?.signedUrl && !item?.error) {
+              urls[origClean] = item.signedUrl;
+            }
+          }
+          for (const cleanPath of remaining) {
+            if (!urls[cleanPath]) unresolved.push(cleanPath);
+          }
+          remaining = unresolved;
+        }
+      } catch {
+        // try next bucket
+      }
+    }
+
+    const resultMap: Record<string, string> = {};
+    for (const { raw, clean } of normalizedEntries) {
+      if (urls[clean]) {
+        resultMap[raw] = urls[clean];
+        resultMap[clean] = urls[clean];
+      }
+    }
+
+    return res.json({
+      success: true,
+      urls: resultMap,
+      ...(identity.recoveredSession ? { recoveredSession: identity.recoveredSession } : {}),
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to batch sign media URLs.' });
+  }
+});
+
 app.post('/api/storage/delete', async (req, res) => {
   try {
     const identity = await resolveVerifiedServerIdentity(req);
@@ -8579,7 +8755,8 @@ app.post('/api/entity/sync', async (req, res) => {
 
     const ownerUid = identity.uid;
     const ownerField = table === 'profiles' ? 'id' : 'user_id';
-    const maxRows = Math.min(Math.max(Number(limit) || 100, 1), 500);
+    const hardCap = table === 'kael_messages' ? 2000 : 500;
+    const maxRows = Math.min(Math.max(Number(limit) || 100, 1), hardCap);
 
     if (operation === 'list') {
       const ownerCandidates = Array.from(
@@ -8948,6 +9125,171 @@ app.post('/api/entity/sync', async (req, res) => {
   } catch (err: any) {
     console.error('[server.ts /api/entity/sync error]', err);
     return res.status(500).json({ success: false, error: err?.message || 'Entity sync failed.' });
+  }
+});
+
+app.post('/api/entity/hydrate', async (req, res) => {
+  try {
+    const identity = await resolveVerifiedServerIdentity(req);
+    if (!identity.verified || !identity.uid) {
+      return res.status(401).json({ success: false, error: 'Authentication required.' });
+    }
+    const db = identity.adminDb || identity.userClient;
+    if (!db) {
+      return res.status(401).json({
+        success: false,
+        code: 'SUPABASE_SESSION_EXPIRED',
+        error: 'Cloud session expired. Please sign in again.',
+      });
+    }
+
+    const defaultTables = [
+      'profiles',
+      'workout_programs',
+      'workout_logs',
+      'nutrition_entries',
+      'saved_meals',
+      'progress_photos',
+      'kael_messages',
+      'weight_history',
+      'movement_baselines',
+      'form_analyses',
+    ];
+    const requested = Array.isArray(req.body?.tables)
+      ? req.body.tables.filter((t: any) => typeof t === 'string' && SYNC_ALLOWED_TABLES.has(t))
+      : defaultTables;
+
+    const ownerUid = identity.uid;
+    const ownerCandidates = Array.from(
+      new Set(
+        [
+          ownerUid,
+          isValidUUID(identity.rawUserId) ? identity.rawUserId : '',
+          identity.email ? toDeterministicUuid(identity.email) : '',
+        ].filter(Boolean)
+      )
+    );
+
+    const limitsByTable: Record<string, number> = {
+      profiles: 1,
+      workout_programs: 25,
+      workout_logs: 250,
+      nutrition_entries: 300,
+      saved_meals: 200,
+      progress_photos: 150,
+      kael_messages: 1500,
+      weight_history: 200,
+      movement_baselines: 50,
+      form_analyses: 100,
+    };
+
+    const tablesResult: Record<string, any[]> = {};
+    const missingTables: string[] = [];
+
+    await Promise.all(
+      requested.map(async (table: string) => {
+        try {
+          const ownerField = table === 'profiles' ? 'id' : 'user_id';
+          let q: any = db.from(table).select('*');
+          if (identity.adminDb) {
+            q =
+              ownerCandidates.length > 1
+                ? q.in(ownerField, ownerCandidates)
+                : q.eq(ownerField, ownerUid);
+          } else if (table === 'profiles') {
+            q = q.eq('id', ownerUid);
+          }
+          if (table !== 'profiles') {
+            q = q.order('created_at', { ascending: table === 'kael_messages' });
+          }
+          const { data, error } = await q.limit(limitsByTable[table] || 200);
+          if (error) {
+            if (isMissingRelationError(error)) {
+              missingTables.push(table);
+            }
+            tablesResult[table] = [];
+          } else {
+            tablesResult[table] = Array.isArray(data) ? data : [];
+          }
+        } catch {
+          tablesResult[table] = [];
+        }
+      })
+    );
+
+    // Also include latest auth user_metadata if available via admin or bearer JWT
+    let authUserMeta: Record<string, any> | null = null;
+    try {
+      if (identity.adminDb && isValidUUID(ownerUid)) {
+        const { data: adminU } = await identity.adminDb.auth.admin.getUserById(ownerUid).catch(() => ({ data: null }));
+        if (adminU?.user?.user_metadata) authUserMeta = adminU.user.user_metadata;
+      } else if (identity.accessToken) {
+        const client = createStatelessSupabase(identity.accessToken);
+        const { data: uData } = await client.auth.getUser(identity.accessToken).catch(() => ({ data: null }));
+        if (uData?.user?.user_metadata) authUserMeta = uData.user.user_metadata;
+      }
+    } catch {
+      // non-blocking metadata check
+    }
+
+    return res.json({
+      success: true,
+      tables: tablesResult,
+      missingTables,
+      authUserMeta,
+      ...(identity.recoveredSession ? { recoveredSession: identity.recoveredSession } : {}),
+    });
+  } catch (err: any) {
+    console.error('[server.ts /api/entity/hydrate error]', err);
+    return res.status(500).json({ success: false, error: err?.message || 'Entity hydration failed.' });
+  }
+});
+
+app.post('/api/auth/update-metadata', async (req, res) => {
+  try {
+    const identity = await resolveVerifiedServerIdentity(req);
+    if (!identity.verified || !identity.uid) {
+      return res.status(401).json({ success: false, error: 'Authentication required.' });
+    }
+    const rawMeta = req.body?.metadata && typeof req.body.metadata === 'object' ? { ...req.body.metadata } : {};
+    for (const pf of PROTECTED_PROFILE_FIELDS) {
+      delete rawMeta[pf];
+    }
+    if (Object.keys(rawMeta).length === 0) {
+      return res.json({ success: true });
+    }
+
+    if (identity.adminDb && isValidUUID(identity.uid)) {
+      const { data: existing } = await identity.adminDb.auth.admin.getUserById(identity.uid).catch(() => ({ data: null }));
+      const merged = { ...(existing?.user?.user_metadata || {}), ...rawMeta };
+      const { data: upd, error } = await identity.adminDb.auth.admin.updateUserById(identity.uid, {
+        user_metadata: merged,
+      });
+      if (!error && upd?.user) {
+        return res.json({ success: true, user: upd.user });
+      }
+    }
+
+    const tok = identity.accessToken;
+    if (tok) {
+      const authRes = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
+        method: 'PUT',
+        headers: {
+          apikey: SUPABASE_ANON_KEY,
+          Authorization: `Bearer ${tok}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ data: rawMeta }),
+      });
+      const authJson = await authRes.json().catch(() => null);
+      if (authRes.ok && authJson?.id) {
+        return res.json({ success: true, user: authJson });
+      }
+    }
+
+    return res.status(400).json({ success: false, error: 'Unable to sync user metadata.' });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Metadata sync failed.' });
   }
 });
 

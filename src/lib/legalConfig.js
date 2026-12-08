@@ -1,4 +1,4 @@
-export const LEGAL_VERSION = '2026-12-01';
+export const LEGAL_VERSION = '2026-12-08';
 
 export const LEGAL_CONFIG = {
   brandName: 'WASHEK',

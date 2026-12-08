@@ -1077,32 +1077,51 @@ export default function ProgressPhotos() {
       queryFn: async () => {
         await pruneLegacyLocalStoragePhotos();
 
-        let rows = await supabaseApi.entities.ProgressPhoto.filter(
-          userKey ? { created_by: userKey } : {},
-          '-date',
-          100
-        );
-
-        if (!Array.isArray(rows) || rows.length === 0) {
-          const altKey = user?.id === userKey ? user?.email : user?.id;
-          if (altKey) {
-            rows = await supabaseApi.entities.ProgressPhoto.filter(
-              { created_by: altKey },
-              '-date',
-              100
-            );
-          }
-          if (!Array.isArray(rows) || rows.length === 0) {
-            rows = await supabaseApi.entities.ProgressPhoto.filter({}, '-date', 100);
-          }
-        }
+        const rows = await supabaseApi.entities.ProgressPhoto.filter({}, '-date', 100);
 
         const safeRows = (Array.isArray(rows) ? rows : []).filter(
           (photo) => photo?.id && !isProgressPhotoDeleted(photo.id)
         );
+
+        const idbEntries = await Promise.all(
+          safeRows.map((photo) => getPhotoData(photo.id).catch(() => null))
+        );
+
+        const pathsToBatchSign = [];
+        safeRows.forEach((photo, idx) => {
+          if (idbEntries[idx]) return;
+          if (photo?.resolved_photo_url && !isBrokenOrExpiredMediaUrl(photo.resolved_photo_url)) return;
+          const rawSource =
+            (photo?.photo_url && !String(photo.photo_url).startsWith('idb://')
+              ? String(photo.photo_url).trim()
+              : '') || getCandidatePhotoUrl(photo, cachedPhotoMap);
+          if (
+            rawSource &&
+            !rawSource.startsWith('data:') &&
+            !rawSource.startsWith('blob:') &&
+            !rawSource.startsWith('idb://') &&
+            (!rawSource.startsWith('http') || isSupabaseStorageObjectUrl(rawSource))
+          ) {
+            pathsToBatchSign.push(rawSource);
+          }
+        });
+
+        const uniquePaths = Array.from(new Set(pathsToBatchSign));
+        const signedMap = {};
+        if (uniquePaths.length > 0) {
+          const signedResults = await supabaseApi.storage
+            .createSignedUrls(uniquePaths, 3600)
+            .catch(() => []);
+          uniquePaths.forEach((rawPath, idx) => {
+            if (signedResults?.[idx]) {
+              signedMap[rawPath] = signedResults[idx];
+            }
+          });
+        }
+
         return Promise.all(
-          safeRows.map(async (photo) => {
-            const idbData = photo?.id ? await getPhotoData(photo.id) : null;
+          safeRows.map(async (photo, idx) => {
+            const idbData = idbEntries[idx] || null;
             const rawSource =
               (photo?.photo_url && !String(photo.photo_url).startsWith('idb://') ? String(photo.photo_url).trim() : '') ||
               getCandidatePhotoUrl(photo, cachedPhotoMap);
@@ -1120,11 +1139,7 @@ export default function ProgressPhotos() {
               !rawSource.startsWith('idb://') &&
               (!rawSource.startsWith('http') || isSupabaseStorageObjectUrl(rawSource))
             ) {
-              try {
-                resolved = await supabaseApi.storage.resolveMediaUrl(rawSource, 3600);
-              } catch {
-                // ignore storage resolve error
-              }
+              resolved = signedMap[rawSource] || null;
             } else if (!resolved && rawSource && rawSource.startsWith('http') && !isBrokenOrExpiredMediaUrl(rawSource)) {
               resolved = rawSource;
             }

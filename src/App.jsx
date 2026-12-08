@@ -16,6 +16,7 @@ import { AppSettingsProvider, useAppSettings } from '@/lib/AppSettingsContext';
 import { AuthProvider, useAuth } from '@/lib/AuthContext';
 
 import AppLayout from '@/components/layout/AppLayout';
+import PublicPageLayout from '@/components/layout/PublicPageLayout';
 import ProgramWeekBootstrap from '@/components/program/ProgramWeekBootstrap';
 import { useMidnightSync } from '@/hooks/useMidnightSync';
 
@@ -443,7 +444,7 @@ function SubscriptionWatcher() {
 }
 
 function AuthenticatedApp() {
-  const { isLoadingAuth, isAuthenticated, signupOnboardingPending } = useAuth();
+  const { isLoadingAuth, isAuthenticated, signupOnboardingPending, user } = useAuth();
   const location = useLocation();
   const isCheckoutOrReturnRoute =
     location.pathname === '/subscription-return' ||
@@ -455,8 +456,16 @@ function AuthenticatedApp() {
   const isOnboardingRequired = Boolean(
     isAuthenticated && signupOnboardingPending && !isCheckoutOrReturnRoute
   );
+  const isPublicInfoRoute =
+    location.pathname === '/about' ||
+    location.pathname === '/contact' ||
+    location.pathname === '/terms' ||
+    location.pathname === '/privacy';
+  const isInsideApp = Boolean(
+    isAuthenticated && !isOnboardingRequired && user?.onboarded !== false
+  );
 
-  if (isLoadingAuth && !isAuthenticated) {
+  if (isLoadingAuth && !isAuthenticated && !isPublicInfoRoute) {
     return <PageLoader />;
   }
 
@@ -466,8 +475,7 @@ function AuthenticatedApp() {
     location.pathname !== '/reset-password' &&
     !isCheckoutOrReturnRoute &&
     location.pathname !== '/welcome' &&
-    location.pathname !== '/terms' &&
-    location.pathname !== '/privacy'
+    !isPublicInfoRoute
   ) {
     return <Navigate to="/login" replace />;
   }
@@ -482,8 +490,7 @@ function AuthenticatedApp() {
   if (
     isOnboardingRequired &&
     location.pathname !== '/onboarding' &&
-    location.pathname !== '/terms' &&
-    location.pathname !== '/privacy'
+    !isPublicInfoRoute
   ) {
     return <Navigate to="/onboarding" replace />;
   }
@@ -559,7 +566,9 @@ function AuthenticatedApp() {
               <Route path="/formlab" element={<FormLab />} />
               <Route path="/muscle-heatmap" element={<MuscleHeatmapPage />} />
               <Route path="/heatmap" element={<Navigate to="/muscle-heatmap" replace />} />
+            </Route>
 
+            <Route element={isInsideApp ? <AppLayout /> : <PublicPageLayout />}>
               <Route path="/about" element={<About />} />
 
               <Route path="/contact" element={<Contact />} />
