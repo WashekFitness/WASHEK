@@ -148,7 +148,10 @@ export default defineConfig(async ({ command }) => {
     },
     dedupe: [
       "react",
+      "react/jsx-runtime",
+      "react/jsx-dev-runtime",
       "react-dom",
+      "react-dom/client",
       "react-router-dom",
       "@tanstack/react-query",
       "framer-motion",

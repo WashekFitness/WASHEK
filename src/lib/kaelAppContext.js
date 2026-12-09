@@ -234,13 +234,13 @@ async function withTimeout(promise, fallbackValue, timeoutMs = 2400) {
     return await Promise.race([
       promise,
       new Promise((resolve) => {
-        timerId = window.setTimeout(() => resolve(fallbackValue), timeoutMs);
+        timerId = globalThis.setTimeout(() => resolve(fallbackValue), timeoutMs);
       }),
     ]);
   } catch {
     return fallbackValue;
   } finally {
-    if (timerId !== null) window.clearTimeout(timerId);
+    if (timerId !== null) globalThis.clearTimeout(timerId);
   }
 }
 

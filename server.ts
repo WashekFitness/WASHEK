@@ -5616,10 +5616,10 @@ async function resolveAuthoritativeAiUser(
         email,
         cancelledAtIso: profileRow?.subscription_cancelled_at || null,
       });
-      const synced = opts.skipSlowEmailStripeSync && effectivePlan !== 'free'
+      const synced = opts.skipSlowEmailStripeSync
         ? await Promise.race([
-            syncedPromise,
-            new Promise<null>((resolve) => setTimeout(() => resolve(null), 1200)),
+            syncedPromise.catch(() => null),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 900)),
           ])
         : await syncedPromise;
 
@@ -5658,11 +5658,11 @@ async function resolveAuthoritativeAiUser(
         const emailSyncPromise = syncStripeEntitlementByEmail(
           email,
           profileRow?.subscription_cancelled_at || null
-        );
-        const syncedByEmail = opts.skipSlowEmailStripeSync && !edgeDowngraded && effectivePlan !== 'free'
+        ).catch(() => null);
+        const syncedByEmail = opts.skipSlowEmailStripeSync
           ? await Promise.race([
               emailSyncPromise,
-              new Promise<null>((resolve) => setTimeout(() => resolve(null), 1200)),
+              new Promise<null>((resolve) => setTimeout(() => resolve(null), 900)),
             ])
           : await emailSyncPromise;
 
@@ -6441,6 +6441,80 @@ async function resolveServerStorageMediaUrl(rawItem: string, userClient: any): P
   return raw;
 }
 
+const VISION_MEDIA_REQUIRED_TYPES = new Set([
+  'food_scan',
+  'food_barcode',
+  'progress_photo',
+  'form_analysis',
+]);
+
+async function resolveGeminiMediaParts(
+  fileUrls: any,
+  userClient: any,
+  type: string
+): Promise<{ parts: any[]; invalidMedia: boolean }> {
+  const parts: any[] = [];
+  if (!Array.isArray(fileUrls) || fileUrls.length === 0) {
+    return { parts, invalidMedia: false };
+  }
+
+  const mediaParts = await Promise.all(
+    fileUrls.map(async (item) => {
+      const raw = String(item || '').trim();
+      if (!raw) return null;
+
+      const urlToFetch = await resolveServerStorageMediaUrl(raw, userClient);
+
+      if (urlToFetch.startsWith('data:')) {
+        const match = urlToFetch.match(/^data:([^;,]*)(?:;[^,]*)?;base64,(.+)$/i);
+        if (match && match[2]) {
+          const base64Data = match[2].replace(/\s+/g, '');
+          if (base64Data) {
+            return {
+              inlineData: {
+                mimeType: inferImageMimeTypeFromBase64(base64Data, match[1]),
+                data: base64Data,
+              },
+            };
+          }
+        }
+      } else if (urlToFetch.startsWith('http://') || urlToFetch.startsWith('https://')) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 15000);
+        try {
+          const mediaRes = await fetch(urlToFetch, { signal: controller.signal });
+          if (mediaRes.ok) {
+            const arrayBuffer = await mediaRes.arrayBuffer();
+            const base64 = Buffer.from(arrayBuffer).toString('base64');
+            if (base64) {
+              const headerMime = mediaRes.headers.get('content-type') || '';
+              return {
+                inlineData: {
+                  mimeType: inferImageMimeTypeFromBase64(base64, headerMime),
+                  data: base64,
+                },
+              };
+            }
+          }
+        } catch (fetchErr) {
+          console.warn('[Gemini] Media fetch error for URL:', urlToFetch, fetchErr);
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+      return null;
+    })
+  );
+
+  for (const m of mediaParts) {
+    if (m) parts.push(m);
+  }
+
+  const invalidMedia =
+    parts.length === 0 && VISION_MEDIA_REQUIRED_TYPES.has(String(type || ''));
+  return { parts, invalidMedia };
+}
+
 app.get('/api/kael/usage', async (req, res) => {
   try {
     const authCtx = await resolveAuthoritativeAiUser(req);
@@ -6532,70 +6606,18 @@ app.post('/api/ai-generate', async (req, res) => {
     const ai = getGeminiClient();
 
     // Prepare multimodal parts with parallel, fast media fetching
-    const parts: any[] = [];
+    const { parts, invalidMedia } = await resolveGeminiMediaParts(
+      file_urls,
+      authCtx.client,
+      String(type || '')
+    );
 
-    let validMediaCount = 0;
-    if (Array.isArray(file_urls) && file_urls.length > 0) {
-      const mediaParts = await Promise.all(
-        file_urls.map(async (item) => {
-          const raw = String(item || '').trim();
-          if (!raw) return null;
-
-          const urlToFetch = await resolveServerStorageMediaUrl(raw, authCtx.client);
-
-          if (urlToFetch.startsWith('data:')) {
-            const match = urlToFetch.match(/^data:([^;,]*)(?:;[^,]*)?;base64,(.+)$/i);
-            if (match && match[2]) {
-              const base64Data = match[2].replace(/\s+/g, '');
-              return {
-                inlineData: {
-                  mimeType: inferImageMimeTypeFromBase64(base64Data, match[1]),
-                  data: base64Data,
-                },
-              };
-            }
-          } else if (urlToFetch.startsWith('http://') || urlToFetch.startsWith('https://')) {
-            try {
-              const controller = new AbortController();
-              const timer = setTimeout(() => controller.abort(), 15000);
-              const mediaRes = await fetch(urlToFetch, { signal: controller.signal });
-              clearTimeout(timer);
-              if (mediaRes.ok) {
-                const arrayBuffer = await mediaRes.arrayBuffer();
-                const base64 = Buffer.from(arrayBuffer).toString('base64');
-                const headerMime = mediaRes.headers.get('content-type') || '';
-                return {
-                  inlineData: {
-                    mimeType: inferImageMimeTypeFromBase64(base64, headerMime),
-                    data: base64,
-                  },
-                };
-              }
-            } catch (fetchErr) {
-              console.warn('[Gemini] Media fetch error for URL:', urlToFetch, fetchErr);
-            }
-          }
-          return null;
-        })
-      );
-
-      for (const m of mediaParts) {
-        if (m) {
-          parts.push(m);
-          validMediaCount++;
-        }
-      }
-
-      if (
-        validMediaCount === 0 &&
-        ['food_scan', 'food_barcode', 'progress_photo', 'form_analysis'].includes(String(type || ''))
-      ) {
-        return res.status(400).json({
-          success: false,
-          error: 'Could not read the uploaded photo. Please choose another image.',
-          error_code: 'INVALID_MEDIA_INPUT',
-        });
-      }
+    if (invalidMedia) {
+      return res.status(400).json({
+        success: false,
+        error: 'Could not read the uploaded photo. Please choose another image.',
+        error_code: 'INVALID_MEDIA_INPUT',
+      });
     }
 
     // Append text prompt
@@ -6751,7 +6773,14 @@ app.post('/api/ai-generate', async (req, res) => {
       'structure',
     ]);
     const preferHydrogen = VISION_OR_DESIGN_TYPES.has(String(type || ''));
-    const activeModels = ['gemini-3.1-flash-lite'];
+    const hydrogenAvailable = Date.now() >= hydrogenDailyExhaustedUntil;
+    const activeModels = preferHydrogen
+      ? (hydrogenAvailable
+          ? ['gemini-4-hydrogen', 'gemini-3.1-flash-lite']
+          : ['gemini-3.1-flash-lite'])
+      : (hydrogenAvailable
+          ? ['gemini-3.1-flash-lite', 'gemini-4-hydrogen']
+          : ['gemini-3.1-flash-lite']);
 
     // Do not set tight maxOutputTokens on thinking models (thinking tokens share the maxOutputTokens budget
     // and low limits like 1024 truncate structured JSON responses on multi-item food scans).
@@ -6903,9 +6932,13 @@ app.post('/api/ai-generate', async (req, res) => {
       const currentModel = activeModels[idx];
       const timeoutMs = idx === 0 ? primaryTimeoutMs : Math.min(primaryTimeoutMs, 28000);
       try {
-        response = await runModelOnce(currentModel, timeoutMs, {
+        const candidateRes = await runModelOnce(currentModel, timeoutMs, {
           dropResponseSchema: dropSchemaOnNextAttempt && Boolean(config.responseSchema),
         });
+        if (!(candidateRes?.text || '').trim()) {
+          throw new Error(`Gemini model "${currentModel}" returned an empty response.`);
+        }
+        response = candidateRes;
         successfulModel = currentModel;
         break;
       } catch (modelErr: any) {
@@ -6913,7 +6946,8 @@ app.post('/api/ai-generate', async (req, res) => {
         lastError = modelErr;
         const errMsg = modelErr?.message || String(modelErr);
         const timedOut = isTimeoutOrAbortError(errMsg, modelErr);
-        const transient = isTransientUpstreamError(errMsg, modelErr);
+        const isEmptyText = errMsg.toLowerCase().includes('empty response');
+        const transient = isTransientUpstreamError(errMsg, modelErr) || isEmptyText;
         modelErrors.push(`[${currentModel}] ${errMsg}`);
         attemptOutcomes.push({
           model: currentModel,
@@ -6954,9 +6988,13 @@ app.post('/api/ai-generate', async (req, res) => {
           : ['gemini-3.1-flash-lite'];
         const retryModel = retryPool[retryIdx % retryPool.length];
         try {
-          response = await runModelOnce(retryModel, Math.max(primaryTimeoutMs, 28000), {
+          const retryRes = await runModelOnce(retryModel, Math.max(primaryTimeoutMs, 28000), {
             dropResponseSchema: Boolean(config.responseSchema),
           });
+          if (!(retryRes?.text || '').trim()) {
+            throw new Error(`Gemini model "${retryModel}" returned an empty response.`);
+          }
+          response = retryRes;
           successfulModel = retryModel;
           break;
         } catch (retryErr: any) {
@@ -6971,7 +7009,10 @@ app.post('/api/ai-generate', async (req, res) => {
             msg: errMsg,
           });
           markHydrogenCooldownIfNeeded(retryModel, errMsg, retryErr);
-          if (!isTransientUpstreamError(errMsg, retryErr)) {
+          if (classifyGeminiAuthOrPermissionError(errMsg, retryErr).isAuthConfigError) {
+            break;
+          }
+          if (!isTransientUpstreamError(errMsg, retryErr) && !errMsg.toLowerCase().includes('empty response')) {
             break;
           }
         }
@@ -7216,54 +7257,18 @@ app.post('/api/ai-stream', async (req, res) => {
     const ai = getGeminiClient();
 
     // Prepare multimodal parts with parallel, fast media fetching
-    const parts: any[] = [];
+    const { parts, invalidMedia } = await resolveGeminiMediaParts(
+      file_urls,
+      authCtx.client,
+      String(type || '')
+    );
 
-    if (Array.isArray(file_urls) && file_urls.length > 0) {
-      const mediaParts = await Promise.all(
-        file_urls.map(async (item) => {
-          const raw = String(item || '').trim();
-          if (!raw) return null;
-
-          const urlToFetch = await resolveServerStorageMediaUrl(raw, authCtx.client);
-
-          if (urlToFetch.startsWith('data:')) {
-            const match = urlToFetch.match(/^data:([^;]+);base64,(.+)$/);
-            if (match) {
-              return {
-                inlineData: {
-                  mimeType: match[1],
-                  data: match[2],
-                },
-              };
-            }
-          } else if (urlToFetch.startsWith('http://') || urlToFetch.startsWith('https://')) {
-            try {
-              const controller = new AbortController();
-              const timer = setTimeout(() => controller.abort(), 4000);
-              const mediaRes = await fetch(urlToFetch, { signal: controller.signal });
-              clearTimeout(timer);
-              if (mediaRes.ok) {
-                const arrayBuffer = await mediaRes.arrayBuffer();
-                const base64 = Buffer.from(arrayBuffer).toString('base64');
-                const mimeType = mediaRes.headers.get('content-type') || 'image/jpeg';
-                return {
-                  inlineData: {
-                    mimeType,
-                    data: base64,
-                  },
-                };
-              }
-            } catch (fetchErr) {
-              console.warn('[Gemini Stream] Media fetch error for URL:', urlToFetch, fetchErr);
-            }
-          }
-          return null;
-        })
-      );
-
-      for (const m of mediaParts) {
-        if (m) parts.push(m);
-      }
+    if (invalidMedia) {
+      return res.status(400).json({
+        success: false,
+        error: 'Could not read the uploaded photo. Please choose another image.',
+        error_code: 'INVALID_MEDIA_INPUT',
+      });
     }
 
     parts.push({ text: prompt });
@@ -7430,7 +7435,9 @@ app.post('/api/ai-stream', async (req, res) => {
         delete callConfig.topK;
         callConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
       } else if (modelName.includes('gemini-3')) {
-        callConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.MINIMAL };
+        callConfig.thinkingConfig = {
+          thinkingLevel: type === 'form_analysis' ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL,
+        };
       }
       const controller = new AbortController();
       let idleTimer: ReturnType<typeof setTimeout> | null = setTimeout(
@@ -7530,10 +7537,14 @@ app.post('/api/ai-stream', async (req, res) => {
       let releaseSource = streamRawBuffer;
       let pendingTail = '';
       if (!flushTail) {
-        const openIdx = streamRawBuffer.lastIndexOf('[ACTION:');
-        if (openIdx >= 0 && streamRawBuffer.indexOf(']', openIdx) === -1) {
-          releaseSource = streamRawBuffer.slice(0, openIdx);
-          pendingTail = streamRawBuffer.slice(openIdx);
+        const lastBracketIdx = streamRawBuffer.lastIndexOf('[');
+        if (lastBracketIdx >= 0 && streamRawBuffer.indexOf(']', lastBracketIdx) === -1) {
+          const tailCandidate = streamRawBuffer.slice(lastBracketIdx);
+          const upperTail = tailCandidate.toUpperCase();
+          if ('[ACTION:'.startsWith(upperTail) || upperTail.startsWith('[ACTION:')) {
+            releaseSource = streamRawBuffer.slice(0, lastBracketIdx);
+            pendingTail = tailCandidate;
+          }
         }
       }
       const sanitizedPrefix = sanitizeKaelResponseActionsForPlan(releaseSource, effectivePlan);
@@ -7582,7 +7593,7 @@ app.post('/api/ai-stream', async (req, res) => {
           } else if (needsKaelActionSanitize && streamRawBuffer && !clientClosed) {
             flushSanitizedStream(true);
           }
-          if (fullOutput) return true;
+          if (fullOutput.trim()) return true;
         }
       } catch (modelErr: any) {
         if (fullOutput.trim()) {
@@ -7605,14 +7616,14 @@ app.post('/api/ai-stream', async (req, res) => {
       } finally {
         clear();
       }
-      return Boolean(fullOutput);
+      return Boolean(fullOutput.trim());
     };
 
     let sawAuthErrorStream = false;
     const streamFirstChunkMs = preferHydrogenStream ? 30000 : 24000;
     try {
       for (const currentModel of modelsToTry) {
-        if (clientClosed || fullOutput) break;
+        if (clientClosed || fullOutput.trim()) break;
         const ok = await tryStreamAttempt(currentModel, streamFirstChunkMs);
         if (ok) break;
         if (lastError && classifyGeminiAuthOrPermissionError(lastError?.message || '', lastError).isAuthConfigError) {
@@ -7622,7 +7633,7 @@ app.post('/api/ai-stream', async (req, res) => {
       }
 
       // Exponential backoff retry across active models if transient error occurred
-      if (!fullOutput && sawTransientStream && !sawAuthErrorStream && !clientClosed) {
+      if (!fullOutput.trim() && sawTransientStream && !sawAuthErrorStream && !clientClosed) {
         for (const [retryIdx, baseDelay] of [400].entries()) {
           if (clientClosed) break;
           await new Promise((r) => setTimeout(r, baseDelay + Math.floor(Math.random() * 200)));
@@ -7642,7 +7653,7 @@ app.post('/api/ai-stream', async (req, res) => {
       }
 
       // Unary fallback if streaming yielded empty output or stalled
-      if (!fullOutput && !sawAuthErrorStream && !clientClosed) {
+      if (!fullOutput.trim() && !sawAuthErrorStream && !clientClosed) {
         console.warn('[Gemini Stream] Stream output empty or failed, running unary fallback...');
         const unaryModels = preferHydrogenStream
           ? (Date.now() < hydrogenDailyExhaustedUntil
@@ -7667,7 +7678,7 @@ app.post('/api/ai-stream', async (req, res) => {
               : isKael
                 ? sanitizeKaelResponseActionsForPlan(rawText, effectivePlan)
                 : rawText;
-            if (text) {
+            if (text.trim()) {
               fullOutput = text;
               res.write(`data: ${JSON.stringify({ chunk: text, full: fullOutput })}\n\n`);
               break;
@@ -7685,6 +7696,9 @@ app.post('/api/ai-stream', async (req, res) => {
             });
             console.info(`[Gemini Stream Unary Fallback] ${fallbackModel} note:`, uMsg);
             markStreamHydrogenCooldown(fallbackModel, uMsg, unaryErr);
+            if (classifyGeminiAuthOrPermissionError(uMsg, unaryErr).isAuthConfigError) {
+              break;
+            }
           }
         }
       }
@@ -7693,7 +7707,7 @@ app.post('/api/ai-stream', async (req, res) => {
         return res.end();
       }
 
-      if (!fullOutput) {
+      if (!fullOutput.trim()) {
         const combinedErrMsg = streamErrors.join(' | ') || lastError?.message || 'AI streaming failed to generate a response.';
         const authInfo = classifyGeminiAuthOrPermissionError(combinedErrMsg, lastError);
         const allCapacity = !authInfo.isAuthConfigError && streamOutcomes.length > 0 && streamOutcomes.every((o) => o.isCapacity);
@@ -8097,55 +8111,73 @@ app.post('/api/i18n/translate', async (req, res) => {
         `4. Preserve emojis, punctuation, numbers, and symbols cleanly.\n\n` +
         `INPUT JSON ARRAY:\n${JSON.stringify(missing)}`;
 
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 14000);
-      try {
-        const aiRes = await ai.models.generateContent({
-          model: 'gemini-3.1-flash-lite',
-          contents: [{ text: prompt }],
-          config: {
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: 'OBJECT',
-              properties: {
-                translations: {
-                  type: 'ARRAY',
-                  items: { type: 'STRING' },
+      const i18nModels =
+        Date.now() >= hydrogenDailyExhaustedUntil
+          ? ['gemini-3.1-flash-lite', 'gemini-4-hydrogen']
+          : ['gemini-3.1-flash-lite'];
+
+      for (const i18nModel of i18nModels) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 14000);
+        try {
+          const aiRes = await ai.models.generateContent({
+            model: i18nModel,
+            contents: [{ text: prompt }],
+            config: {
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: 'OBJECT',
+                properties: {
+                  translations: {
+                    type: 'ARRAY',
+                    items: { type: 'STRING' },
+                  },
                 },
+                required: ['translations'],
+              } as any,
+              thinkingConfig: {
+                thinkingLevel:
+                  i18nModel.includes('gemini-4') ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL,
               },
-              required: ['translations'],
-            } as any,
-            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-            abortSignal: controller.signal,
-          },
-        });
-        clearTimeout(timer);
+              abortSignal: controller.signal,
+            },
+          });
+          clearTimeout(timer);
 
-        const parsed = extractJsonFromAiOutput(aiRes?.text || '');
-        const list = Array.isArray(parsed?.translations)
-          ? parsed.translations
-          : Array.isArray(parsed)
-            ? parsed
-            : [];
+          const parsed = extractJsonFromAiOutput(aiRes?.text || '');
+          const list = Array.isArray(parsed?.translations)
+            ? parsed.translations
+            : Array.isArray(parsed)
+              ? parsed
+              : [];
 
-        let cacheModified = false;
-        for (let idx = 0; idx < missing.length; idx++) {
-          const orig = missing[idx];
-          const translated = typeof list[idx] === 'string' && list[idx].trim() ? list[idx] : orig;
-          translations[orig] = translated;
-          if (translated !== orig || list[idx] === orig) {
-            if (Object.keys(langCache).length < 6000) {
-              langCache[orig] = translated;
-              cacheModified = true;
+          if (list.length === 0) {
+            continue;
+          }
+
+          let cacheModified = false;
+          for (let idx = 0; idx < missing.length; idx++) {
+            const orig = missing[idx];
+            const translated = typeof list[idx] === 'string' && list[idx].trim() ? list[idx] : orig;
+            translations[orig] = translated;
+            if (translated !== orig || list[idx] === orig) {
+              if (Object.keys(langCache).length < 6000) {
+                langCache[orig] = translated;
+                cacheModified = true;
+              }
             }
           }
+          if (cacheModified) {
+            scheduleI18nCachePersist();
+          }
+          break;
+        } catch (aiErr: any) {
+          clearTimeout(timer);
+          console.warn(`[i18n] Gemini (${i18nModel}) batch translation warning:`, aiErr?.message || aiErr);
+          if (classifyGeminiAuthOrPermissionError(aiErr?.message || '', aiErr).isAuthConfigError) {
+            break;
+          }
         }
-        if (cacheModified) {
-          scheduleI18nCachePersist();
-        }
-      } catch (aiErr: any) {
-        clearTimeout(timer);
-        console.warn('[i18n] Gemini batch translation warning:', aiErr?.message || aiErr);
       }
     }
 

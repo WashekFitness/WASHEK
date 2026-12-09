@@ -2,10 +2,33 @@ import React from 'react';
 import { AlertCircle, RotateCw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 
+const STALE_CHUNK_RELOAD_KEY = 'washek_stale_chunk_reload_at';
+
+function isRecoverableStaleChunkError(error) {
+  const str = `${error?.message || ''} ${error?.stack || ''}`;
+  return (
+    /Cannot read properties of null \(reading '(?:useContext|useState|useEffect|useRef|useMemo|useCallback|useLayoutEffect|useReducer)'\)/.test(str) ||
+    str.includes('Invalid hook call') ||
+    str.includes('Outdated Optimize Dep') ||
+    str.includes('Failed to fetch dynamically imported module') ||
+    str.includes('Importing a module script failed') ||
+    str.includes('Loading chunk')
+  );
+}
+
+function canAttemptStaleChunkReload() {
+  try {
+    const last = Number(window.sessionStorage.getItem(STALE_CHUNK_RELOAD_KEY) || 0);
+    return !last || Date.now() - last > 12000;
+  } catch {
+    return false;
+  }
+}
+
 export default class ErrorBoundary extends React.Component {
   constructor(props) {
     super(props);
-    this.state = { hasError: false, error: null };
+    this.state = { hasError: false, error: null, isRecoveringReload: false };
   }
 
   static getDerivedStateFromError(error) {
@@ -18,12 +41,24 @@ export default class ErrorBoundary extends React.Component {
       str.includes('nkbihfbeogaeaoehlefnkodbefgpgknn') ||
       str.includes('Failed to connect to MetaMask')
     ) {
-      return { hasError: false, error: null };
+      return { hasError: false, error: null, isRecoveringReload: false };
     }
-    return { hasError: true, error };
+    if (isRecoverableStaleChunkError(error) && canAttemptStaleChunkReload()) {
+      return { hasError: true, error, isRecoveringReload: true };
+    }
+    return { hasError: true, error, isRecoveringReload: false };
   }
 
   componentDidCatch(error, errorInfo) {
+    if (this.state.isRecoveringReload) {
+      try {
+        window.sessionStorage.setItem(STALE_CHUNK_RELOAD_KEY, String(Date.now()));
+        window.location.reload();
+        return;
+      } catch {
+        // fall through to standard error logging & manual reload UI
+      }
+    }
     console.error('[ErrorBoundary caught error]:', error, errorInfo);
   }
 
@@ -32,6 +67,15 @@ export default class ErrorBoundary extends React.Component {
   };
 
   render() {
+    if (this.state.hasError && this.state.isRecoveringReload) {
+      return (
+        <div className="min-h-[50vh] flex flex-col items-center justify-center p-6 text-center space-y-3">
+          <div className="h-8 w-8 animate-spin rounded-full border-4 border-muted border-t-primary" />
+          <p className="text-xs text-muted-foreground">Refreshing app modules…</p>
+        </div>
+      );
+    }
+
     if (this.state.hasError) {
       return (
         <div className="min-h-[50vh] flex flex-col items-center justify-center p-6 text-center space-y-4">

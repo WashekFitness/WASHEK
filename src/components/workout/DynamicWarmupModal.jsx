@@ -25,6 +25,7 @@ import { cn } from '@/lib/utils';
 import { triggerHaptic } from '@/lib/haptics';
 import { playRestCompleteCue } from '@/lib/audioCue';
 import { supabaseApi } from '@/lib/supabaseApi';
+import { toast } from 'sonner';
 
 /**
  * Exercise-specific dynamic movement library.
@@ -428,11 +429,22 @@ Return ONLY a valid JSON array of objects with this schema:
 
       if (response?.__ai_error) {
         console.warn('[DynamicWarmup] AI generation error:', response.message);
+        toast.error(response.message || 'Could not tailor warmup with AI right now.');
         return;
       }
 
-      const extractArray = (raw) => {
+      const extractArray = (raw, depth = 0) => {
+        if (depth > 3 || raw == null) return null;
         if (Array.isArray(raw)) return raw;
+        if (typeof raw === 'object') {
+          const objCandidate =
+            raw.warmup || raw.exercises || raw.routine || raw.movements || raw.items;
+          if (Array.isArray(objCandidate)) return objCandidate;
+          if (raw.result !== undefined) return extractArray(raw.result, depth + 1);
+          if (raw.content !== undefined) return extractArray(raw.content, depth + 1);
+          if (raw.text !== undefined) return extractArray(raw.text, depth + 1);
+          return null;
+        }
         if (typeof raw !== 'string') return null;
         const clean = raw
           .replace(/^\uFEFF/, '')
@@ -441,8 +453,7 @@ Return ONLY a valid JSON array of objects with this schema:
           .trim();
         try {
           const parsedVal = JSON.parse(clean);
-          if (Array.isArray(parsedVal)) return parsedVal;
-          if (Array.isArray(parsedVal?.warmup)) return parsedVal.warmup;
+          return extractArray(parsedVal, depth + 1);
         } catch {
           const firstBracket = clean.indexOf('[');
           const lastBracket = clean.lastIndexOf(']');
@@ -464,9 +475,13 @@ Return ONLY a valid JSON array of objects with this schema:
         setAiCustomRoutine(parsed);
         setCurrentIndex(0);
         triggerHaptic('success');
+        toast.success('Custom AI warmup ready!');
+      } else {
+        toast.error('Could not parse the tailored warmup. Please try again.');
       }
     } catch (err) {
       console.warn('[DynamicWarmup] AI generation note:', err);
+      toast.error(err?.message || 'Could not tailor warmup with AI right now.');
     } finally {
       setIsGeneratingAi(false);
     }

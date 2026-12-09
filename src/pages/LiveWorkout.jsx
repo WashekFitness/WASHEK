@@ -1181,7 +1181,7 @@ Respond in JSON:
           result?.__ai_error &&
             (result.code === 'SUBSCRIPTION_REQUIRED' ||
               result.code === 'FEATURE_REQUIRES_PLAN' ||
-              /plan/i.test(String(result.message || '')))
+              /requires the (?:progress|performance|elite) plan/i.test(String(result.message || '')))
         );
 
         if (!result?.__ai_error) {

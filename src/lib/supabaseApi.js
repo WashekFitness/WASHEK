@@ -3597,13 +3597,32 @@ async function streamAI({
 
   const streamController = new AbortController();
   const isHeavyStreamType = ['microcycle', 'structure', 'form_analysis', 'progress_photo'].includes(String(type || ''));
-  let streamHardTimer = setTimeout(() => streamController.abort(), isHeavyStreamType ? 95000 : 80000);
+  let abortReason = null;
+  let streamHardTimer = setTimeout(() => {
+    abortReason = 'hard';
+    streamController.abort();
+  }, isHeavyStreamType ? 95000 : 80000);
   let stallTimer = null;
   const resetStallTimer = () => {
     if (stallTimer) clearTimeout(stallTimer);
-    stallTimer = setTimeout(() => streamController.abort(), 35000);
+    stallTimer = setTimeout(() => {
+      abortReason = 'stall';
+      streamController.abort();
+    }, 35000);
   };
   let lastStreamFailure = null;
+  let partialStreamText = '';
+
+  const NON_RETRYABLE_CODES = new Set([
+    'GEMINI_API_KEY_MISSING',
+    'GEMINI_API_KEY_INVALID',
+    'GEMINI_PERMISSION_DENIED',
+    'SUBSCRIPTION_REQUIRED',
+    'FEATURE_REQUIRES_PLAN',
+    'KAEL_LIMIT_REACHED',
+    'INVALID_MEDIA_INPUT',
+    'INVALID_REQUEST',
+  ]);
 
   try {
     resetStallTimer();
@@ -3640,6 +3659,16 @@ async function streamAI({
       }
     }
 
+    if (res.status === 400) {
+      const errData = await res.json().catch(() => ({}));
+      return {
+        __ai_error: true,
+        message: errData?.error || 'Invalid AI request.',
+        code: errData?.error_code || 'INVALID_REQUEST',
+        details: errData,
+      };
+    }
+
     if (res.status === 403) {
       const errData = await res.json().catch(() => ({}));
       return {
@@ -3663,20 +3692,15 @@ async function streamAI({
       };
     }
 
-    if (res.status === 502 || res.status === 503 || res.status === 504) {
+    if (res.status === 500 || res.status === 502 || res.status === 503 || res.status === 504) {
       const errData = await res.json().catch(() => ({}));
-      const code = errData?.error_code || (res.status === 503 ? 'AI_HIGH_DEMAND' : res.status === 504 ? 'AI_TIMEOUT' : 'AI_GENERATION_FAILED');
-      if (
-        code === 'GEMINI_API_KEY_MISSING' ||
-        code === 'GEMINI_API_KEY_INVALID' ||
-        code === 'GEMINI_PERMISSION_DENIED' ||
-        code === 'SUBSCRIPTION_REQUIRED' ||
-        code === 'FEATURE_REQUIRES_PLAN' ||
-        code === 'KAEL_LIMIT_REACHED'
-      ) {
+      const code =
+        errData?.error_code ||
+        (res.status === 503 ? 'AI_HIGH_DEMAND' : res.status === 504 ? 'AI_TIMEOUT' : 'AI_GENERATION_FAILED');
+      if (NON_RETRYABLE_CODES.has(code) || (res.status === 500 && errData?.error && errData?.retryable === false)) {
         return {
           __ai_error: true,
-          message: errData?.error || 'AI service configuration error.',
+          message: errData?.error || 'AI service error.',
           code,
           details: errData,
         };
@@ -3697,6 +3721,32 @@ async function streamAI({
       let buffer = '';
       let fatalStreamError = null;
 
+      const processSseLine = (rawLine) => {
+        const trimmed = String(rawLine || '').trim();
+        if (!trimmed.startsWith('data:')) return;
+        let parsedChunk = null;
+        try {
+          parsedChunk = JSON.parse(trimmed.slice(5).trim());
+        } catch (_parseErr) {
+          return;
+        }
+        if (parsedChunk?.error) {
+          fatalStreamError = parsedChunk;
+          return;
+        }
+        if (parsedChunk?.chunk) {
+          fullText = parsedChunk.full || (fullText + parsedChunk.chunk);
+          partialStreamText = fullText;
+          if (typeof onChunk === 'function') {
+            onChunk(parsedChunk.chunk, fullText);
+          }
+        }
+        if (parsedChunk?.quota) {
+          quota = parsedChunk.quota;
+          syncQuotaAcrossApp(quota);
+        }
+      };
+
       while (true) {
         resetStallTimer();
         const { done, value } = await reader.read();
@@ -3706,42 +3756,22 @@ async function streamAI({
         buffer = lines.pop() || '';
 
         for (const line of lines) {
-          const trimmed = line.trim();
-          if (trimmed.startsWith('data:')) {
-            let parsedChunk = null;
-            try {
-              parsedChunk = JSON.parse(trimmed.slice(5).trim());
-            } catch (_parseErr) {
-              continue;
-            }
-            if (parsedChunk?.error) {
-              fatalStreamError = parsedChunk;
-              break;
-            }
-            if (parsedChunk?.chunk) {
-              fullText = parsedChunk.full || (fullText + parsedChunk.chunk);
-              if (typeof onChunk === 'function') {
-                onChunk(parsedChunk.chunk, fullText);
-              }
-            }
-            if (parsedChunk?.quota) {
-              quota = parsedChunk.quota;
-              syncQuotaAcrossApp(quota);
-            }
-          }
+          processSseLine(line);
+          if (fatalStreamError) break;
         }
         if (fatalStreamError) break;
       }
 
+      buffer += decoder.decode();
+      if (!fatalStreamError && buffer.trim()) {
+        for (const leftoverLine of buffer.split('\n')) {
+          processSseLine(leftoverLine);
+          if (fatalStreamError) break;
+        }
+      }
+
       if (fatalStreamError) {
-        if (
-          fatalStreamError.error_code === 'SUBSCRIPTION_REQUIRED' ||
-          fatalStreamError.error_code === 'FEATURE_REQUIRES_PLAN' ||
-          fatalStreamError.error_code === 'KAEL_LIMIT_REACHED' ||
-          fatalStreamError.error_code === 'GEMINI_API_KEY_MISSING' ||
-          fatalStreamError.error_code === 'GEMINI_API_KEY_INVALID' ||
-          fatalStreamError.error_code === 'GEMINI_PERMISSION_DENIED'
-        ) {
+        if (NON_RETRYABLE_CODES.has(fatalStreamError.error_code)) {
           return {
             __ai_error: true,
             message: fatalStreamError.error,
@@ -3755,6 +3785,9 @@ async function streamAI({
           code: fatalStreamError.error_code || 'AI_GENERATION_FAILED',
           details: fatalStreamError,
         };
+        if (fatalStreamError.error_code === 'AI_TIMEOUT') {
+          return lastStreamFailure;
+        }
       } else if (fullText.trim()) {
         return {
           content: fullText.trim(),
@@ -3764,13 +3797,23 @@ async function streamAI({
       }
     }
   } catch (streamErr) {
-    console.warn('[streamAI] Stream error, falling back to unary invokeAI:', streamErr);
+    console.warn('[streamAI] Stream error:', streamErr);
+    if (partialStreamText.trim()) {
+      return {
+        content: partialStreamText.trim(),
+        quota: null,
+        result: partialStreamText.trim(),
+      };
+    }
     if (streamErr?.name === 'AbortError') {
       lastStreamFailure = {
         __ai_error: true,
         message: 'Coach Kael took longer than expected to respond. Please tap Retry.',
         code: 'AI_TIMEOUT',
       };
+      if (abortReason === 'hard') {
+        return lastStreamFailure;
+      }
     }
   } finally {
     clearTimeout(streamHardTimer);
@@ -4047,14 +4090,17 @@ async function invokeAI({
           parsedContext = null;
         }
 
-        const errMessage = parsedContext?.error || error?.message || 'AI generation failed.';
+        const rawErrMessage = parsedContext?.error || error?.message || 'AI generation failed.';
         const errCode = parsedContext?.error_code || error?.code || null;
+        const cleanErrMessage = /edge function/i.test(String(rawErrMessage))
+          ? 'Unable to reach the AI service right now. Please check your connection and try again.'
+          : rawErrMessage;
 
         const isTransient =
-          String(errMessage).toLowerCase().includes('edge_function') ||
-          String(errMessage).toLowerCase().includes('timeout') ||
-          String(errMessage).includes('504') ||
-          String(errMessage).includes('502');
+          String(rawErrMessage).toLowerCase().includes('edge_function') ||
+          String(rawErrMessage).toLowerCase().includes('timeout') ||
+          String(rawErrMessage).includes('504') ||
+          String(rawErrMessage).includes('502');
 
         if (isTransient && attempt < maxAttempts) {
           await new Promise((res) => setTimeout(res, baseBackoffMs * Math.pow(2, attempt - 1)));
@@ -4063,7 +4109,7 @@ async function invokeAI({
 
         return {
           __ai_error: true,
-          message: errMessage,
+          message: cleanErrMessage,
           code: errCode,
           details: parsedContext || error,
         };
@@ -4099,9 +4145,13 @@ async function invokeAI({
         continue;
       }
 
+      const safeErrMessage = /edge function/i.test(String(err?.message || ''))
+        ? 'Unable to reach the AI service right now. Please check your connection and try again.'
+        : (err?.message || 'AI generation failed unexpectedly.');
+
       return {
         __ai_error: true,
-        message: err?.message || 'AI generation failed unexpectedly.',
+        message: safeErrMessage,
         details: err,
       };
     }
@@ -4109,7 +4159,9 @@ async function invokeAI({
 
   return {
     __ai_error: true,
-    message: lastError?.message || 'AI generation failed after retries.',
+    message: /edge function/i.test(String(lastError?.message || ''))
+      ? 'Unable to reach the AI service right now. Please check your connection and try again.'
+      : (lastError?.message || 'AI generation failed after retries.'),
     details: lastError,
   };
 }

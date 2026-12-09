@@ -32,6 +32,7 @@ function isChunkLoadError(err) {
     msg.includes('Failed to fetch dynamically imported module') ||
     msg.includes('Importing a module script failed') ||
     msg.includes('error loading dynamically imported module') ||
+    msg.includes('Outdated Optimize Dep') ||
     msg.includes('Loading chunk')
   );
 }

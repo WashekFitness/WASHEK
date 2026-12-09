@@ -887,28 +887,88 @@ export const kaelStore = {
           deletedIds
         );
 
-        // Preserve user's current activeChatId whenever valid so we never visually switch threads
-        const nextActiveId =
-          state.activeChatId && mergedChats.some((c) => c.id === state.activeChatId)
-            ? state.activeChatId
-            : mergedChats[0].id;
+        // Preserve user's current activeChatId whenever valid so we never visually switch threads,
+        // and use a functional updater so messages created while syncWithRemote awaited are never clobbered.
+        setState(
+          (prev) => {
+            const prevDeletedIds = readDeletedChatIds(targetKey);
+            const liveMsgMap = new Map(
+              mergedMessages
+                .filter((m) => m && m.id && !prevDeletedIds.has(getMessageChatId(m)))
+                .map((m) => [m.id, m])
+            );
+            prev.messages.forEach((m) => {
+              if (!m || !m.id || prevDeletedIds.has(getMessageChatId(m))) return;
+              const existing = liveMsgMap.get(m.id);
+              const isActivelyStreaming = activeInFlightAssistantIds.has(m.id) || Boolean(m.isStreaming);
+              if (
+                !existing ||
+                isActivelyStreaming ||
+                m._localOnly ||
+                (m.content && m.content.length >= (existing.content?.length || 0))
+              ) {
+                liveMsgMap.set(m.id, {
+                  ...(existing || {}),
+                  ...m,
+                  isStreaming: activeInFlightAssistantIds.has(m.id) ? true : Boolean(m.isStreaming),
+                  _synced: Boolean(existing?._synced || m._synced),
+                });
+              }
+            });
 
-        const hasChanges =
-          !messagesEqual(state.messages, mergedMessages) ||
-          !chatsEqual(state.conversations, mergedChats) ||
-          state.activeChatId !== nextActiveId;
+            const { uniqueMessages: safeFinalMessages } = deduplicateMessages(
+              Array.from(liveMsgMap.values())
+            );
 
-        if (hasChanges) {
-          setState(
-            {
-              ...state,
-              conversations: mergedChats,
-              messages: mergedMessages,
+            const liveChatMetaMap = new Map();
+            [...mergedChats, ...prev.conversations].forEach((c) => {
+              if (!c || !c.id || prevDeletedIds.has(c.id)) return;
+              const prevChat = liveChatMetaMap.get(c.id);
+              if (!prevChat) {
+                liveChatMetaMap.set(c.id, { ...c });
+              } else {
+                const cTime = new Date(c.updated_at || c.created_at || 0).getTime();
+                const prevTime = new Date(prevChat.updated_at || prevChat.created_at || 0).getTime();
+                const chosenTitle =
+                  c.title && c.title !== 'New Chat' && (cTime >= prevTime || !prevChat.title || prevChat.title === 'New Chat')
+                    ? c.title
+                    : prevChat.title || c.title || 'New Chat';
+                liveChatMetaMap.set(c.id, {
+                  ...(cTime >= prevTime ? { ...prevChat, ...c } : { ...c, ...prevChat }),
+                  title: chosenTitle,
+                });
+              }
+            });
+
+            const safeMergedChats = buildMergedThreads(
+              Array.from(liveChatMetaMap.values()),
+              safeFinalMessages,
+              prevDeletedIds
+            );
+
+            const nextActiveId =
+              prev.activeChatId && safeMergedChats.some((c) => c.id === prev.activeChatId)
+                ? prev.activeChatId
+                : safeMergedChats[0].id;
+
+            const hasChanges =
+              !messagesEqual(prev.messages, safeFinalMessages) ||
+              !chatsEqual(prev.conversations, safeMergedChats) ||
+              prev.activeChatId !== nextActiveId;
+
+            if (!hasChanges) {
+              return prev;
+            }
+
+            return {
+              ...prev,
+              conversations: safeMergedChats,
+              messages: safeFinalMessages,
               activeChatId: nextActiveId,
-            },
-            { persist: true }
-          );
-        }
+            };
+          },
+          { persist: true }
+        );
 
         // Clean up any duplicate rows that accumulated in Supabase kael_messages
         if (targetKey && targetKey !== 'guest' && redundantSyncedIds.length > 0) {
@@ -1221,27 +1281,29 @@ export const kaelStore = {
 
   updateStreamingMessage(assistantId, content) {
     if (!assistantId) return;
-    let changed = false;
-    const nextMessages = state.messages.map((m) => {
-      if (m.id === assistantId) {
-        if (m.content === content) return m;
-        changed = true;
-        return { ...m, content, isStreaming: true };
-      }
-      return m;
-    });
-    if (!changed) return;
 
     const now = Date.now();
     const shouldPersistNow = now - lastStreamPersistAt > 800;
-    if (shouldPersistNow) {
-      lastStreamPersistAt = now;
-    }
 
     setState(
-      {
-        ...state,
-        messages: nextMessages,
+      (prev) => {
+        let changed = false;
+        const nextMessages = prev.messages.map((m) => {
+          if (m.id === assistantId) {
+            if (m.content === content && m.isStreaming) return m;
+            changed = true;
+            return { ...m, content, isStreaming: true };
+          }
+          return m;
+        });
+        if (!changed) return prev;
+        if (shouldPersistNow) {
+          lastStreamPersistAt = now;
+        }
+        return {
+          ...prev,
+          messages: nextMessages,
+        };
       },
       { persist: shouldPersistNow }
     );
@@ -1254,66 +1316,72 @@ export const kaelStore = {
     const deletedIds = readDeletedChatIds(state.userKey);
     const isChatDeleted = deletedIds.has(chatId);
 
-    const nextSendingChatIds = { ...(state.sendingChatIds || {}) };
-    if (chatId) {
-      delete nextSendingChatIds[chatId];
-    }
-
     if (isChatDeleted) {
       setState(
-        {
-          ...state,
-          sendingChatIds: nextSendingChatIds,
-          isSending: Boolean(nextSendingChatIds[state.activeChatId]),
+        (prev) => {
+          const nextSendingChatIds = { ...(prev.sendingChatIds || {}) };
+          if (chatId) delete nextSendingChatIds[chatId];
+          return {
+            ...prev,
+            sendingChatIds: nextSendingChatIds,
+            isSending: Boolean(nextSendingChatIds[prev.activeChatId]),
+          };
         },
         { persist: false }
       );
       return;
     }
 
-    const nextMessages = state.messages.map((m) => {
-      if (m.id === assistantId) {
-        finalAssistantRecord = {
-          ...m,
-          content: responseText,
-          isStreaming: false,
-          isError: false,
-          created_at: m.created_at || finalizedAt,
-          created_date: m.created_date || finalizedAt,
-          _localOnly: false,
-          _synced: false,
-        };
-        return finalAssistantRecord;
-      }
-      return m;
-    });
-
-    const nextConversations = state.conversations
-      .map((c) => {
-        if (c.id === chatId) {
-          const needsTitle = !c.title || c.title === 'New Chat';
-          return {
-            ...c,
-            title: needsTitle ? generateChatTitle(userPromptText) : c.title,
-            updated_at: finalizedAt,
-            last_message: responseText.slice(0, 100),
-          };
-        }
-        return c;
-      })
-      .sort(
-        (a, b) =>
-          new Date(b.updated_at || b.created_at || 0).getTime() -
-          new Date(a.updated_at || a.created_at || 0).getTime()
-      );
-
     setState(
-      {
-        ...state,
-        conversations: nextConversations,
-        messages: nextMessages,
-        sendingChatIds: nextSendingChatIds,
-        isSending: Boolean(nextSendingChatIds[state.activeChatId]),
+      (prev) => {
+        const nextSendingChatIds = { ...(prev.sendingChatIds || {}) };
+        if (chatId) {
+          delete nextSendingChatIds[chatId];
+        }
+
+        const nextMessages = prev.messages.map((m) => {
+          if (m.id === assistantId) {
+            finalAssistantRecord = {
+              ...m,
+              content: responseText,
+              isStreaming: false,
+              isError: false,
+              created_at: m.created_at || finalizedAt,
+              created_date: m.created_date || finalizedAt,
+              _localOnly: false,
+              _synced: false,
+            };
+            return finalAssistantRecord;
+          }
+          return m;
+        });
+
+        const nextConversations = prev.conversations
+          .map((c) => {
+            if (c.id === chatId) {
+              const needsTitle = !c.title || c.title === 'New Chat';
+              return {
+                ...c,
+                title: needsTitle ? generateChatTitle(userPromptText) : c.title,
+                updated_at: finalizedAt,
+                last_message: responseText.slice(0, 100),
+              };
+            }
+            return c;
+          })
+          .sort(
+            (a, b) =>
+              new Date(b.updated_at || b.created_at || 0).getTime() -
+              new Date(a.updated_at || a.created_at || 0).getTime()
+          );
+
+        return {
+          ...prev,
+          conversations: nextConversations,
+          messages: nextMessages,
+          sendingChatIds: nextSendingChatIds,
+          isSending: Boolean(nextSendingChatIds[prev.activeChatId]),
+        };
       },
       { persist: true }
     );
@@ -1344,33 +1412,35 @@ export const kaelStore = {
 
   failAssistantMessage(assistantId, errorMessageText, chatId = null, retryPrompt = null) {
     activeInFlightAssistantIds.delete(assistantId);
-    const targetMsg = state.messages.find((m) => m.id === assistantId);
-    const resolvedChatId = chatId || (targetMsg ? getMessageChatId(targetMsg) : state.activeChatId);
-    const nextSendingChatIds = { ...(state.sendingChatIds || {}) };
-    if (resolvedChatId) {
-      delete nextSendingChatIds[resolvedChatId];
-    }
-
-    const nextMessages = state.messages.map((m) => {
-      if (m.id === assistantId) {
-        return {
-          ...m,
-          content: errorMessageText,
-          isStreaming: false,
-          isError: true,
-          retryPrompt: retryPrompt || m.retryPrompt || null,
-          _localOnly: true,
-        };
-      }
-      return m;
-    });
-
     setState(
-      {
-        ...state,
-        messages: nextMessages,
-        sendingChatIds: nextSendingChatIds,
-        isSending: Boolean(nextSendingChatIds[state.activeChatId]),
+      (prev) => {
+        const targetMsg = prev.messages.find((m) => m.id === assistantId);
+        const resolvedChatId = chatId || (targetMsg ? getMessageChatId(targetMsg) : prev.activeChatId);
+        const nextSendingChatIds = { ...(prev.sendingChatIds || {}) };
+        if (resolvedChatId) {
+          delete nextSendingChatIds[resolvedChatId];
+        }
+
+        const nextMessages = prev.messages.map((m) => {
+          if (m.id === assistantId) {
+            return {
+              ...m,
+              content: errorMessageText,
+              isStreaming: false,
+              isError: true,
+              retryPrompt: retryPrompt || m.retryPrompt || null,
+              _localOnly: true,
+            };
+          }
+          return m;
+        });
+
+        return {
+          ...prev,
+          messages: nextMessages,
+          sendingChatIds: nextSendingChatIds,
+          isSending: Boolean(nextSendingChatIds[prev.activeChatId]),
+        };
       },
       { persist: true }
     );
@@ -1416,16 +1486,28 @@ export const kaelStore = {
       try {
         let freshContextText = cachedAppContextText;
         try {
-          const ctx = await fetchKaelAppContext({
+          const contextBudgetMs = cachedAppContextText ? 650 : 1400;
+          const ctxPromise = fetchKaelAppContext({
             user: snapshotUser,
             settings,
             timeZone: effectiveTz,
             queryHint: trimmed,
-          });
+          })
+            .then((ctx) => {
+              if (ctx?.summaryText) {
+                cachedAppContextText = ctx.summaryText;
+                uiCallbacks.onContextUpdated?.(ctx.summaryText);
+              }
+              return ctx;
+            })
+            .catch(() => null);
+
+          const ctx = await Promise.race([
+            ctxPromise,
+            new Promise((resolve) => globalThis.setTimeout(() => resolve(null), contextBudgetMs)),
+          ]);
           if (ctx?.summaryText) {
             freshContextText = ctx.summaryText;
-            cachedAppContextText = ctx.summaryText;
-            uiCallbacks.onContextUpdated?.(ctx.summaryText);
           }
         } catch {
           // use cached snapshot if refresh fails
@@ -1826,24 +1908,40 @@ export const kaelStore = {
         const isLimitError =
           error?.code === 'KAEL_LIMIT_REACHED' ||
           /reached your monthly (?:kael )?message limit/i.test(rawMsg);
+        const isAuthConfigError =
+          error?.code === 'GEMINI_API_KEY_MISSING' ||
+          error?.code === 'GEMINI_API_KEY_INVALID' ||
+          error?.code === 'GEMINI_PERMISSION_DENIED' ||
+          /gemini.*api key|settings\s*>\s*secrets/i.test(rawMsg);
+        const isPlanError =
+          error?.code === 'SUBSCRIPTION_REQUIRED' ||
+          error?.code === 'FEATURE_REQUIRES_PLAN';
         const isTimeoutError =
           !isLimitError &&
+          !isAuthConfigError &&
           (error?.code === 'AI_TIMEOUT' ||
             error?.name === 'AbortError' ||
             /\b504\b|timed out|timeout|\babort/i.test(rawMsg));
         const isHighDemandError =
           !isLimitError &&
+          !isAuthConfigError &&
           !isTimeoutError &&
           (error?.code === 'AI_HIGH_DEMAND' ||
             /\b503\b|high demand|overloaded/i.test(rawMsg));
 
         const errorMessageText = isLimitError
           ? 'You have reached your monthly message limit for Coach Kael. Upgrade your plan to continue chatting with advanced guidance.'
-          : isTimeoutError
-            ? 'Coach Kael took longer than expected to respond. Please tap Retry to try again.'
-            : isHighDemandError
-              ? 'Coach Kael is temporarily experiencing high demand from our AI service. Please wait a moment and tap Retry.'
-              : 'Sorry — I had trouble generating that response. Please tap Retry to try again.';
+          : isAuthConfigError || isPlanError
+            ? rawMsg || 'AI service is unavailable due to a configuration or plan requirement.'
+            : isTimeoutError
+              ? 'Coach Kael took longer than expected to respond. Please tap Retry to try again.'
+              : isHighDemandError
+                ? 'Coach Kael is temporarily experiencing high demand from our AI service. Please wait a moment and tap Retry.'
+                : rawMsg &&
+                    !/^kael returned an empty response\.?$/i.test(rawMsg.trim()) &&
+                    rawMsg.length <= 220
+                  ? `${rawMsg} Please tap Retry to try again.`
+                  : 'Sorry — I had trouble generating that response. Please tap Retry to try again.';
 
         this.failAssistantMessage(
           temporaryId,
@@ -1856,11 +1954,13 @@ export const kaelStore = {
           toast.error('Kael could not complete that reply', {
             description: isLimitError
               ? 'Monthly message limit reached.'
-              : isTimeoutError
-                ? 'That request timed out — open Kael to retry.'
-                : isHighDemandError
-                  ? 'AI service is temporarily busy — open Kael to retry.'
-                  : 'Open Kael to retry your question.',
+              : isAuthConfigError
+                ? rawMsg
+                : isTimeoutError
+                  ? 'That request timed out — open Kael to retry.'
+                  : isHighDemandError
+                    ? 'AI service is temporarily busy — open Kael to retry.'
+                    : 'Open Kael to retry your question.',
           });
         }
 
