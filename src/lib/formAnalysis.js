@@ -779,7 +779,7 @@ export function prioritizeKeyframeIndices(
   samples,
   category = 'dynamic',
   windowDuration = 10,
-  targetCount = 16
+  targetCount = 20
 ) {
   if (!Array.isArray(samples) || samples.length <= targetCount) {
     return (samples || []).map((s, idx) => ({
@@ -811,8 +811,8 @@ export function prioritizeKeyframeIndices(
   const keyframeMap = new Map(); // index -> { priority, phase }
 
   // 1. Always preserve start and end boundaries
-  keyframeMap.set(0, { priority: 98, phase: 'Window Start / Initial Setup' });
-  keyframeMap.set(n - 1, { priority: 98, phase: 'Window End / Final State' });
+  keyframeMap.set(0, { priority: 99, phase: 'Window Start / Initial Setup' });
+  keyframeMap.set(n - 1, { priority: 99, phase: 'Window End / Final State' });
 
   if (category === 'hold') {
     const stabilityCeiling = Math.min(0.055, Math.max(0.015, avgEnergy * 1.15));
@@ -827,27 +827,41 @@ export function prioritizeKeyframeIndices(
       const entryIdx = holdIndices[0];
       const exitIdx = holdIndices[holdIndices.length - 1];
       if (!keyframeMap.has(entryIdx)) {
-        keyframeMap.set(entryIdx, { priority: 96, phase: 'Hold Entry / Stabilization' });
+        keyframeMap.set(entryIdx, { priority: 98, phase: 'Hold Entry / Stabilization' });
       }
       if (!keyframeMap.has(exitIdx)) {
-        keyframeMap.set(exitIdx, { priority: 96, phase: 'Hold Exit / Transition' });
+        keyframeMap.set(exitIdx, { priority: 98, phase: 'Hold Exit / Transition' });
       }
     }
 
-    // Even coverage across the entire hold window to spot sag, drift, or breaks
-    const slots = Math.max(4, targetCount - keyframeMap.size);
+    // Even coverage across the entire hold window (early, mid, late) to spot sag, drift, or breakdown
+    const slots = Math.max(6, targetCount - keyframeMap.size);
     for (let s = 1; s <= slots; s++) {
       const idx = Math.round((s / (slots + 1)) * (n - 1));
       if (!keyframeMap.has(idx)) {
         keyframeMap.set(idx, {
-          priority: 85,
+          priority: 97,
           phase: `Hold Alignment Check (${samples[idx].timestamp.toFixed(1)}s)`,
         });
       }
     }
   } else {
+    // Preserve balanced chronological anchors (early, mid, late set) at priority 97 so
+    // early excursion peaks can never prune away late-set fatigue breakdown frames.
+    const anchorCount = Math.max(5, Math.floor(targetCount * 0.40));
+    for (let s = 1; s <= anchorCount; s++) {
+      const idx = Math.round((s / (anchorCount + 1)) * (n - 1));
+      if (!keyframeMap.has(idx)) {
+        keyframeMap.set(idx, {
+          priority: 97,
+          phase: 'Chronological Set Coverage',
+        });
+      }
+    }
+
     // Dynamic: detect peaks/troughs WITHOUT pre-labeling biased rep numbers
     for (let i = 1; i < n - 1; i++) {
+      if (keyframeMap.has(i)) continue;
       const isLocalMax = smoothedY[i] > smoothedY[i - 1] && smoothedY[i] >= smoothedY[i + 1];
       const isLocalMin = smoothedY[i] < smoothedY[i - 1] && smoothedY[i] <= smoothedY[i + 1];
       const significantDeviation = Math.abs(smoothedY[i] - avgY) > stdY * 0.25 || smoothedEnergy[i] > avgEnergy * 0.45;
@@ -874,18 +888,6 @@ export function prioritizeKeyframeIndices(
         keyframeMap.set(i, {
           priority: 88,
           phase: 'Phase Reversal / Transition',
-        });
-      }
-    }
-
-    // Ensure regular temporal coverage so no part of the set (early, mid, or late fatigue) goes uninspected
-    const anchorCount = Math.max(4, Math.floor(targetCount * 0.45));
-    for (let s = 1; s <= anchorCount; s++) {
-      const idx = Math.round((s / (anchorCount + 1)) * (n - 1));
-      if (!keyframeMap.has(idx)) {
-        keyframeMap.set(idx, {
-          priority: 80,
-          phase: 'Chronological Set Coverage',
         });
       }
     }
@@ -979,100 +981,105 @@ export function buildFormAnalysisPrompt(
     .join('\n');
 
   return `
-You are WASHEK's expert exercise biomechanics and movement-analysis engine.
-Analyze ONLY what is genuinely visible in the supplied chronological still frames.
+You are WASHEK's impartial exercise biomechanics and technique evaluator.
+Your priority is technical accuracy and unvarnished honesty — NEVER encouragement, ego protection, or sugarcoating.
+Analyze ONLY what is genuinely observable across ALL supplied chronological still frames from beginning to end.
 
-ATHLETE CONTEXT (evaluate observable technique ONLY — never bias score by appearance, body size, muscularity, gender, weight load, equipment aesthetics, or beginner/advanced status):
-- Name: ${firstName} (training context: ${typeLabel})
-${injuries ? `- Reported injury/limitation notes: ${injuries}` : ''}
+ZERO-SUGARCOATING & BIAS MANDATE:
+- Never inflate scores to spare feelings, never manufacture praise, and never award free points for effort, heavy weight, high rep volume, or long hold duration with sloppy form.
+- Do NOT judge by appearance, muscularity, gender, body size, perceived experience, equipment aesthetics, or beginner/advanced assumptions.
+- Evaluate the entire set/hold rather than one favorable or one bad frame. Track technique deterioration under fatigue from rep 1 to the final rep (or early -> mid -> late hold).
+- Never exaggerate or invent mistakes that the footage does not establish, and apply proportional penalties.
+- Athlete reference: ${firstName} (${typeLabel})${injuries ? ` | Reported injury/limitation notes: ${injuries}` : ''}
 
 TARGET EXERCISE & VARIATION CHECK:
 - User-selected exercise: ${exercise}
 - Expected category: ${isHold ? 'Static isometric hold' : 'Dynamic rep-based movement'}
 - Biomechanical family: ${bio.family}
 - Specific standards to apply: ${bio.criteria}
-- Variation rule: Identify the actual exercise variation visible and apply THAT variation's standards (never impose requirements from one variation onto another).
+- Variation rule: Identify the exact visible variation and apply THAT variation's biomechanical standards (never invent rules from a different variation).
 
 ${trimInfo}
-${kinematicInfo ? `\nAUXILIARY PIXEL-MOTION TELEMETRY (use strictly as a cross-check, NEVER override what your eyes observe in the frames):\n${kinematicInfo}` : ''}
+${kinematicInfo ? `\nAUXILIARY PIXEL-MOTION TELEMETRY (cross-check only — NEVER override what your eyes observe in the frames):\n${kinematicInfo}` : ''}
 
 ============================================================
 1. VISIBILITY, ASSESSABILITY & UNCERTAINTY
 ============================================================
-Evaluate camera angle, framing, lighting, and obstruction:
 - Set "assessability" to "full", "partial", or "insufficient".
-- Set "camera_angle_ok": true when key joints/body line are reasonably evaluable, or false when angle/occlusion/cutoff blocks key mechanics.
-- CRITICAL HONESTY RULE: Do NOT penalize aspects that cannot be evaluated from the available angle/quality, and do NOT invent errors, reps, or hold seconds when footage is insufficient. Acknowledge any limitations in "camera_angle_note" and "uncertainty_note".
+- Set "camera_angle_ok": true when key joints/body line are reliably evaluable, or false when angle/occlusion/cutoff blocks key mechanics.
+- HONESTY RULE: Distinguish clearly between (a) correctly demonstrated technique, (b) incorrectly demonstrated technique, and (c) technique that cannot be evaluated due to camera limits. Do NOT penalize obscured/unobservable features, do NOT award full marks for unverified features, and do NOT invent errors, reps, or hold seconds. Document limits in "camera_angle_note" and "uncertainty_note".
 
 ============================================================
-2. REPETITION COUNTING vs TIMED HOLD MEASUREMENT
+2. INDIVIDUAL REP / HOLD-PHASE AUDIT & COUNTING
 ============================================================
 ${isHold ? `STATIC ISOMETRIC HOLD RULES (THIS IS A HOLD — DO NOT COUNT REPS):
 - Set "rep_count": null and "rep_breakdown": [].
+- Evaluate "hold_phase_quality": { "early": <1-100>, "mid": <1-100>, "late": <1-100> } separately before scoring.
+- NO FREE POINTS FOR ENDURANCE: A 2-minute hold with sagging hips, piked posture, bent elbows, or shifting loses substantial form points regardless of how long it lasts; a crisp short hold is scored on actual alignment, stability, and control.
 - Distinguish THREE durations within the analyzed window:
   1) window_duration_s: total analyzed window duration
   2) attempt_duration_s: total time the athlete spent attempting/entering/holding
-  3) confirmed_hold_seconds (and hold_time_seconds): ONLY confirmed time actively maintaining the required exercise position.
-- Start timing when the required position is established. Stop counting when the athlete exits the position, breaks down substantially beyond exercise tolerance, stops, footage ends, or position becomes unassessable.
-- Minor natural breathing/micro-wobbles do NOT terminate a hold, but dropping hips/knees/feet or major alignment collapse DOES.
-- NEVER substitute total video duration for confirmed hold time. If no confirmed valid hold is visible, set confirmed_hold_seconds and hold_time_seconds to 0 and explain why.` : `DYNAMIC REPETITION COUNTING RULES (STRICT CYCLE DETECTION):
-- Set "hold_time_seconds": null and "confirmed_hold_seconds": null.
-- Movement cycle requirement for this exercise: ${bio.cycleRule}
-- Count a repetition ONLY AFTER confirming the full required cycle: starting position -> initiation -> movement turnaround -> return/completion endpoint.
-- DO NOT count:
-  * Partial/incomplete reps that reverse early or fail to complete the cycle
-  * Double-counting one repetition
-  * Setup adjustments, bracing shifts, shaking, trembling, or involuntary motion
-  * Movements from another person in the background or non-exercise walking/setup
-- Record each candidate cycle in "rep_breakdown" with:
+  3) confirmed_hold_seconds (and hold_time_seconds): ONLY confirmed time actively maintaining valid exercise alignment.
+- Start timing when position is established; stop when athlete exits, breaks down beyond exercise tolerance, stops, footage ends, or position becomes unassessable.
+- Minor natural breathing/micro-wobbles do NOT terminate a hold, but hip sag/drop, knee/foot touchdown, or major alignment collapse DOES.
+- NEVER substitute total video duration for confirmed hold time. Set to 0 if no valid hold occurred.` : `DYNAMIC REPETITION & REP-BY-REP EVALUATION RULES:
+- Set "hold_time_seconds": null, "confirmed_hold_seconds": null, "hold_phase_quality": null.
+- Movement cycle requirement: ${bio.cycleRule}
+- Evaluate EVERY identifiable repetition individually (setup, initiation, ROM, alignment, stability/control, eccentric, concentric, completion, fatigue breakdown) inside "rep_breakdown":
   * "rep": number
   * "start_time_s": number
   * "inflection_time_s": number
   * "completion_time_s": number
   * "completed": boolean (true ONLY if full cycle completed)
-  * "is_partial": boolean (true if cut short / incomplete ROM cycle)
+  * "is_partial": boolean (true if cut short / incomplete ROM)
   * "confidence": "high" | "moderate" | "low"
-- Confidence gate:
-  * "high" + completed=true + !is_partial -> COUNT
-  * "moderate" + completed=true + !is_partial -> COUNT carefully
-  * "low" -> DO NOT COUNT as a confirmed rep
-- Set "rep_count" strictly to the confirmed completed repetition count (0 if none completed — never invent a rep).`}
+  * "form_quality": "virtually_flawless" | "exceptional" | "excellent" | "very_good" | "good" | "above_average" | "average" | "below_average" | "poor" | "very_poor" | "critical"
+  * "rep_score": integer 1-100 for THIS repetition alone
+  * "notes": specific observation for THIS repetition (e.g., depth loss or knee cave under fatigue)
+- Count a repetition ONLY AFTER confirming the full cycle (start -> turnaround -> completion endpoint) with "high" or "moderate" confidence and !is_partial.
+- EXCLUDE partial/incomplete reps, movement reversals that fail to complete, setup shifts, shaking, duplicates, bystanders, and non-exercise motion. Set "rep_count": 0 if none completed.
+- NO FREE POINTS FOR VOLUME: Completing 10 sloppy reps still earns a poor form score — rep count and form score are completely separate measurements.`}
 
 ============================================================
-3. WEIGHTED 1–100 SCORING MODEL (NO ARTIFICIAL FLOORS OR CEILINGS)
+3. STRICT WEIGHTED 1–100 SCORING (ZERO FLOOR, ZERO ARTIFICIAL CEILING)
 ============================================================
-Score each assessable category from 1 to 100 (or null if unassessable due to angle/occlusion):
+Score each assessable category honestly from 1 to 100 (or null if unassessable due to camera angle/occlusion). Categories do NOT start at 100 by default — earn high scores through clear technical precision:
 ${weightSummary}
 
-CALIBRATION SCALE (use the ENTIRE 1–100 range objectively):
-- 95–100: Exceptional technique. Extremely consistent execution with virtually no meaningful technical errors (100 is earned when execution is clean with no meaningful errors; "issues": []).
-- 90–94: Excellent technique. Very strong execution with only minor imperfections.
-- 80–89: Good technique. Correct overall execution with noticeable minor imperfections.
-- 70–79: Above-average technique. Generally correct execution with several imperfections.
-- 60–69: Average technique. Recognizable and mostly functional, but meaningful technical issues are present.
-- 50–59: Below-average technique. Multiple noticeable errors compromising execution.
-- 40–49: Poor technique. Significant technical problems throughout the movement.
-- 25–39: Very poor technique. Major execution errors, poor control, or large mechanical deviations.
-- 10–24: Extremely poor technique. Severe technical deficiencies.
-- 1–9: Critically poor execution. Almost no adherence to required movement mechanics.
+SCORE INTERPRETATIONS (no minimum floor — scores under 80, 70, 60, 50, 30, 10 MUST be used when warranted):
+- 98–100: Virtually flawless execution (extremely rare; virtually no observable deficiencies, "issues": []).
+- 95–97: Exceptional technique with negligible imperfections.
+- 90–94: Excellent technique with very few meaningful deficiencies (must be genuinely earned).
+- 85–89: Very good technique with some identifiable imperfections.
+- 80–84: Good technique with noticeable room for improvement (does NOT mean excellent).
+- 75–79: Above-average technique with multiple imperfections.
+- 70–74: Moderately good technique with clear deficiencies (functional, not terrible).
+- 60–69: Average technique with meaningful problems.
+- 50–59: Below-average technique with multiple significant errors.
+- 40–49: Poor technique with substantial technical deficiencies.
+- 25–39: Very poor technique with major execution problems.
+- 10–24: Extremely poor technique.
+- 1–9: Critically poor execution with almost no adherence to intended mechanics (1 is reachable).
 
-SCORING DISCIPLINE:
-1. Evaluate ALL frames chronologically — notice early-vs-late rep fatigue breakdown OR improvement across the set. Never judge solely from one best or one worst frame.
-2. Never cap scores artificially (e.g. at 85/90), never inflate bad form to be nice, and never cluster scores toward the middle.
-3. Apply penalties proportionally to severity and frequency across reps/hold, and NEVER deduct twice for the exact same underlying mistake across different categories.
-4. Ensure written "issues", "overall_assessment", and "category_scores" logically agree with "score".
+PENALTY & CONSISTENCY RULES:
+- Apply larger deductions for severe errors, repeated errors, fundamental mechanical flaws, major ROM loss, or safety breakdowns (without inventing safety violations or flagging normal anatomical variation).
+- Apply smaller deductions for isolated minor deviations; NEVER double-count the same mistake across multiple categories.
+- Account for the FULL set: neither ignore late-set breakdown nor let 1 bad rep override 9 strong reps (weight severity, frequency, and distribution honestly).
 
 ============================================================
-4. ISSUES, PRIORITY FOCUS & FEEDBACK CONSISTENCY
+4. DIRECT, HONEST FEEDBACK (NO FAKE PRAISE)
 ============================================================
-- Only list "issues" that are genuinely visible and supported by the frames (return "issues": [] if no meaningful flaws exist).
-- Distinguish severity accurately: "minor" | "moderate" | "major" | "critical".
-- In "overall_assessment" (3–5 sentences), directly match the numerical score, note temporal progression across early vs late reps/hold if visible, and give concrete exercise-specific cues.
+- Only list "issues" supported by the frames ("issues": [] only when virtually no meaningful deficiencies exist).
+- Severity levels: "minor" | "moderate" | "major" | "critical".
+- In "overall_assessment" (3–5 direct, educational sentences): criticize execution cleanly (never insult the person), state bluntly when form is poor/average and why, specify early-vs-late rep/hold changes if visible, and avoid empty motivational padding.
 
-INTERNAL CHECKLIST BEFORE RESPONDING:
-Verify exercise identity, variation mechanics, early-to-late consistency, non-duplication of penalties, confirmed completed reps (excluding partials/duplicates/non-exercise motion), confirmed valid hold time (excluding video-length substitution), score-to-feedback match, and honest uncertainty handling.
+FINAL INTERNAL AUDIT BEFORE OUTPUTTING:
+1. Full Video: Did I inspect start to finish, all identifiable reps/phases, and fatigue deterioration?
+2. Technique: Right variation, biomechanical criteria, minor vs major distinction, no double-counting?
+3. Scoring: Earned score across 1–100 (not inflated by absence of catastrophe, rep count, effort, or hold length; consistent with category_scores, rep_breakdown, and written issues)?
+4. Counting: Only confirmed complete cycles counted; partials/duplicates excluded; hold time not equal to video length?
 
-RETURN VALID RAW JSON ONLY matching this exact schema (no markdown fences):
+RETURN VALID RAW JSON ONLY (no markdown fences; replace EVERY placeholder value below with your actual measured assessment):
 {
   "identified_exercise": "${exercise}",
   "exercise_variation": "string",
@@ -1082,17 +1089,18 @@ RETURN VALID RAW JSON ONLY matching this exact schema (no markdown fences):
   "camera_angle_note": "string",
   "uncertainty_note": "",
   "category_scores": {
-    "mechanics_technique": 88,
-    "rom_completion": 86,
-    "alignment_positioning": 90,
-    "stability_control": 85,
-    "tempo_execution": 88,
-    "set_consistency": 87
+    "mechanics_technique": 68,
+    "rom_completion": 62,
+    "alignment_positioning": 65,
+    "stability_control": 64,
+    "tempo_execution": 66,
+    "set_consistency": 61
   },
-  "score": 88,
+  "score": 65,
   "rep_count": ${isHold ? 'null' : '0'},
   "rep_confidence": "${isHold ? 'low' : 'high'}",
   "rep_breakdown": [],
+  "hold_phase_quality": ${isHold ? '{ "early": 68, "mid": 64, "late": 60 }' : 'null'},
   "hold_time_seconds": ${isHold ? '0' : 'null'},
   "confirmed_hold_seconds": ${isHold ? '0' : 'null'},
   "attempt_duration_s": ${isHold ? '0' : 'null'},
@@ -1106,8 +1114,8 @@ RETURN VALID RAW JSON ONLY matching this exact schema (no markdown fences):
     {
       "area": "string",
       "problem": "string",
-      "severity": "minor",
-      "frequency": "some reps",
+      "severity": "moderate",
+      "frequency": "most reps",
       "fix": "string",
       "corrective_exercises": ["string"]
     }
@@ -1440,48 +1448,208 @@ export function calibrateFormAnalysisResult(
   const weights = getExerciseScoringWeights(identifiedExercise, isHold ? 'hold' : category);
   const weightedScore = computeWeightedCategoryScore(source.category_scores, weights);
 
+  const isRepeatedIssue = (iss) =>
+    /\b(all|most|every|throughout|consistent|repeated|multiple|frequent|late|several)\b/i.test(
+      `${iss?.frequency || ''} ${iss?.problem || ''}`
+    );
+
+  const isNegligibleIssue = (iss) =>
+    !isRepeatedIssue(iss) &&
+    /\b(slight|minimal|negligible|brief|occasional|tiny|final rep|last rep|1 rep|single)\b/i.test(
+      `${iss?.frequency || ''} ${iss?.problem || ''}`
+    );
+
+  const QUALITY_LABEL_SCORES = {
+    virtually_flawless: 99,
+    exceptional: 96,
+    outstanding: 96,
+    excellent: 92,
+    very_good: 87,
+    good: 82,
+    above_average: 77,
+    moderately_good: 72,
+    average: 65,
+    below_average: 55,
+    poor: 44,
+    very_poor: 32,
+    extremely_poor: 17,
+    critically_poor: 5,
+    critical: 5,
+  };
+
+  function auditPerRepAndHoldBreakdown() {
+    if (isHold) {
+      const hpq = source.hold_phase_quality;
+      if (hpq && typeof hpq === 'object') {
+        const vals = ['early', 'mid', 'late']
+          .map((k) => Number(hpq[k]))
+          .filter((v) => Number.isFinite(v) && v >= 1 && v <= 100);
+        if (vals.length > 0) {
+          const mean = vals.reduce((a, b) => a + b, 0) / vals.length;
+          const lateCollapse = vals.length >= 2 && vals[vals.length - 1] < 50;
+          return {
+            auditScore: mean,
+            partialRatio: 0,
+            partialOrFailedCount: 0,
+            totalRealAttempts: 0,
+            lateCollapse,
+          };
+        }
+      }
+      return { auditScore: null, partialRatio: 0, partialOrFailedCount: 0, totalRealAttempts: 0, lateCollapse: false };
+    }
+
+    const breakdown = Array.isArray(source.rep_breakdown) ? source.rep_breakdown : [];
+    const realAttempts = breakdown.filter(
+      (item) =>
+        item &&
+        typeof item === 'object' &&
+        item.is_adjustment !== true &&
+        item.is_non_exercise !== true &&
+        item.is_bystander !== true
+    );
+    if (realAttempts.length === 0) {
+      return { auditScore: null, partialRatio: 0, partialOrFailedCount: 0, totalRealAttempts: 0, lateCollapse: false };
+    }
+
+    const partialOrFailedCount = realAttempts.filter(
+      (item) => item.is_partial === true || item.completed === false
+    ).length;
+    const partialRatio = partialOrFailedCount / realAttempts.length;
+
+    const repScores = [];
+    for (const item of realAttempts) {
+      const numScore = Number(item.rep_score);
+      if (Number.isFinite(numScore) && numScore >= 1 && numScore <= 100) {
+        repScores.push(Math.round(numScore));
+        continue;
+      }
+      const qKey = String(item.form_quality || '')
+        .toLowerCase()
+        .trim()
+        .replace(/[\s-]+/g, '_');
+      if (QUALITY_LABEL_SCORES[qKey]) {
+        repScores.push(QUALITY_LABEL_SCORES[qKey]);
+      }
+    }
+
+    let auditScore = null;
+    let lateCollapse = false;
+    if (repScores.length > 0) {
+      auditScore = repScores.reduce((a, b) => a + b, 0) / repScores.length;
+      if (repScores.length >= 4) {
+        const half = Math.floor(repScores.length / 2);
+        const earlyMean = repScores.slice(0, half).reduce((a, b) => a + b, 0) / half;
+        const lateMean = repScores.slice(half).reduce((a, b) => a + b, 0) / (repScores.length - half);
+        if (earlyMean - lateMean >= 18 && lateMean < 55) {
+          lateCollapse = true;
+        }
+      }
+    }
+
+    return {
+      auditScore,
+      partialRatio,
+      partialOrFailedCount,
+      totalRealAttempts: realAttempts.length,
+      lateCollapse,
+    };
+  }
+
+  const breakdownAudit = auditPerRepAndHoldBreakdown();
+
   let finalScore;
   if (weightedScore !== null && modelScore !== null) {
-    finalScore = Math.round(weightedScore * 0.70 + modelScore * 0.30);
+    finalScore = Math.round(weightedScore * 0.72 + modelScore * 0.28);
   } else if (weightedScore !== null) {
     finalScore = Math.round(weightedScore);
   } else if (modelScore !== null) {
     finalScore = modelScore;
+  } else if (breakdownAudit.auditScore !== null) {
+    finalScore = Math.round(breakdownAudit.auditScore);
   } else if (finalIssues.length === 0) {
-    finalScore = assessability === 'insufficient' ? 75 : 96;
+    finalScore = assessability === 'insufficient' ? 68 : 80;
   } else {
     let deduction = 0;
     for (const iss of finalIssues) {
-      if (iss.severity === 'critical') deduction += 35;
-      else if (iss.severity === 'major') deduction += 18;
-      else if (iss.severity === 'moderate') deduction += 9;
-      else deduction += 4;
+      const freqBoost = isRepeatedIssue(iss) ? 1.35 : 1;
+      if (iss.severity === 'critical') deduction += Math.round(38 * freqBoost);
+      else if (iss.severity === 'major') deduction += Math.round(20 * freqBoost);
+      else if (iss.severity === 'moderate') deduction += Math.round(11 * freqBoost);
+      else deduction += Math.round(5 * freqBoost);
     }
     finalScore = Math.max(1, 100 - deduction);
   }
 
-  // Coherent consistency bounds (NO artificial ceiling below 100 and NO artificial floor above 1):
-  // Ensure written severity profile and numeric score never flatly contradict each other.
-  const criticalCount = finalIssues.filter((i) => i.severity === 'critical').length;
-  const majorCount = finalIssues.filter((i) => i.severity === 'major').length;
-  const moderateCount = finalIssues.filter((i) => i.severity === 'moderate').length;
+  // Reconcile against per-rep / hold-phase audit so mixed good+bad sets cannot hide behind an inflated global score
+  if (breakdownAudit.auditScore !== null && finalScore > breakdownAudit.auditScore + 6) {
+    finalScore = Math.round(finalScore * 0.35 + breakdownAudit.auditScore * 0.65);
+  }
+  if (breakdownAudit.lateCollapse) {
+    const collapseCap = breakdownAudit.auditScore !== null && breakdownAudit.auditScore < 65 ? 69 : 76;
+    finalScore = Math.min(finalScore, collapseCap);
+  }
+  if (breakdownAudit.totalRealAttempts >= 2) {
+    if (breakdownAudit.partialRatio >= 0.50) {
+      finalScore = Math.min(finalScore, 69);
+    } else if (breakdownAudit.partialRatio >= 0.25) {
+      finalScore = Math.min(finalScore, 79);
+    } else if (breakdownAudit.partialOrFailedCount >= 1) {
+      finalScore = Math.min(finalScore, 86);
+    }
+  }
+
+  // Coherent anti-inflation consistency bounds (NO artificial ceiling below 100 and NO artificial floor above 1):
+  // Prevents inflated scores when observable issues indicate Good (80-84), Very Good (85-89), Average (60-69), or Poor (<50) form.
+  const criticalIssues = finalIssues.filter((i) => i.severity === 'critical');
+  const majorIssues = finalIssues.filter((i) => i.severity === 'major');
+  const moderateIssues = finalIssues.filter((i) => i.severity === 'moderate');
+  const minorIssues = finalIssues.filter((i) => i.severity === 'minor');
+  const repeatedMinorCount = minorIssues.filter(isRepeatedIssue).length;
+  const repeatedModerateCount = moderateIssues.filter(isRepeatedIssue).length;
 
   if (finalIssues.length > 0) {
-    if (criticalCount > 0 && finalScore > 59) {
-      finalScore = 59;
-    } else if (majorCount >= 2 && finalScore > 69) {
-      finalScore = 69;
-    } else if (majorCount === 1 && finalScore > 84) {
-      finalScore = 84;
-    } else if (moderateCount >= 1 && majorCount === 0 && criticalCount === 0 && finalScore > 91) {
-      finalScore = 91;
-    } else if (majorCount === 0 && criticalCount === 0 && moderateCount === 0 && finalScore > 94) {
-      // Minor imperfections exist -> 90–94 or 80–89 range per rubric
-      finalScore = 94;
+    if (criticalIssues.length > 0) {
+      finalScore = Math.min(finalScore, 54);
+    } else if (majorIssues.length >= 2) {
+      finalScore = Math.min(finalScore, 64);
+    } else if (majorIssues.length === 1) {
+      const maxWithOneMajor =
+        moderateIssues.length >= 2
+          ? 69
+          : moderateIssues.length >= 1 || minorIssues.length >= 2
+            ? 76
+            : 82;
+      finalScore = Math.min(finalScore, maxWithOneMajor);
+    } else if (moderateIssues.length >= 3) {
+      finalScore = Math.min(finalScore, 74);
+    } else if (moderateIssues.length === 2) {
+      finalScore = Math.min(finalScore, repeatedModerateCount > 0 ? 74 : 79);
+    } else if (moderateIssues.length === 1) {
+      const maxWithOneModerate =
+        repeatedModerateCount > 0 || minorIssues.length >= 2 ? 83 : 87;
+      finalScore = Math.min(finalScore, maxWithOneModerate);
+    } else if (minorIssues.length >= 4) {
+      finalScore = Math.min(finalScore, 79);
+    } else if (minorIssues.length === 3) {
+      finalScore = Math.min(finalScore, 84);
+    } else if (minorIssues.length === 2) {
+      const twoIssueCap =
+        repeatedMinorCount >= 2 ? 84 : repeatedMinorCount === 1 ? 87 : 89;
+      finalScore = Math.min(finalScore, twoIssueCap);
+    } else if (minorIssues.length === 1) {
+      if (repeatedMinorCount > 0) {
+        finalScore = Math.min(finalScore, 89);
+      } else if (isNegligibleIssue(minorIssues[0])) {
+        // Exceptional (95-97) may still have a single negligible imperfection; 98-100 requires zero issues
+        finalScore = Math.min(finalScore, 96);
+      } else {
+        finalScore = Math.min(finalScore, 93);
+      }
     }
-  } else if (assessability === 'insufficient' && finalScore > 85) {
-    // Cannot certify 95–100 mastery when footage is insufficient to inspect key mechanics
-    finalScore = 85;
+  } else if (assessability === 'insufficient' && finalScore > 84) {
+    // Cannot certify 90-100 excellence when footage is insufficient to inspect key mechanics
+    finalScore = 84;
   }
 
   finalScore = Math.max(1, Math.min(100, Math.round(finalScore)));
@@ -1529,29 +1697,47 @@ export function calibrateFormAnalysisResult(
     source.overall_assessment || source.summary || source.critique || ''
   ).trim();
 
-  if (finalScore >= 95 && finalIssues.length === 0) {
+  // Strip hollow contradictory praise openers when the verified score is below average/average (< 70)
+  if (finalScore < 70 && finalAssessment) {
+    finalAssessment = finalAssessment.replace(
+      /^(?:great job|awesome(?: work| job| form)?|amazing(?: form| work)?|fantastic(?: execution| work)?|keep it up|well done|nice job)[!,.:\s]+/i,
+      ''
+    ).trim();
+  }
+
+  if (finalScore >= 98 && finalIssues.length === 0) {
     if (!finalPriorityFocus.length) {
-      finalPriorityFocus.push('Maintain this controlled execution and alignment as load or volume progresses.');
+      finalPriorityFocus.push('Maintain this precision and alignment consistency as load or volume progresses.');
     }
     if (!finalAssessment) {
       finalAssessment =
-        'Exceptional execution across the analyzed window with strong mechanics, full variation-appropriate range of motion, and consistent stability.';
+        'Virtually flawless execution across the analyzed footage with exceptional mechanics, full variation-appropriate range of motion, and consistent control.';
     }
   } else if (!finalAssessment) {
-    if (finalScore >= 90) {
-      finalAssessment = 'Excellent technique with strong overall mechanics and only minor polish cues.';
+    if (finalScore >= 95) {
+      finalAssessment = 'Exceptional technique with high consistency and only negligible imperfections.';
+    } else if (finalScore >= 90) {
+      finalAssessment = 'Excellent technique with strong overall mechanics and very few meaningful deficiencies.';
+    } else if (finalScore >= 85) {
+      finalAssessment = 'Very good technique with sound execution and a few identifiable imperfections to refine.';
     } else if (finalScore >= 80) {
-      finalAssessment = 'Good overall technique with mostly solid execution and a few minor errors to refine.';
+      finalAssessment = 'Good technique with recognizable core mechanics, leaving noticeable room for refinement.';
+    } else if (finalScore >= 75) {
+      finalAssessment = 'Above-average execution with functional mechanics and multiple technical imperfections.';
     } else if (finalScore >= 70) {
-      finalAssessment = 'Above-average execution overall with several noticeable imperfections to address.';
+      finalAssessment = 'Moderately good execution with functional mechanics, though clear technical deficiencies remain.';
     } else if (finalScore >= 60) {
-      finalAssessment = 'Average technique: the movement is recognizable and functional, though meaningful technical flaws are present.';
+      finalAssessment = 'Average technique: recognizable execution with meaningful mechanical problems that need correction.';
+    } else if (finalScore >= 50) {
+      finalAssessment = 'Below-average technique with multiple significant errors compromising movement quality.';
     } else if (finalScore >= 40) {
-      finalAssessment = 'Below-average to poor mechanics with multiple significant errors compromising movement quality.';
+      finalAssessment = 'Poor technique with substantial mechanical deficiencies across the set.';
     } else if (finalScore >= 25) {
-      finalAssessment = 'Very poor technique with major mechanical breakdowns and inadequate control.';
+      finalAssessment = 'Very poor technique with major execution problems and inadequate control.';
+    } else if (finalScore >= 10) {
+      finalAssessment = 'Extremely poor technique with severe mechanical breakdowns throughout the movement.';
     } else {
-      finalAssessment = 'Severe technical deficiencies detected across the movement; rebuild mechanics before adding intensity.';
+      finalAssessment = 'Critically poor execution with almost no adherence to the required movement mechanics.';
     }
   }
 

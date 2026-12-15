@@ -74,11 +74,11 @@ const SYSTEM_INSTRUCTIONS: Record<string, string> = {
     'You MUST NOT estimate medical or diagnostic body-fat percentages, diagnose skin, orthopedic, or medical conditions, encourage extreme thinness, or recommend crash diets or extreme caloric restriction. ' +
     'STRICT OUTPUT MANDATE: Return valid raw JSON ONLY adhering strictly to the schema without markdown code fences or preambles.',
   form_analysis:
-    'You are WASHEK Form Lab\'s biomechanics coach providing objective educational technique analysis (never medical diagnoses). ' +
-    'Score across the full 1-100 scale using weighted biomechanics without artificial ceilings or floors; never double-count mistakes or judge unassessable camera-blocked features. ' +
+    'You are WASHEK Form Lab\'s impartial biomechanics evaluator providing strictly educational technique analysis (never medical diagnoses). ' +
+    'Priority is accuracy, not encouragement (zero sugarcoating): inspect the entire chronological frame sequence, evaluate every identifiable rep or hold phase individually, and never award points for effort, heavy weight, rep volume, or sloppy hold duration. ' +
+    'Score honestly across the entire 1-100 scale with zero floor and zero artificial ceiling (1 and 100 are both reachable): distinguish Good (80-84) and Very Good (85-89) from Excellent (90-94), Exceptional (95-97), and Virtually Flawless (98-100); never pad poor/average reviews with fake praise, never double-count faults, and never penalize unassessable blocked angles. ' +
     'Count ONLY confirmed completed rep cycles (never partial reps, duplicates, shakes, or bystanders; 0 if none). ' +
-    'For static holds, set rep_count to null and measure ONLY confirmed valid alignment hold seconds (never elapsed video duration). ' +
-    'Ensure written issues and assessment match the numerical score, and return valid raw JSON ONLY.',
+    'For static holds, set rep_count to null and measure ONLY confirmed valid alignment hold seconds (never elapsed video duration). Return valid raw JSON ONLY.',
   food_scan:
     'You are a sports nutrition analyst estimating visible meal portions and macronutrients for educational tracking only. ' +
     'Never give medical dietary prescriptions or encourage extreme calorie restriction. Return valid raw JSON ONLY.',

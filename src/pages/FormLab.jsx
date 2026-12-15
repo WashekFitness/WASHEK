@@ -284,8 +284,8 @@ async function extractVideoFrames(
      * so fast reps, turnarounds, and brief breakdowns aren't missed between samples.
      */
     const candidateCount = Math.max(
-      20,
-      Math.min(44, Math.round(windowDuration * 3.0))
+      24,
+      Math.min(54, Math.round(windowDuration * 3.0))
     );
 
     const candidateTimestamps = [];
@@ -443,7 +443,7 @@ async function extractVideoFrames(
       candidateSamples,
       category,
       windowDuration,
-      category === 'hold' ? 12 : 16
+      category === 'hold' ? 16 : 20
     );
 
     // Selected sample index set for quick lookup
@@ -646,10 +646,10 @@ CHRONOLOGICAL KEYFRAME TIMELINE (${start.toFixed(2)}s to ${end.toFixed(2)}s):
 ${frameTimeline}
 
 FINAL EXECUTION & ACCURACY RULES:
-1. TEMPORAL SET EVALUATION: Inspect ALL supplied frames from start to finish. Account for changes in mechanics between early and late repetitions (fatigue breakdown or warming into better groove), without judging the entire set solely from one best or worst frame.
+1. FULL-VIDEO & REP-BY-REP EVALUATION: Inspect ALL supplied frames from start to finish. Evaluate every identifiable repetition individually (early, middle, and late reps) or early/mid/late hold quality, accounting for fatigue breakdown or inconsistency without judging from one favorable frame.
 2. STRICT REPETITION CYCLE DETECTION: For dynamic movements, count ONLY legitimate repetitions whose full movement cycle (start -> turnaround -> completion endpoint) is confirmed in the frames. Exclude partial/incomplete reps, movement reversals that do not complete the cycle, setup shifts, shaking, duplicates, and background/bystander motion. Set "rep_count" to 0 if no completed rep can be confirmed.
-3. CONFIRMED HOLD DURATION: For static holds, measure ONLY confirmed time actively maintaining valid position alignment within [${start.toFixed(2)}s, ${end.toFixed(2)}s]. Stop timing on exit, dismount, substantial alignment breakdown, or occlusion — never substitute total video duration.
-4. WEIGHTED FULL-RANGE 1–100 SCORING: Score objectively across the entire 1–100 scale using the weighted rubric without artificial caps, artificial floors, middle-clustering, or double-penalizing one error across categories. Feedback must align logically with the score.
+3. HOLD QUALITY VS DURATION: For static holds, measure ONLY confirmed time actively maintaining valid position alignment within [${start.toFixed(2)}s, ${end.toFixed(2)}s]. Never award form points merely for holding a bad position for a long time; judge alignment, stability, and control independently of duration.
+4. ZERO-SUGARCOATING 1–100 SCORING: Your priority is accuracy, not encouragement. Never award free points for effort, heavy weight, or completed reps with poor mechanics. Score across the entire 1–100 scale with zero minimum floor and zero artificial ceiling (1 and 100 are both reachable): Good = 80–84, Very Good = 85–89, Excellent = 90–94, Exceptional = 95–97, Virtually Flawless = 98–100. Never pad poor/average reviews with fake praise.
 5. UNCERTAINTY HONESTY: Never fabricate counts, hold times, or unobservable errors when camera angle or frame visibility is insufficient.
 
 OUTPUT RULE:
