@@ -4165,7 +4165,13 @@ async function invokeAI({
       }
       return {
         __ai_error: true,
-        message: errData?.error || 'AI generation failed.',
+        message:
+          errData?.error ||
+          (res.status === 503
+            ? 'Coach Kael is temporarily experiencing high demand from our AI provider. Please wait a moment and try again.'
+            : res.status === 504
+              ? 'Coach Kael took longer than expected to respond. Please tap Retry.'
+              : 'AI generation failed.'),
         code:
           errData?.error_code ||
           (res.status === 503 ? 'AI_HIGH_DEMAND' : res.status === 504 ? 'AI_TIMEOUT' : 'AI_ERROR'),

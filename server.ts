@@ -6772,7 +6772,7 @@ async function resolveGeminiMediaParts(
     )
   );
 
-  const maxMediaItems = type === 'form_analysis' ? 20 : 8;
+  const maxMediaItems = type === 'form_analysis' ? 16 : 8;
   const mediaParts = await Promise.all(
     fileUrls.slice(0, maxMediaItems).map(async (item) => {
       const raw = String(item || '').trim();
@@ -6916,7 +6916,9 @@ app.post('/api/ai-generate', async (req, res) => {
     }
 
     // Authoritatively verify Supabase JWT & user entitlement on server (never trust req.body.plan)
-    const authCtx = await resolveAuthoritativeAiUser(req, { skipSlowEmailStripeSync: type === 'kael' });
+    const authCtx = await resolveAuthoritativeAiUser(req, {
+      skipSlowEmailStripeSync: type === 'kael' || type === 'form_analysis',
+    });
     if (!authCtx.isAuthenticated || !authCtx.userId) {
       return res.status(401).json({
         success: false,
@@ -7149,24 +7151,30 @@ app.post('/api/ai-generate', async (req, res) => {
 
     // Hybrid task-aware model routing:
     // - Vision & 12-week program architecture prioritize gemini-4-hydrogen (ThinkingLevel.LOW) with seamless flash-lite fallback
+    // - Form analysis prioritizes fast multimodal gemini-3.5-flash-lite (ThinkingLevel.LOW) with gemini-4-hydrogen fallback
+    //   to avoid slow 45s+ reasoning timeouts across multi-frame sequences
     // - Fast coaching chat, live adjustments, and lightweight updates prioritize gemini-3.5-flash-lite (ThinkingLevel.MINIMAL)
     const VISION_OR_DESIGN_TYPES = new Set([
       'food_scan',
       'food_barcode',
-      'form_analysis',
       'progress_photo',
       'microcycle',
       'structure',
     ]);
+    const isFormAnalysis = type === 'form_analysis';
     const preferHydrogen = VISION_OR_DESIGN_TYPES.has(String(type || ''));
     const hydrogenAvailable = Date.now() >= hydrogenDailyExhaustedUntil;
-    const activeModels = preferHydrogen
+    const activeModels = isFormAnalysis
       ? (hydrogenAvailable
-          ? ['gemini-4-hydrogen', 'gemini-3.5-flash-lite']
-          : ['gemini-3.5-flash-lite'])
-      : (hydrogenAvailable
           ? ['gemini-3.5-flash-lite', 'gemini-4-hydrogen']
-          : ['gemini-3.5-flash-lite']);
+          : ['gemini-3.5-flash-lite'])
+      : preferHydrogen
+        ? (hydrogenAvailable
+            ? ['gemini-4-hydrogen', 'gemini-3.5-flash-lite']
+            : ['gemini-3.5-flash-lite'])
+        : (hydrogenAvailable
+            ? ['gemini-3.5-flash-lite', 'gemini-4-hydrogen']
+            : ['gemini-3.5-flash-lite']);
 
     // Do not set tight maxOutputTokens on thinking models (thinking tokens share the maxOutputTokens budget
     // and low limits like 1024 truncate structured JSON responses on multi-item food scans).
@@ -7267,11 +7275,11 @@ app.post('/api/ai-generate', async (req, res) => {
         delete callConfig.topP;
         delete callConfig.topK;
         callConfig.thinkingConfig = {
-          thinkingLevel: type === 'form_analysis' ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
+          thinkingLevel: ThinkingLevel.LOW,
         };
       } else if (currentModel.includes('gemini-3')) {
         callConfig.thinkingConfig = {
-          thinkingLevel: type === 'form_analysis' ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL,
+          thinkingLevel: isFormAnalysis ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL,
         };
       }
 
@@ -7304,21 +7312,31 @@ app.post('/api/ai-generate', async (req, res) => {
       }
     };
 
-    const primaryTimeoutMs =
-      type === 'form_analysis'
-        ? 45000
-        : type === 'microcycle' || type === 'structure'
-          ? 40000
-          : ['weekly_update', 'food_scan', 'food_barcode', 'progress_photo'].includes(type)
-            ? 35000
-            : 28000;
+    const overallDeadlineAt = isFormAnalysis ? Date.now() + 48000 : Number.POSITIVE_INFINITY;
+    const primaryTimeoutMs = isFormAnalysis
+      ? 22000
+      : type === 'microcycle' || type === 'structure'
+        ? 40000
+        : ['weekly_update', 'food_scan', 'food_barcode', 'progress_photo'].includes(type)
+          ? 35000
+          : 28000;
 
     let sawTransient = false;
     let dropSchemaOnNextAttempt = false;
     for (let idx = 0; idx < activeModels.length; idx++) {
       if (clientDisconnected) break;
+      const remainingMs = overallDeadlineAt - Date.now();
+      if (isFormAnalysis && remainingMs < 6000) break;
       const currentModel = activeModels[idx];
-      const timeoutMs = idx === 0 ? primaryTimeoutMs : Math.min(primaryTimeoutMs, 28000);
+      const rawTimeoutMs =
+        idx === 0
+          ? primaryTimeoutMs
+          : isFormAnalysis
+            ? 18000
+            : Math.min(primaryTimeoutMs, 28000);
+      const timeoutMs = isFormAnalysis
+        ? Math.max(5000, Math.min(rawTimeoutMs, remainingMs - 500))
+        : rawTimeoutMs;
       try {
         const candidateRes = await runModelOnce(currentModel, timeoutMs, {
           dropResponseSchema: dropSchemaOnNextAttempt && Boolean(config.responseSchema),
@@ -7364,19 +7382,33 @@ app.post('/api/ai-generate', async (req, res) => {
     // Alternating staggered retries across active models if transient 503/timeout/abort errors occur;
     // when responseSchema constrained decoding is slow/congested, drop responseSchema while keeping JSON MIME
     if (!response && sawTransient && !clientDisconnected) {
-      const retryDelays = [400, 1000];
+      const retryDelays = isFormAnalysis ? [1200, 2200, 3200] : [400, 1000];
       for (const [retryIdx, baseDelay] of retryDelays.entries()) {
         if (clientDisconnected) break;
-        const jitter = Math.floor(Math.random() * 200);
-        await new Promise((r) => setTimeout(r, baseDelay + jitter));
+        const jitter = Math.floor(Math.random() * 250);
+        const waitMs = baseDelay + jitter;
+        if (isFormAnalysis && Date.now() + waitMs + 6000 > overallDeadlineAt) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, waitMs));
         if (clientDisconnected) break;
+        const remainingMs = overallDeadlineAt - Date.now();
+        if (isFormAnalysis && remainingMs < 6000) break;
         const retryHydrogenOk = Date.now() >= hydrogenDailyExhaustedUntil;
-        const retryPool = retryHydrogenOk
-          ? (preferHydrogen ? ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'] : ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'])
-          : ['gemini-3.5-flash-lite'];
-        const retryModel = retryPool[retryIdx % retryPool.length];
+        const retryPool = isFormAnalysis
+          ? ['gemini-3.5-flash-lite', ...(retryHydrogenOk ? ['gemini-4-hydrogen'] : [])]
+          : retryHydrogenOk
+            ? (preferHydrogen ? ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'] : ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'])
+            : ['gemini-3.5-flash-lite'];
+        // For form_analysis 503 spikes, prefer fast gemini-3.5-flash-lite on most retries
+        const retryModel = isFormAnalysis
+          ? (retryIdx === 1 && retryHydrogenOk ? 'gemini-4-hydrogen' : 'gemini-3.5-flash-lite')
+          : retryPool[retryIdx % retryPool.length];
+        const retryTimeoutMs = isFormAnalysis
+          ? Math.max(5000, Math.min(20000, remainingMs - 500))
+          : Math.max(primaryTimeoutMs, 28000);
         try {
-          const retryRes = await runModelOnce(retryModel, Math.max(primaryTimeoutMs, 28000), {
+          const retryRes = await runModelOnce(retryModel, retryTimeoutMs, {
             dropResponseSchema: Boolean(config.responseSchema),
           });
           if (!(retryRes?.text || '').trim()) {
@@ -7492,10 +7524,10 @@ app.post('/api/ai-generate', async (req, res) => {
     if (isJsonExpected) {
       result = extractJsonFromAiOutput(outputText);
 
-      // If a food scan / barcode output was malformed or truncated on the primary model,
+      // If a food scan / barcode / form_analysis output was malformed or truncated on the primary model,
       // automatically retry once on the fast fallback model before returning.
       if (
-        (type === 'food_scan' || type === 'food_barcode') &&
+        (type === 'food_scan' || type === 'food_barcode' || type === 'form_analysis') &&
         (!result || typeof result !== 'object')
       ) {
         console.warn('[Gemini API] Unparseable structured JSON from model, retrying once:', {
@@ -7504,11 +7536,11 @@ app.post('/api/ai-generate', async (req, res) => {
           snippet: outputText.slice(0, 300),
         });
         const recoveryModel =
-          successfulModel === 'gemini-4-hydrogen'
-            ? 'gemini-3.5-flash-lite'
-            : 'gemini-4-hydrogen';
+          successfulModel === 'gemini-3.5-flash-lite'
+            ? (Date.now() >= hydrogenDailyExhaustedUntil ? 'gemini-4-hydrogen' : 'gemini-3.5-flash-lite')
+            : 'gemini-3.5-flash-lite';
         try {
-          const retryResp = await runModelOnce(recoveryModel, 20000);
+          const retryResp = await runModelOnce(recoveryModel, 18000);
           const retryText = (retryResp?.text || '').trim();
           const retryParsed = retryText ? extractJsonFromAiOutput(retryText) : null;
           if (retryParsed && typeof retryParsed === 'object') {
@@ -7516,7 +7548,7 @@ app.post('/api/ai-generate', async (req, res) => {
             successfulModel = recoveryModel;
           }
         } catch (recoveryErr: any) {
-          console.warn('[Gemini API] Food JSON recovery retry note:', recoveryErr?.message || recoveryErr);
+          console.warn('[Gemini API] JSON recovery retry note:', recoveryErr?.message || recoveryErr);
         }
 
         if (!result || typeof result !== 'object') {
@@ -7525,7 +7557,9 @@ app.post('/api/ai-generate', async (req, res) => {
             error:
               type === 'food_barcode'
                 ? 'Kael returned an unreadable label analysis. Try a clearer photo of the Nutrition Facts panel.'
-                : 'Kael returned an unreadable food analysis. Please try another photo.',
+                : type === 'form_analysis'
+                  ? 'Kael returned an unreadable form analysis. Please tap Retry.'
+                  : 'Kael returned an unreadable food analysis. Please try another photo.',
             error_code: 'UNREADABLE_AI_RESPONSE',
             retryable: true,
             provider: 'Google Gemini',

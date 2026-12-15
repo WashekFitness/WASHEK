@@ -67,6 +67,10 @@ import {
   prioritizeKeyframeIndices,
 } from '@/lib/formAnalysis';
 
+const MAX_RAW_VIDEO_SECONDS = 60;
+const MAX_RAW_VIDEO_BYTES = 100 * 1024 * 1024;
+const MAX_ANALYSIS_WINDOW_SECONDS = 30;
+
 
 /*
  * ============================================================
@@ -177,24 +181,29 @@ async function extractVideoFrames(
         reject
       ) => {
         let settled = false;
+        let metaTimer = null;
+
+        const cleanupMeta = () => {
+          if (metaTimer !== null) {
+            window.clearTimeout(metaTimer);
+            metaTimer = null;
+          }
+          video.removeEventListener(
+            'loadedmetadata',
+            handleLoaded
+          );
+          video.removeEventListener(
+            'error',
+            handleError
+          );
+        };
 
         const done = () => {
           if (settled) {
             return;
           }
-
           settled = true;
-
-          video.removeEventListener(
-            'loadedmetadata',
-            handleLoaded
-          );
-
-          video.removeEventListener(
-            'error',
-            handleError
-          );
-
+          cleanupMeta();
           resolve();
         };
 
@@ -206,15 +215,30 @@ async function extractVideoFrames(
           if (settled) {
             return;
           }
-
           settled = true;
-
+          cleanupMeta();
           reject(
             new Error(
               'Your browser could not read the video.'
             )
           );
         };
+
+        if (video.readyState >= 1 && Number.isFinite(video.duration) && video.duration > 0) {
+          done();
+          return;
+        }
+
+        metaTimer = window.setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          cleanupMeta();
+          reject(
+            new Error(
+              'Loading video metadata took too long. Please try a shorter or standard MP4/MOV clip.'
+            )
+          );
+        }, 10000);
 
         video.addEventListener(
           'loadedmetadata',
@@ -262,7 +286,7 @@ async function extractVideoFrames(
         )
       );
 
-    const safeEnd =
+    const rawEnd =
       Math.max(
         safeStart + 0.1,
         Math.min(
@@ -273,6 +297,12 @@ async function extractVideoFrames(
         )
       );
 
+    const safeEnd =
+      Math.min(
+        rawEnd,
+        safeStart + MAX_ANALYSIS_WINDOW_SECONDS
+      );
+
     const windowDuration =
       Math.max(
         0.1,
@@ -280,12 +310,12 @@ async function extractVideoFrames(
       );
 
     /*
-     * High-resolution temporal candidate pass (~3 fps, clamped 20-44 samples)
-     * so fast reps, turnarounds, and brief breakdowns aren't missed between samples.
+     * Balanced temporal candidate pass (~2 fps, clamped 16-28 samples)
+     * captures turnarounds, peaks, and full-set progression without long seek stalls.
      */
     const candidateCount = Math.max(
-      24,
-      Math.min(54, Math.round(windowDuration * 3.0))
+      16,
+      Math.min(28, Math.round(windowDuration * 2.0))
     );
 
     const candidateTimestamps = [];
@@ -308,7 +338,7 @@ async function extractVideoFrames(
       video.videoHeight ||
       720;
 
-    const maxDimension = 512;
+    const maxDimension = 448;
     let targetWidth = sourceWidth;
     let targetHeight = sourceHeight;
 
@@ -330,10 +360,17 @@ async function extractVideoFrames(
     let prevImageData = null;
 
     const candidateSamples = [];
+    const extractionDeadline = Date.now() + 14000;
+    let consecutiveSeekTimeouts = 0;
 
     for (let i = 0; i < candidateTimestamps.length; i += 1) {
+      if (i >= 6 && (Date.now() > extractionDeadline || consecutiveSeekTimeouts >= 3)) {
+        break;
+      }
+
       const timestamp = candidateTimestamps[i];
-      await seekVideo(video, timestamp);
+      const seekTimedOut = await seekVideo(video, timestamp);
+      consecutiveSeekTimeouts = seekTimedOut ? consecutiveSeekTimeouts + 1 : 0;
 
       // Fast capture of decoded video frame without JPEG compression
       let frameSource = null;
@@ -437,13 +474,13 @@ async function extractVideoFrames(
     /*
      * INTELLIGENT KEYFRAME SELECTION:
      * Preserve start/end boundaries, movement peaks/turnarounds, and regular temporal coverage
-     * across early, middle, and late set execution (up to 16 dynamic / 12 hold keyframes).
+     * across early, middle, and late set execution (up to 14 dynamic / 12 hold keyframes).
      */
     const prioritizedKeyframes = prioritizeKeyframeIndices(
       candidateSamples,
       category,
       windowDuration,
-      category === 'hold' ? 16 : 20
+      category === 'hold' ? 12 : 14
     );
 
     // Selected sample index set for quick lookup
@@ -488,17 +525,17 @@ async function extractVideoFrames(
       // Draw crisp timestamp & neutral motion-phase badge directly on the frame image
       const labelText = `Keyframe ${k + 1}/${totalKeyframes} · ${timestamp.toFixed(2)}s · ${phase}`;
       ctx.save();
-      ctx.font = 'bold 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+      ctx.font = 'bold 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
       const textMetrics = ctx.measureText(labelText);
       const bgWidth = Math.min(canvas.width - 16, textMetrics.width + 16);
       ctx.fillStyle = 'rgba(0, 0, 0, 0.82)';
-      ctx.fillRect(8, 8, bgWidth, 24);
+      ctx.fillRect(8, 8, bgWidth, 22);
       ctx.fillStyle = '#ffffff';
-      ctx.fillText(labelText, 14, 25);
+      ctx.fillText(labelText, 14, 23);
       ctx.restore();
 
       // Encode JPEG ONLY for prioritized keyframes
-      const dataUrl = canvas.toDataURL('image/jpeg', 0.72);
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.68);
 
       frames.push({
         index: k + 1,
@@ -516,6 +553,12 @@ async function extractVideoFrames(
       kinematics,
     };
   } finally {
+    try {
+      video.removeAttribute('src');
+      video.load();
+    } catch {
+      // ignore decoder cleanup errors
+    }
     URL.revokeObjectURL(
       objectUrl
     );
@@ -524,8 +567,8 @@ async function extractVideoFrames(
 
 
 /**
- * Seek with a timeout so a broken/corrupt video cannot leave
- * the Form Analysis screen loading forever.
+ * Seek with a bounded timeout so a broken/corrupt/VFR video cannot leave
+ * the Form Analysis screen loading forever. Returns true if timed out.
  */
 function seekVideo(
   video,
@@ -534,13 +577,13 @@ function seekVideo(
   return new Promise(
     (resolve) => {
       if (!video || !Number.isFinite(time)) {
-        resolve();
+        resolve(false);
         return;
       }
 
       // If already at or within 0.04s of requested time, avoid redundant seek that might not trigger 'seeked'
       if (Math.abs(video.currentTime - time) < 0.04) {
-        resolve();
+        resolve(false);
         return;
       }
 
@@ -551,8 +594,8 @@ function seekVideo(
         settled = true;
         cleanup();
         console.warn(`[FormLab] Video seek to ${time.toFixed(1)}s timed out; proceeding with current frame.`);
-        resolve();
-      }, 2500);
+        resolve(true);
+      }, 900);
 
       const cleanup = () => {
         window.clearTimeout(timeout);
@@ -564,14 +607,14 @@ function seekVideo(
         if (settled) return;
         settled = true;
         cleanup();
-        resolve();
+        resolve(false);
       };
 
       const handleError = () => {
         if (settled) return;
         settled = true;
         cleanup();
-        resolve();
+        resolve(false);
       };
 
       video.addEventListener('seeked', handleSeeked, { once: true });
@@ -582,7 +625,7 @@ function seekVideo(
       } catch {
         settled = true;
         cleanup();
-        resolve();
+        resolve(false);
       }
     }
   );
@@ -1076,6 +1119,20 @@ export default function FormLab() {
           );
         }
 
+        if (file.size > MAX_RAW_VIDEO_BYTES) {
+          throw new Error(
+            'Video file is too large (100 MB max). Please upload a shorter clip.'
+          );
+        }
+
+        if (videoUrl && videoUrl.startsWith('blob:')) {
+          try {
+            URL.revokeObjectURL(videoUrl);
+          } catch {
+            // ignore
+          }
+        }
+
         // Instant local preview object URL (keep Form Lab clips strictly session-local, not uploaded to Supabase)
         const localBlobUrl = URL.createObjectURL(file);
         setVideoUrl(localBlobUrl);
@@ -1148,6 +1205,27 @@ export default function FormLab() {
         return;
       }
 
+      if (duration > MAX_RAW_VIDEO_SECONDS + 0.5) {
+        if (videoUrl && videoUrl.startsWith('blob:')) {
+          try {
+            URL.revokeObjectURL(videoUrl);
+          } catch {
+            // ignore
+          }
+        }
+        setVideoFile(null);
+        setVideoUrl(null);
+        setVideoPath(null);
+        setVideoDuration(0);
+        setTrimStart(0);
+        setTrimEnd(0);
+        setErrorMessage(
+          `Videos are capped at ${MAX_RAW_VIDEO_SECONDS} seconds (this clip is ${Math.round(duration)}s). Please trim or record a shorter clip.`
+        );
+        setSearchParams({});
+        return;
+      }
+
       setVideoDuration(
         duration
       );
@@ -1157,7 +1235,7 @@ export default function FormLab() {
       );
 
       setTrimEnd(
-        duration
+        Math.min(duration, MAX_ANALYSIS_WINDOW_SECONDS)
       );
     };
 
@@ -1179,29 +1257,36 @@ export default function FormLab() {
             Number(
               val
             ) || 0,
-            videoDuration
+            Math.max(0, videoDuration - 0.1)
           )
         );
 
-      const next =
+      const nextEnd =
+        requested >= trimEnd - 0.1
+          ? Math.min(videoDuration, requested + 0.1)
+          : trimEnd - requested > MAX_ANALYSIS_WINDOW_SECONDS
+            ? Math.min(videoDuration, requested + MAX_ANALYSIS_WINDOW_SECONDS)
+            : trimEnd;
+
+      const nextStart =
         Math.min(
           requested,
-          Math.max(
-            0,
-            trimEnd -
-              0.1
-          )
+          Math.max(0, nextEnd - 0.1)
         );
 
       setTrimStart(
-        next
+        nextStart
       );
+
+      if (nextEnd !== trimEnd) {
+        setTrimEnd(nextEnd);
+      }
 
       if (
         videoRef.current
       ) {
         videoRef.current.currentTime =
-          next;
+          nextStart;
       }
     };
 
@@ -1212,7 +1297,7 @@ export default function FormLab() {
     ) => {
       const requested =
         Math.max(
-          0,
+          0.1,
           Math.min(
             videoDuration,
             Number(
@@ -1221,25 +1306,32 @@ export default function FormLab() {
           )
         );
 
-      const next =
+      const nextStart =
+        requested <= trimStart + 0.1
+          ? Math.max(0, requested - 0.1)
+          : requested - trimStart > MAX_ANALYSIS_WINDOW_SECONDS
+            ? Math.max(0, requested - MAX_ANALYSIS_WINDOW_SECONDS)
+            : trimStart;
+
+      const nextEnd =
         Math.max(
           requested,
-          Math.min(
-            videoDuration,
-            trimStart +
-              0.1
-          )
+          Math.min(videoDuration, nextStart + 0.1)
         );
 
+      if (nextStart !== trimStart) {
+        setTrimStart(nextStart);
+      }
+
       setTrimEnd(
-        next
+        nextEnd
       );
 
       if (
         videoRef.current
       ) {
         videoRef.current.currentTime =
-          next;
+          nextEnd;
       }
     };
 
@@ -1274,6 +1366,13 @@ export default function FormLab() {
       );
 
       try {
+        const effectiveEnd = trimEnd || Math.min(videoDuration, MAX_ANALYSIS_WINDOW_SECONDS);
+        if (effectiveEnd - trimStart > MAX_ANALYSIS_WINDOW_SECONDS + 0.15) {
+          throw new Error(
+            `Please trim your analysis window to ${MAX_ANALYSIS_WINDOW_SECONDS} seconds or less for accurate frame evaluation.`
+          );
+        }
+
         /*
          * ------------------------------------------------------
          * STEP 1 — EXTRACT FRAMES
@@ -1852,6 +1951,10 @@ export default function FormLab() {
                 • Reps: 3-5 clean reps
               </li>
 
+              <li>
+                • Max {MAX_RAW_VIDEO_SECONDS}s upload · up to {MAX_ANALYSIS_WINDOW_SECONDS}s analyzed (15–20s ideal)
+              </li>
+
             </ul>
 
           </div>
@@ -1938,11 +2041,11 @@ export default function FormLab() {
                   Trim analysis window
                 </p>
 
-                {autoDetected && (
-                  <span className="text-[10px] text-accent font-medium ml-auto">
-                    Auto-detected by AI
-                  </span>
-                )}
+                <span className="text-[10px] text-muted-foreground font-medium ml-auto">
+                  {autoDetected
+                    ? 'Auto-detected by AI'
+                    : `${Math.max(0, trimEnd - trimStart).toFixed(1)}s / ${MAX_ANALYSIS_WINDOW_SECONDS}s max`}
+                </span>
 
               </div>
 
@@ -2038,7 +2141,7 @@ export default function FormLab() {
 
 
                 <p className="text-[11px] text-muted-foreground">
-                  Only this section is converted into
+                  Only this section (up to {MAX_ANALYSIS_WINDOW_SECONDS}s max; 15–20s ideal) is converted into
                   chronological still frames for AI analysis.
                 </p>
 
