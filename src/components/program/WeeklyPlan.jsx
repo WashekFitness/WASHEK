@@ -49,6 +49,7 @@ import {
   isCalisthenicsSkillExercise,
 } from '@/lib/programExclusions';
 import { WEEKDAYS, resolveWorkoutDays } from '@/lib/workoutSchedule';
+import { formatWorkoutTypeLabel } from '@/lib/expandMicrocycles';
 import { toast } from 'sonner';
 
 const weekTypeConfig = {
@@ -139,7 +140,7 @@ function WorkoutTypeTag({ workoutType }) {
         color
       )}
     >
-      {workoutType}
+      {formatWorkoutTypeLabel(workoutType)}
     </span>
   );
 }

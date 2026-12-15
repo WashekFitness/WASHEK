@@ -422,7 +422,7 @@ ${directiveEntries.map(([wd, dir]) => `- ${wd}: Program this exact day around "$
 // Shared output/schema instructions
 // ------------------------------------------------------------
 
-const OUTPUT_FORMAT = `OUTPUT: Generate ALL 12 microcycles. Each microcycle has week_number (1-12), mesocycle_index (0, 1, or 2), and days array matching the athlete's EXACT workout days. Each day has day_name (MUST start with the exact weekday name, e.g., "Monday - Upper Push Hypertrophy", NEVER "Day 1"), workout_type, and exercises array. Each exercise has name, sets (number), reps (string like "5" or "8-10" or "6s hold"), rest_seconds (number), notes (coaching cue string), and activation_cue (concise activation and form cue string — see Hunter Stein method).`;
+const OUTPUT_FORMAT = `OUTPUT: Generate ALL 12 microcycles. Each microcycle has week_number (1-12), mesocycle_index (0, 1, or 2), and days array matching the athlete's EXACT workout days. Each day has day_name (MUST start with the exact weekday name, e.g., "Monday - Upper Push Hypertrophy", NEVER "Day 1"), workout_type (Title Case label like "Upper Push Hypertrophy" or "Full Body Strength", never all lowercase), and exercises array. Each exercise has name, sets (number), reps (string like "5" or "8-10" or "6s hold"), rest_seconds (number), notes (coaching cue string), and activation_cue (concise activation and form cue string — see Hunter Stein method).`;
 
 const SCHEMA_INSTRUCTION = `Respond as a JSON object with this structure:
 {
@@ -894,7 +894,7 @@ OUTPUT: Generate ONLY ${
 
 Each microcycle has week_number (${weekStart}-${weekEnd}), mesocycle_index (${mesocycleIndex}), week_type, and days array.
 
-Each day has day_name (must start with the exact weekday name, e.g. "Monday - Upper Push", NEVER "Day 1"), workout_type, and exercises array.
+Each day has day_name (must start with the exact weekday name, e.g. "Monday - Upper Push", NEVER "Day 1"), workout_type (Title Case like "Upper Push", never all lowercase), and exercises array.
 
 Each exercise has name, sets (number), reps (string), rest_seconds (number), notes (coaching cue string), and activation_cue (concise activation and form cue string).
 
@@ -1056,7 +1056,7 @@ MULTI-GOAL, EQUIPMENT & SAFETY MANDATES (NON-NEGOTIABLE):
 - Strictly exclude every exercise the athlete said hurts, aggravates a stated injury, or cannot do, along with any biomechanically related movement that could stress that area. Emphasize pain-free execution and stopping if sharp/joint pain, dizziness, faintness, or chest pain occurs (never diagnose injuries).
 - Final Section 21 internal audit before outputting: confirm User-Info compliance, exact starting ability, every goal covered with progression indicators, exact weekday count/names & directives, 100% discipline & equipment compliance, Weeks 4/8/12 deloads (~40–50% intensity reduction), <=20 weekly sets/muscle, <=480s (8 min) rest, injury prevention, and nutrition alignment.
 
-Each day has day_name (must begin with exact weekday name), workout_type, and exercises array.
+Each day has day_name (must begin with exact weekday name), workout_type (Title Case like "Upper Push" or "Full Body Strength", never all lowercase), and exercises array.
 Each exercise has name, sets (number), reps (string), rest_seconds (number <= 480), notes (a short coaching cue, 6-12 words focused on session-matched warm-up prep on exercise 1, fatigue management, RIR, and measurable progression), and activation_cue (a short activation/form cue, 6-10 words). Keep both fields concise on every exercise; this keeps the response fast to generate without losing the coaching cue itself.
 
 Respond with exactly this structure:

@@ -106,6 +106,77 @@ function safeString(value, fallback = "") {
   return fallback;
 }
 
+const WORKOUT_TYPE_ACRONYMS = new Set([
+  'hiit',
+  'liss',
+  'cns',
+  'ppl',
+  'amrap',
+  'emom',
+  'rom',
+  'rpe',
+  'rir',
+  'pr',
+  'prs',
+  'gpp',
+  'spp',
+  'vbt',
+  'vo2',
+  'hr',
+]);
+
+const WORKOUT_TYPE_LOWER_WORDS = new Set([
+  'and',
+  'or',
+  'of',
+  'for',
+  'with',
+  'to',
+  'in',
+  'on',
+  'at',
+  'vs',
+]);
+
+export function formatWorkoutTypeLabel(value, fallback = 'Training') {
+  const raw = typeof value === 'string' ? value.trim() : '';
+  if (!raw) return fallback;
+
+  const normalizedSpaces = raw.replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
+  const words = normalizedSpaces.split(' ');
+
+  return words
+    .map((word, wordIndex) => {
+      const parts = word.split(/([/-])/);
+      return parts
+        .map((part, partIndex) => {
+          if (part === '/' || part === '-') return part;
+          const match = part.match(/^([^A-Za-zÀ-ÖØ-öø-ÿ0-9]*)(.*?)([^A-Za-zÀ-ÖØ-öø-ÿ0-9]*)$/);
+          if (!match) return part;
+          const [, prefix, core, suffix] = match;
+          if (!core) return part;
+
+          const lowerCore = core.toLowerCase();
+          if (WORKOUT_TYPE_ACRONYMS.has(lowerCore)) {
+            return `${prefix}${lowerCore.toUpperCase()}${suffix}`;
+          }
+
+          const isFirstToken = wordIndex === 0 && partIndex === 0;
+          if (!isFirstToken && WORKOUT_TYPE_LOWER_WORDS.has(lowerCore)) {
+            return `${prefix}${lowerCore}${suffix}`;
+          }
+
+          const isAllUpper = core === core.toUpperCase() && core !== core.toLowerCase();
+          const formattedCore = isAllUpper
+            ? core.charAt(0).toUpperCase() + core.slice(1).toLowerCase()
+            : core.charAt(0).toUpperCase() + core.slice(1);
+          return `${prefix}${formattedCore}${suffix}`;
+        })
+        .join('');
+    })
+    .join(' ');
+}
+
 function normalizeExercise(exercise, exerciseIndex = 0) {
   const source = asObject(exercise);
 
@@ -208,13 +279,14 @@ function normalizeDay(day, dayIndex = 0) {
         WEEKDAYS[dayIndex % WEEKDAYS.length]
       ),
 
-    workout_type:
+    workout_type: formatWorkoutTypeLabel(
       safeString(
         source.workout_type ??
           source.type ??
           source.focus,
         "Training"
-      ),
+      )
+    ),
 
     description:
       safeString(

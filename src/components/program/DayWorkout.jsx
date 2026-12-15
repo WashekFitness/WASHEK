@@ -5,6 +5,7 @@ import { ArrowLeft, Check, Timer, MessageSquare, Zap, TrendingUp, Sparkles } fro
 import { cn } from '@/lib/utils';
 import { getLocalDateKey } from '@/lib/dateUtils';
 import { triggerHaptic } from '@/lib/haptics';
+import { formatWorkoutTypeLabel } from '@/lib/expandMicrocycles';
 
 export default function DayWorkout({ day, weekNumber, onBack, onComplete }) {
   const [completedSets, setCompletedSets] = useState({});
@@ -55,7 +56,7 @@ export default function DayWorkout({ day, weekNumber, onBack, onComplete }) {
         </Button>
         <div>
           <h3 className="font-heading font-bold text-lg">{day.day_name}</h3>
-          <p className="text-sm text-muted-foreground">{day.workout_type}</p>
+          <p className="text-sm text-muted-foreground">{formatWorkoutTypeLabel(day.workout_type)}</p>
         </div>
       </div>
 

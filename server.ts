@@ -1,6 +1,7 @@
 import express from 'express';
 import path from 'path';
 import fs from 'fs';
+import os from 'os';
 import crypto from 'crypto';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import { createClient } from '@supabase/supabase-js';
@@ -48,9 +49,26 @@ function parseArg(flag: string): string | null {
 
 const cliPort = parseArg('--port') || parseArg('-p');
 const cliHost = parseArg('--host') || parseArg('-h');
+const isBundledProd =
+  typeof __filename !== 'undefined' && __filename.endsWith('.cjs');
+const isDevSandboxHost =
+  Boolean(process.env.K_SERVICE && process.env.K_SERVICE.startsWith('ais-dev-'));
+const isExplicitDev =
+  process.env.npm_lifecycle_event === 'dev' ||
+  (process.env.NODE_ENV === 'development' &&
+    process.env.npm_lifecycle_event !== 'start' &&
+    !isBundledProd &&
+    (isDevSandboxHost || !process.env.K_SERVICE));
+const isProdRuntime =
+  !isExplicitDev &&
+  (process.env.NODE_ENV === 'production' ||
+    process.env.npm_lifecycle_event === 'start' ||
+    isBundledProd ||
+    Boolean(process.env.K_SERVICE || process.env.K_REVISION || process.env.CLOUD_RUN_JOB) ||
+    !process.env.NODE_ENV);
 const PORT = parseInt(
   cliPort ||
-    (process.env.NODE_ENV === 'production' ? process.env.PORT : '') ||
+    (isProdRuntime ? process.env.PORT : '') ||
     '3000',
   10
 );
@@ -278,7 +296,7 @@ const PENDING_CHECKOUT_TTL_MS = 30 * 60 * 1000;
 const CONFIRMED_REDIRECT_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days retention
 const pendingCheckouts = new Map<string, PendingCheckoutRecord>();
 const confirmedRedirectSubscriptions = new Map<string, ConfirmedRedirectRecord>();
-const CONFIRMED_SUBSCRIPTIONS_FILE = path.join(process.cwd(), '.confirmed_subscriptions.json');
+const CONFIRMED_SUBSCRIPTIONS_FILE = path.join(os.tmpdir(), '.washek_confirmed_subscriptions.json');
 
 try {
   if (fs.existsSync(CONFIRMED_SUBSCRIPTIONS_FILE)) {
@@ -318,7 +336,7 @@ interface KaelUsageDiskRecord {
 }
 
 const kaelUsageDiskStore = new Map<string, KaelUsageDiskRecord>();
-const KAEL_USAGE_FILE = path.join(process.cwd(), '.kael_usage.json');
+const KAEL_USAGE_FILE = path.join(os.tmpdir(), '.washek_kael_usage.json');
 
 try {
   if (fs.existsSync(KAEL_USAGE_FILE)) {
@@ -4107,7 +4125,7 @@ app.post('/api/user/export-data', async (req, res) => {
 // ------------------------------------------------------------
 // CRYPTOGRAPHIC SERVER SESSION & SUPABASE JWKS RECOVERY HELPERS
 // ------------------------------------------------------------
-const SESSION_SECRET_FILE = path.join(process.cwd(), '.washek_session_secret');
+const SESSION_SECRET_FILE = path.join(os.tmpdir(), '.washek_session_secret');
 let cachedSessionSecret: string | null = null;
 function getSessionSecret(): string {
   if (cachedSessionSecret) return cachedSessionSecret;
@@ -5956,7 +5974,7 @@ async function resolveAuthoritativeAiUser(
         const userId = liveUser.id;
         const jwtEmail = liveUser.email ? String(liveUser.email).toLowerCase().trim() : null;
         const profileLookupDb = getServiceRoleSupabase() || supabaseUser;
-        let { data: profileRow } = await Promise.race([
+        let { data: profileRow }: { data: any } = await Promise.race([
           profileLookupDb
             .from('profiles')
             .select('id, email, age, birth_year, dob, subscription_plan, subscription_status, subscription_cancelled_at, subscription_grace_until, subscription_updated_at, kael_msg_count, kael_msg_month, timezone')
@@ -8438,7 +8456,7 @@ app.post('/api/send-contact-email', async (req, res) => {
 // FULL-APP UI TRANSLATION ENDPOINT & PERSISTENT CACHE
 // ------------------------------------------------------------
 
-const I18N_CACHE_FILE = path.join(process.cwd(), '.i18n_cache.json');
+const I18N_CACHE_FILE = path.join(os.tmpdir(), '.washek_i18n_cache.json');
 let i18nDiskCache: Record<string, Record<string, string>> = {};
 let i18nFlushTimer: NodeJS.Timeout | null = null;
 
@@ -8621,6 +8639,7 @@ async function resolveVerifiedServerIdentity(req: express.Request): Promise<{
   userClient: any | null;
   adminDb: any | null;
   recoveredSession: any | null;
+  accessToken: string;
 }> {
   const authHeader = req.headers.authorization ? String(req.headers.authorization) : '';
   const origToken = authHeader.startsWith('Bearer ') ? authHeader.replace(/^Bearer\s+/i, '').trim() : '';
@@ -9904,7 +9923,7 @@ async function startServer() {
     let viteReadyPromise: Promise<any> | null = null;
     let viteInitError: any = null;
 
-    if (process.env.NODE_ENV !== 'production') {
+    if (!isProdRuntime) {
       viteReadyPromise = import('vite')
         .then(({ createServer: createViteServer }) =>
           createViteServer({

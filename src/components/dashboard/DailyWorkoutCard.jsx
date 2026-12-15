@@ -10,6 +10,7 @@ import {
   getCachedLastWorkout,
   setCachedLastWorkout,
 } from '@/lib/cacheStore';
+import { formatWorkoutTypeLabel } from '@/lib/expandMicrocycles';
 
 function pickDisplayWorkout(currentWeekData, todayWeekday, userKey) {
   const days = Array.isArray(currentWeekData?.days) ? currentWeekData.days : [];
@@ -173,7 +174,7 @@ export default function DailyWorkoutCard({ program: propProgram, user, timeZone,
               {protocolEyebrow}
             </span>
             <p className="font-heading font-extrabold text-xl sm:text-2xl tracking-tight text-foreground mt-0.5">
-              {todayWorkout.workout_type}
+              {formatWorkoutTypeLabel(todayWorkout.workout_type)}
             </p>
           </div>
         </div>

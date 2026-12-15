@@ -17,7 +17,7 @@ import {
   applyLivePerformanceAdaptation,
 } from '@/lib/periodizationEngine';
 import { hasLearnSkillsGoal, sanitizeMicrocycleExclusions } from '@/lib/programExclusions';
-import { normalizeWorkoutProgram } from '@/lib/expandMicrocycles';
+import { formatWorkoutTypeLabel, normalizeWorkoutProgram } from '@/lib/expandMicrocycles';
 import { resolveWorkoutDays, extractWeekdayFromDayName } from '@/lib/workoutSchedule';
 import {
   getCachedActiveProgram,
@@ -2276,7 +2276,7 @@ export default function LiveWorkout() {
               </h2>
 
               <p className="text-sm text-muted-foreground mb-1">
-                {day?.workout_type}
+                {formatWorkoutTypeLabel(day?.workout_type)}
               </p>
 
               <p className="text-xs text-muted-foreground mb-2">
