@@ -27,6 +27,10 @@ import {
 } from '@/components/ui/badge';
 
 import {
+  Skeleton,
+} from '@/components/ui/skeleton';
+
+import {
   User,
   Camera,
   Trash2,
@@ -190,7 +194,7 @@ export default function Profile() {
 
     if (isRawStoragePath) {
       supabaseApi.storage
-        .resolveMediaUrl(remoteAvatar, 3600)
+        .resolveMediaUrl(remoteAvatar, 60)
         .then((resolved) => {
           if (!cancelled) {
             setAvatarUrl(resolved || null);
@@ -238,6 +242,19 @@ export default function Profile() {
 
   const handleSaveAdjustedAvatar = async (croppedDataUrl) => {
     const userKey = user?.id || user?.email || 'default';
+    let cachedPreviousSrc = null;
+    try {
+      cachedPreviousSrc = localStorage.getItem(`washek_custom_avatar_src_${userKey}`) || null;
+    } catch {
+      cachedPreviousSrc = null;
+    }
+    const previousAvatar =
+      user?.avatar_url ||
+      user?.photo_url ||
+      authUser?.avatar_url ||
+      authUser?.photo_url ||
+      (cachedPreviousSrc && cachedPreviousSrc !== 'pending' ? cachedPreviousSrc : null);
+
     avatarUploadInFlightRef.current = true;
 
     try {
@@ -282,6 +299,15 @@ export default function Profile() {
       if (setAuthUser) {
         setAuthUser((prev) => (prev ? { ...prev, ...(updatedRemoteUser || {}), avatar_url: nextAvatarField, photo_url: nextAvatarField } : prev));
       }
+
+      // Delete the replaced avatar & any older stale avatar files in Supabase Storage to prevent storage buildup
+      await supabaseApi.storage
+        .cleanupOldAvatars?.({
+          keepPath: nextAvatarField,
+          previousPath: previousAvatar,
+        })
+        .catch(() => false);
+
       toast.success('Profile picture synced across your devices.');
     } catch (uploadErr) {
       console.warn('[Profile] Remote avatar upload note:', uploadErr?.message || uploadErr);
@@ -294,7 +320,19 @@ export default function Profile() {
   const handleRemoveAvatar = async (e) => {
     e?.stopPropagation();
     const userKey = user?.id || user?.email || 'default';
-    const previousAvatar = user?.avatar_url;
+    let cachedPreviousSrc = null;
+    try {
+      cachedPreviousSrc = localStorage.getItem(`washek_custom_avatar_src_${userKey}`) || null;
+    } catch {
+      cachedPreviousSrc = null;
+    }
+    const previousAvatar =
+      user?.avatar_url ||
+      user?.photo_url ||
+      authUser?.avatar_url ||
+      authUser?.photo_url ||
+      (cachedPreviousSrc && cachedPreviousSrc !== 'pending' ? cachedPreviousSrc : null);
+
     try {
       localStorage.setItem('washek_avatar_explicitly_removed', 'true');
       localStorage.removeItem(`washek_custom_avatar_${userKey}`);
@@ -319,16 +357,20 @@ export default function Profile() {
     setAvatarUrl(null);
     window.dispatchEvent(new CustomEvent('washek_avatar_changed', { detail: { avatarUrl: null } }));
 
-    if (previousAvatar && !String(previousAvatar).startsWith('data:') && !String(previousAvatar).startsWith('blob:')) {
-      supabaseApi.storage.deleteFile?.(previousAvatar).catch(() => {});
-    }
-
     if (user?.id) {
       try {
+        await supabaseApi.storage
+          .cleanupOldAvatars?.({
+            keepPath: null,
+            previousPath: previousAvatar,
+          })
+          .catch(() => false);
         await supabaseApi.auth.updateMe({ avatar_url: null, photo_url: null });
       } catch (err) {
         toast.error(err?.message || 'Could not remove profile picture in cloud.');
       }
+    } else if (previousAvatar && !String(previousAvatar).startsWith('data:') && !String(previousAvatar).startsWith('blob:')) {
+      await supabaseApi.storage.deleteFile?.(previousAvatar).catch(() => {});
     }
   };
 
@@ -422,6 +464,7 @@ export default function Profile() {
 
   const {
     data: programs = [],
+    isLoading: isLoadingPrograms,
   } = useQuery({
     queryKey: [
       'programs',
@@ -462,6 +505,7 @@ export default function Profile() {
 
   const {
     data: logs = [],
+    isLoading: isLoadingLogs,
   } = useQuery({
     queryKey: [
       'logs',
@@ -540,6 +584,7 @@ export default function Profile() {
 
   const {
     data: serverKaelStats,
+    isLoading: isLoadingKaelStats,
   } = useQuery({
     queryKey: ['kael-usage', user?.id, timeZone],
     queryFn: async () => {
@@ -614,21 +659,71 @@ export default function Profile() {
 
   if (!user) {
     return (
-      <div className="
-        min-h-[60vh]
-        flex
-        items-center
-        justify-center
-      ">
-        <div className="
-          w-8
-          h-8
-          border-4
-          border-muted
-          border-t-primary
-          rounded-full
-          animate-spin
-        " />
+      <div className="relative z-0 w-full px-5 pb-4 space-y-4 pt-2">
+        <div className="flex items-center justify-between min-h-12">
+          <Skeleton className="h-7 w-24 rounded-lg" />
+          <Skeleton className="h-9 w-9 rounded-xl" />
+        </div>
+
+        <Card className="p-5">
+          <div className="flex items-center gap-4">
+            <Skeleton className="w-16 h-16 rounded-2xl shrink-0" />
+            <div className="flex-1 space-y-2">
+              <Skeleton className="h-5 w-36 rounded-md" />
+              <Skeleton className="h-3.5 w-48 rounded-md" />
+              <Skeleton className="h-5 w-24 rounded-full" />
+            </div>
+          </div>
+          <div className="mt-4 pt-4 border-t border-border space-y-2">
+            <div className="flex justify-between">
+              <Skeleton className="h-3.5 w-24" />
+              <Skeleton className="h-3.5 w-14" />
+            </div>
+            <Skeleton className="h-2 w-full rounded-full" />
+            <Skeleton className="h-3 w-52" />
+          </div>
+        </Card>
+
+        <Card className="p-4 space-y-3">
+          <Skeleton className="h-4 w-32" />
+          <Skeleton className="h-4 w-full" />
+          <Skeleton className="h-4 w-5/6" />
+          <Skeleton className="h-4 w-3/4" />
+        </Card>
+
+        <Card className="p-4 space-y-2.5">
+          <Skeleton className="h-4 w-28" />
+          <Skeleton className="h-5 w-48" />
+          <Skeleton className="h-3.5 w-28" />
+          <Skeleton className="h-2 w-full rounded-full mt-2" />
+        </Card>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          {[0, 1, 2].map((i) => (
+            <Card key={i} className="p-4 rounded-3xl space-y-3">
+              <Skeleton className="w-10 h-10 rounded-2xl" />
+              <div className="space-y-1.5">
+                <Skeleton className="h-4 w-28" />
+                <Skeleton className="h-3 w-24" />
+              </div>
+            </Card>
+          ))}
+        </div>
+
+        <div className="space-y-4 pt-2">
+          {[0, 1].map((i) => (
+            <Card key={i} className="p-5 rounded-3xl space-y-3">
+              <div className="flex justify-between items-center">
+                <Skeleton className="h-6 w-32" />
+                <Skeleton className="h-7 w-16" />
+              </div>
+              <Skeleton className="h-3.5 w-full" />
+              <Skeleton className="h-3.5 w-5/6" />
+              <Skeleton className="h-3.5 w-4/5" />
+              <Skeleton className="h-11 w-full rounded-xl" />
+            </Card>
+          ))}
+        </div>
       </div>
     );
   }
@@ -641,7 +736,7 @@ export default function Profile() {
         z-0
         w-full
         px-5
-        safe-bottom
+        pb-4
         space-y-4
         pt-2
       "
@@ -760,6 +855,21 @@ export default function Profile() {
                     src={avatarUrl}
                     alt={user.full_name || 'Profile'}
                     className="w-full h-full object-cover rounded-[14px]"
+                    onError={async () => {
+                      const rawTarget = user?.avatar_url || user?.photo_url;
+                      if (
+                        rawTarget &&
+                        !String(rawTarget).startsWith('data:') &&
+                        !String(rawTarget).startsWith('blob:')
+                      ) {
+                        const refreshed = await supabaseApi.storage.resolveMediaUrl(rawTarget, 60).catch(() => null);
+                        if (refreshed && refreshed !== avatarUrl) {
+                          setAvatarUrl(refreshed);
+                          return;
+                        }
+                      }
+                      setAvatarUrl(null);
+                    }}
                   />
                 ) : (
                   <User className="
@@ -981,7 +1091,7 @@ export default function Profile() {
             KAEL MESSAGE USAGE
             ================================================= */}
 
-        {stats && (
+        {stats ? (
           <div className="
             mt-4
             pt-4
@@ -1069,7 +1179,16 @@ export default function Profile() {
             </p>
 
           </div>
-        )}
+        ) : isLoadingKaelStats ? (
+          <div className="mt-4 pt-4 border-t border-border space-y-2">
+            <div className="flex items-center justify-between">
+              <Skeleton className="h-3.5 w-24" />
+              <Skeleton className="h-3.5 w-14" />
+            </div>
+            <Skeleton className="w-full h-2 rounded-full" />
+            <Skeleton className="h-3 w-48" />
+          </div>
+        ) : null}
 
       </Card>
 
@@ -1210,7 +1329,11 @@ export default function Profile() {
               text-sm
               font-medium
             ">
-              {logs.length}
+              {isLoadingLogs && logs.length === 0 ? (
+                <Skeleton className="h-4 w-8 inline-block align-middle" />
+              ) : (
+                logs.length
+              )}
             </span>
 
           </div>
@@ -1224,7 +1347,7 @@ export default function Profile() {
           ACTIVE PROGRAM
           ==================================================== */}
 
-      {activeProgram && (
+      {activeProgram ? (
         <Card className="
           relative
           z-0
@@ -1298,7 +1421,14 @@ export default function Profile() {
           </div>
 
         </Card>
-      )}
+      ) : isLoadingPrograms ? (
+        <Card className="relative z-0 p-4 space-y-2.5">
+          <Skeleton className="h-4 w-28" />
+          <Skeleton className="h-5 w-48" />
+          <Skeleton className="h-3.5 w-28" />
+          <Skeleton className="h-2 w-full rounded-full mt-2" />
+        </Card>
+      ) : null}
 
 
       {/* ====================================================

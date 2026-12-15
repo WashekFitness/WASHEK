@@ -202,7 +202,7 @@ export default function ResetPassword() {
   };
 
   return (
-    <div className="min-h-screen bg-background relative flex items-center justify-center px-6 py-12 safe-top safe-bottom overflow-hidden selection:bg-primary/20">
+    <div className="min-h-[100dvh] bg-background relative flex items-center justify-center px-6 py-10 safe-top pb-8 overflow-x-hidden selection:bg-primary/20">
       {/* Mega Glowing Ambient Atmosphere */}
       <div className="fixed top-1/4 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[540px] h-[540px] bg-primary/20 dark:bg-primary/25 rounded-full blur-[140px] pointer-events-none z-0" />
       <div className="fixed bottom-10 right-10 w-96 h-96 bg-blue-600/15 dark:bg-blue-600/20 rounded-full blur-[120px] pointer-events-none z-0" />

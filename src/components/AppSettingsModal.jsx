@@ -1521,6 +1521,30 @@ export default function AppSettingsModal({ triggerClassName, iconClassName } = {
                       Delete Account
                     </button>
 
+                    <div className="flex items-center justify-center gap-4 pt-1 text-xs text-muted-foreground">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOpen(false);
+                          navigate('/terms');
+                        }}
+                        className="hover:text-foreground underline underline-offset-4 transition-colors pointer-events-auto touch-manipulation"
+                      >
+                        Terms of Service
+                      </button>
+                      <span aria-hidden="true" className="text-border">•</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOpen(false);
+                          navigate('/privacy');
+                        }}
+                        className="hover:text-foreground underline underline-offset-4 transition-colors pointer-events-auto touch-manipulation"
+                      >
+                        Privacy Policy
+                      </button>
+                    </div>
+
                   </div>
 
                 </div>

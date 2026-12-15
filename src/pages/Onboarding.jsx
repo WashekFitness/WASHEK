@@ -11,6 +11,7 @@ import { useAppSettings } from '@/lib/AppSettingsContext';
 import { useAuth } from '@/lib/AuthContext';
 import { supabase } from '@/lib/supabase';
 import { supabaseApi, broadcastProfileSync, ensureValidUuid, markUserOnboarded, invalidateCurrentUserCache, clearSignupOnboardingPending } from '@/lib/supabaseApi';
+import { parseStrictDob } from '@/lib/ageValidation';
 import { cn } from '@/lib/utils';
 import TrainingTypeSelect from '@/components/onboarding/TrainingTypeSelect';
 import { CALISTHENICS_GOALS, WEIGHT_GOALS, buildWeekPrompt } from '@/lib/trainingTypes';
@@ -294,7 +295,12 @@ export default function Onboarding() {
       if (p.training_type) setTrainingType(p.training_type);
       if (p.fitness_level) setLevel(p.fitness_level);
       if (p.primary_goal) setGoalDescription(p.primary_goal);
-      if (p.age) setAge(String(p.age));
+      if (p.age) {
+        setAge(String(p.age));
+      } else if (p.dob) {
+        const parsedDob = parseStrictDob(p.dob);
+        if (parsedDob) setAge(String(parsedDob.age));
+      }
       if (p.weight_lbs) {
         const stored = p.unit === 'metric' ? Math.round(p.weight_lbs * 0.453592) : Math.round(p.weight_lbs);
         setWeightLbs(String(stored));
@@ -1128,7 +1134,7 @@ export default function Onboarding() {
         workoutDays.length > 0);
 
   return (
-    <div className="min-h-screen bg-background flex flex-col safe-top safe-bottom">
+    <div className="min-h-[100dvh] bg-background flex flex-col overflow-y-auto safe-top safe-bottom">
       <div className="px-6 pt-4 pb-4">
         <div className="flex items-center gap-2 mb-2">
           {[0, 1, 2, 3, 4].map(i => (

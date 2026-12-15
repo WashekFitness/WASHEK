@@ -356,6 +356,9 @@
     overflow-x:
       hidden;
 
+    overscroll-behavior-y:
+      none;
+
     background:
       hsl(var(--background));
 
@@ -403,7 +406,7 @@
     overflow-x:
       hidden;
 
-    overscroll-behavior-x:
+    overscroll-behavior:
       none;
 
     font-family:
@@ -421,7 +424,7 @@
       radial-gradient(ellipse 85% 50% at 98% 85%, hsl(158 86% 46% / 0.08), transparent 55%),
       radial-gradient(ellipse 75% 45% at 2% 50%, hsl(265 85% 62% / 0.08), transparent 50%),
       radial-gradient(ellipse 65% 40% at 50% 100%, hsl(217 100% 56% / 0.08), transparent 60%);
-    background-attachment: fixed;
+    background-attachment: scroll;
   }
 
   html.light body {
@@ -430,7 +433,14 @@
       radial-gradient(ellipse 110% 55% at 50% -10%, hsl(217 100% 62% / 0.06), transparent 65%),
       radial-gradient(ellipse 80% 45% at 96% 12%, hsl(158 86% 48% / 0.04), transparent 55%),
       radial-gradient(ellipse 75% 45% at 4% 75%, hsl(221 92% 60% / 0.04), transparent 55%);
-    background-attachment: fixed;
+    background-attachment: scroll;
+  }
+
+  @media (min-width: 1025px) and (hover: hover) {
+    body,
+    html.light body {
+      background-attachment: fixed;
+    }
   }
 
   html.light .bg-card {
@@ -448,12 +458,29 @@
     box-shadow: 4px 0 20px rgba(15, 23, 42, 0.03);
   }
 
+  html.light .mobile-bottom-nav,
   html.light nav.fixed.bottom-0 {
     background: hsl(0 0% 100% / 0.96);
     border-top-color: hsl(214 26% 90%);
-    box-shadow: 0 -4px 20px rgba(15, 23, 42, 0.05);
+    box-shadow: none;
   }
 
+  .mobile-bottom-nav {
+    position: fixed !important;
+    bottom: 0 !important;
+    left: 0 !important;
+    right: 0 !important;
+    padding-bottom: var(--mobile-nav-pad-b);
+    transform: translate3d(0, 0, 0);
+    -webkit-transform: translate3d(0, 0, 0);
+    backface-visibility: hidden;
+    -webkit-backface-visibility: hidden;
+    will-change: transform;
+    overscroll-behavior: none;
+    touch-action: none;
+  }
+
+  html.light .mobile-top-header,
   html.light header.fixed.top-0 {
     background: hsl(0 0% 100% / 0.96);
     border-bottom-color: hsl(214 26% 90%);
@@ -462,14 +489,10 @@
 
 
   #root {
-    width:
-      100%;
-
-    min-height:
-      100dvh;
-
-    overflow-x:
-      hidden;
+    width: 100%;
+    height: 100%;
+    min-height: 100%;
+    overflow: hidden;
   }
 
 
@@ -510,6 +533,10 @@
 :root {
   --safe-area-inset-top: env(safe-area-inset-top, 0px);
   --safe-area-inset-bottom: env(safe-area-inset-bottom, 0px);
+  --mobile-nav-row-h: 74px;
+  --mobile-nav-inset-share: 0.4;
+  --mobile-nav-pad-b: max(4px, calc(env(safe-area-inset-bottom, 0px) * var(--mobile-nav-inset-share)));
+  --mobile-nav-total-h: calc(var(--mobile-nav-row-h) + var(--mobile-nav-pad-b) + 1px);
 }
 
 .safe-top,
@@ -570,14 +597,7 @@
 
 .safe-bottom,
 .pb-safe {
-  padding-bottom:
-    max(
-      4.25rem,
-      calc(
-        env(safe-area-inset-bottom, 0px) +
-        4.25rem
-      )
-    );
+  padding-bottom: calc(var(--mobile-nav-total-h, 4rem) + 0.75rem);
 }
 
 
@@ -589,17 +609,16 @@
 
   html,
   body {
-    width:
-      100%;
-
-    overflow-x:
-      hidden;
+    width: 100%;
+    height: 100%;
+    height: 100dvh;
+    overflow-x: hidden;
   }
 
-
   #root {
-    min-height:
-      100dvh;
+    width: 100%;
+    height: 100%;
+    min-height: 100%;
   }
 
 
@@ -699,21 +718,7 @@
 
   .safe-bottom,
   .pb-safe {
-    padding-bottom:
-      calc(
-        env(safe-area-inset-bottom, 0px) +
-        4.25rem
-      );
-  }
-
-
-  /*
-   * Footer sits naturally at the bottom without double-padding.
-   */
-
-  footer {
-    padding-bottom:
-      0.5rem !important;
+    padding-bottom: calc(var(--mobile-nav-total-h, 4rem) + 0.75rem);
   }
 }
 
@@ -722,7 +727,12 @@
    STANDALONE APP MODE (iOS PWA / Android Installed Web App)
    ========================================================= */
 
-@media (display-mode: standalone) {
+@media (display-mode: standalone), (display-mode: fullscreen) {
+  html,
+  body {
+    height: 100vh;
+  }
+
   /*
    * When installed / run as an app, ensure status bar clearance
    * so content never runs into the top notch/clock/battery.
@@ -809,6 +819,9 @@
    ========================================================= */
 
 @media (min-width: 640px) {
+  :root {
+    --mobile-nav-total-h: 0px;
+  }
 
   .safe-top,
   .pt-safe {
@@ -854,11 +867,6 @@
   .pb-safe {
     padding-bottom:
       1.5rem;
-  }
-
-  footer {
-    padding-bottom:
-      1rem !important;
   }
 }
 

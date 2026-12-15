@@ -61,6 +61,7 @@ import {
 import {
   FORM_EXERCISES,
   buildFormAnalysisPrompt,
+  calibrateFormAnalysisResult,
   computeKinematicMetrics,
   isStaticHoldExercise,
   prioritizeKeyframeIndices,
@@ -279,16 +280,13 @@ async function extractVideoFrames(
       );
 
     /*
-     * Fast kinematic candidate pass:
-     * Samples 16-22 candidate timepoints across the window to capture
-     * all movement inflection points and transitions without heavy JPEG encoding.
+     * High-resolution temporal candidate pass (~3 fps, clamped 20-44 samples)
+     * so fast reps, turnarounds, and brief breakdowns aren't missed between samples.
      */
-    let candidateCount = 16;
-    if (windowDuration > 15) {
-      candidateCount = 22;
-    } else if (windowDuration > 7) {
-      candidateCount = 18;
-    }
+    const candidateCount = Math.max(
+      20,
+      Math.min(44, Math.round(windowDuration * 3.0))
+    );
 
     const candidateTimestamps = [];
     for (let i = 0; i < candidateCount; i += 1) {
@@ -310,7 +308,7 @@ async function extractVideoFrames(
       video.videoHeight ||
       720;
 
-    const maxDimension = 560;
+    const maxDimension = 512;
     let targetWidth = sourceWidth;
     let targetHeight = sourceHeight;
 
@@ -324,7 +322,7 @@ async function extractVideoFrames(
       }
     }
 
-    // Motion canvas for microsecond pixel deltas & trajectory tracking
+    // Motion canvas for central vs peripheral pixel deltas, luminance & trajectory tracking
     const motionCanvas = document.createElement('canvas');
     motionCanvas.width = 48;
     motionCanvas.height = 48;
@@ -363,26 +361,55 @@ async function extractVideoFrames(
       }
 
       let motionEnergy = 0;
+      let centerEnergy = 0;
+      let borderEnergy = 0;
       let verticalCentroid = 0.5;
+      let luminanceMean = 0.5;
 
       if (motionCtx) {
         motionCtx.drawImage(video, 0, 0, 48, 48);
         const currData = motionCtx.getImageData(0, 0, 48, 48).data;
+        let lumaSum = 0;
+        for (let p = 0; p < currData.length; p += 4) {
+          lumaSum += (currData[p] + currData[p + 1] + currData[p + 2]) / (3 * 255);
+        }
+        luminanceMean = lumaSum / (48 * 48);
+
         if (prevImageData) {
           let diffSum = 0;
+          let centerSum = 0;
+          let centerCount = 0;
+          let borderSum = 0;
+          let borderCount = 0;
           let weightedY = 0;
           let totalWeight = 0;
           for (let p = 0; p < currData.length; p += 4) {
+            const pxIndex = p / 4;
+            const px = pxIndex % 48;
+            const py = Math.floor(pxIndex / 48);
+            const inCenter = px >= 9 && px <= 38 && py >= 6 && py <= 41;
+
             const dR = Math.abs(currData[p] - prevImageData[p]);
             const dG = Math.abs(currData[p + 1] - prevImageData[p + 1]);
             const dB = Math.abs(currData[p + 2] - prevImageData[p + 2]);
             const pixelDiff = (dR + dG + dB) / 3;
+
             diffSum += pixelDiff;
-            const pixelY = Math.floor(p / 4 / 48) / 48;
-            weightedY += pixelDiff * pixelY;
-            totalWeight += pixelDiff;
+            if (inCenter) {
+              centerSum += pixelDiff;
+              centerCount++;
+              // Weight vertical centroid toward central region so background bystanders bias less
+              const pixelY = py / 48;
+              weightedY += pixelDiff * pixelY;
+              totalWeight += pixelDiff;
+            } else {
+              borderSum += pixelDiff;
+              borderCount++;
+            }
           }
           motionEnergy = diffSum / (48 * 48 * 255);
+          centerEnergy = centerCount > 0 ? centerSum / (centerCount * 255) : motionEnergy;
+          borderEnergy = borderCount > 0 ? borderSum / (borderCount * 255) : motionEnergy;
           verticalCentroid = totalWeight > 0 ? weightedY / totalWeight : 0.5;
         }
         prevImageData = currData;
@@ -392,7 +419,10 @@ async function extractVideoFrames(
         index: i,
         timestamp,
         motionEnergy,
+        centerEnergy,
+        borderEnergy,
         verticalCentroid,
+        luminanceMean,
         frameSource,
       });
     }
@@ -405,15 +435,15 @@ async function extractVideoFrames(
     );
 
     /*
-     * FRAME-SKIPPING ALGORITHM:
-     * Select prioritized keyframes (inflection points, peak depth, lockouts, hold anchors)
-     * and skip redundant static/idle frames or identical intermediate frames.
+     * INTELLIGENT KEYFRAME SELECTION:
+     * Preserve start/end boundaries, movement peaks/turnarounds, and regular temporal coverage
+     * across early, middle, and late set execution (up to 16 dynamic / 12 hold keyframes).
      */
     const prioritizedKeyframes = prioritizeKeyframeIndices(
       candidateSamples,
       category,
       windowDuration,
-      category === 'hold' ? 6 : 9
+      category === 'hold' ? 12 : 16
     );
 
     // Selected sample index set for quick lookup
@@ -455,7 +485,7 @@ async function extractVideoFrames(
         }
       }
 
-      // Draw visible high-contrast frame & phase badge directly on the frame image
+      // Draw crisp timestamp & neutral motion-phase badge directly on the frame image
       const labelText = `Keyframe ${k + 1}/${totalKeyframes} · ${timestamp.toFixed(2)}s · ${phase}`;
       ctx.save();
       ctx.font = 'bold 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
@@ -468,7 +498,7 @@ async function extractVideoFrames(
       ctx.restore();
 
       // Encode JPEG ONLY for prioritized keyframes
-      const dataUrl = canvas.toDataURL('image/jpeg', 0.74);
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.72);
 
       frames.push({
         index: k + 1,
@@ -560,9 +590,9 @@ function seekVideo(
 
 
 /**
- * Make sure the model's result has the shape expected by
- * AnalysisResults, with exact rep count and spot-on hold times
- * strictly bounded by the analyzed section.
+ * Make sure the model's result matches the shape expected by AnalysisResults,
+ * applying weighted 1-100 scoring, strict cycle-based rep verification, and
+ * confirmed hold-time validation without artificial floors or ceilings.
  */
 function normalizeResult(
   value,
@@ -572,315 +602,18 @@ function normalizeResult(
   category = 'dynamic',
   exercise = ''
 ) {
-  const source =
-    value && typeof value === 'object'
-      ? (value.result && typeof value.result === 'object' ? value.result : value)
-      : {};
-
-  let rawScore =
-    source.score ??
-    source.form_score ??
-    source.overall_score ??
-    source.rating ??
-    source.technique_score;
-
-  let score = Number(rawScore);
-  if (!Number.isFinite(score) && typeof rawScore === 'string') {
-    const match = rawScore.match(/(\d+(?:\.\d+)?)/);
-    if (match) {
-      score = parseFloat(match[1]);
-    }
-  }
-
-  // 1. Process issues / complaints
-  const rawIssues = Array.isArray(source.issues)
-    ? source.issues
-    : (Array.isArray(source.flaws) ? source.flaws : []);
-
-  // Filter out any entries that are empty, or that say "None", "No issues", "N/A", "Perfect form"
-  const realComplaints = rawIssues.filter((iss) => {
-    if (!iss || typeof iss !== 'object') return false;
-    const problem = String(iss.problem || '').trim().toLowerCase();
-    const area = String(iss.area || '').trim().toLowerCase();
-    const fix = String(iss.fix || '').trim().toLowerCase();
-    const combined = `${area} ${problem} ${fix}`.trim();
-    if (!combined) return false;
-
-    const benignKeywords = [
-      'no issue',
-      'no flaw',
-      'no major issue',
-      'no complaints',
-      'none',
-      'n/a',
-      'na',
-      'nothing',
-      'perfect',
-      'flawless',
-      'solid',
-      'clean form',
-      'textbook',
-      'good form',
-      'keep it up',
-      'maintain current',
-    ];
-    return !benignKeywords.some((bk) => problem === bk || problem.startsWith(bk) || area === bk);
+  return calibrateFormAnalysisResult(value, {
+    fallbackStart,
+    fallbackEnd,
+    kinematics,
+    category,
+    exercise,
   });
-
-  // Semantic severity sanity verification: prevent mild cues or perspective guesses
-  // from triggering brutal "major" or "critical" caps
-  const mildQualifierRegex = /\b(slight|slightly|mild|mildly|minor|subtle|tiny|minimal|a bit|little|small|polish|could be|try to|more tight|tighter|slightly off)\b/i;
-  const criticalHazardRegex = /\b(severe|extreme|dangerous|hazard|collaps|buckl|hyperexten|snap|uncontrolled drop|dropping|caving heavily|acute injury|injury risk)\b/i;
-  const majorBreakdownRegex = /\b(half[- ]?rep|half range|worming|bouncing|hitching|heavy kip|excessive swing|major|collapsed|failing to reach|significantly)\b/i;
-
-  for (const comp of realComplaints) {
-    let sev = String(comp.severity || 'minor').toLowerCase().trim();
-    if (!['minor', 'moderate', 'major', 'critical'].includes(sev)) {
-      sev = 'minor';
-    }
-    const textForSev = `${comp.area || ''} ${comp.problem || ''}`.trim();
-    const looksMild = mildQualifierRegex.test(textForSev);
-    const looksCritical = criticalHazardRegex.test(textForSev);
-    const looksMajor = majorBreakdownRegex.test(textForSev);
-
-    if (sev === 'critical') {
-      if (looksMild || !looksCritical || source.camera_angle_ok === false) {
-        sev = looksMajor && !looksMild ? 'major' : 'moderate';
-      }
-    } else if (sev === 'major') {
-      if (looksMild) {
-        sev = 'minor';
-      } else if (!looksMajor && source.camera_angle_ok === false) {
-        sev = 'moderate';
-      }
-    }
-    comp.severity = sev;
-  }
-
-  // 2. Fair Score Calibration (1% to 100% — accurate, balanced, possible to hit 100%):
-  let finalScore;
-  const modelScore = (Number.isFinite(score) && score >= 1 && score <= 100) ? Math.round(score) : null;
-
-  if (realComplaints.length === 0) {
-    // Clean form with no meaningful complaints
-    if (modelScore !== null) {
-      finalScore = modelScore >= 94 ? 100 : Math.max(92, modelScore);
-    } else {
-      finalScore = source.camera_angle_ok === false ? 85 : 100;
-    }
-  } else {
-    // Fair deduction scale matching true mechanical impact:
-    // Minor cue: -3 pts
-    // Moderate flaw (off, not dangerous): -8 pts
-    // Major breakdown (clearly poor mechanics): -15 pts
-    // Critical safety hazard (verified acute injury risk only): -40 pts
-    let totalDeduction = 0;
-    let hasCritical = false;
-    let majorCount = 0;
-    let moderateCount = 0;
-
-    for (const comp of realComplaints) {
-      const sev = comp.severity;
-      if (sev === 'critical') {
-        totalDeduction += 40;
-        hasCritical = true;
-      } else if (sev === 'major') {
-        totalDeduction += 15;
-        majorCount++;
-      } else if (sev === 'moderate') {
-        totalDeduction += 8;
-        moderateCount++;
-      } else {
-        totalDeduction += 3;
-      }
-    }
-
-    let calculatedScore = Math.max(1, 100 - totalDeduction);
-
-    // Reasonable ceiling and floor guards aligned with actual issue severity:
-    // - Critical hazard: 1% - 39% (Dangerous / High Risk)
-    // - 2+ major breakdowns: 42% - 64% (Poor Form)
-    // - 1 major breakdown: 58% - 79% (Needs Refinement / Borderline Poor)
-    // - Moderate flaws only (off, not dangerous): 68% - 92% (Needs Refinement / Good)
-    // - Minor cues only (good, not perfect): 82% - 97% (Good Form / Near-Perfect)
-    const cap = hasCritical
-      ? 39
-      : majorCount >= 2
-      ? 64
-      : majorCount === 1
-      ? 79
-      : 98;
-
-    const floor = hasCritical
-      ? 10
-      : majorCount >= 2
-      ? 42
-      : majorCount === 1
-      ? 58
-      : moderateCount > 0
-      ? Math.max(68, calculatedScore - 4)
-      : Math.max(82, calculatedScore - 4);
-
-    calculatedScore = Math.min(cap, Math.max(floor, calculatedScore));
-
-    if (modelScore !== null) {
-      // Anchor fairly to structured issue severity so an overly harsh raw number
-      // cannot drag good/safe form below its verified severity bracket
-      const anchoredModel =
-        !hasCritical && majorCount === 0 && modelScore < floor
-          ? floor
-          : modelScore;
-      const blended = Math.round(calculatedScore * 0.65 + anchoredModel * 0.35);
-      finalScore = Math.min(cap, Math.max(floor, blended));
-    } else {
-      finalScore = calculatedScore;
-    }
-  }
-
-  finalScore = Math.max(1, Math.min(100, Math.round(finalScore)));
-
-  const windowDuration = Math.max(0.1, fallbackEnd - fallbackStart);
-  const isHold = isStaticHoldExercise(source.exercise_name || exercise, category);
-
-  let finalRepCount = null;
-  let finalHoldTime = null;
-
-  if (isHold) {
-    // Static isometric holds strictly do not count reps:
-    // "If the thing being scored is a static, a hold, then reps will be "N/A" and it'll count the actual time held, not the start and finish time, just the full actual hold time duration."
-    finalRepCount = 'N/A';
-
-    let rawHold = source.hold_time_seconds ?? source.hold_time ?? source.duration_seconds;
-    if (rawHold != null) {
-      let parsedHold = Number(rawHold);
-      if (Number.isFinite(parsedHold) && parsedHold > 0) {
-        // Hold time strictly cannot exceed the analyzed section duration
-        finalHoldTime = Math.min(windowDuration, Math.round(parsedHold * 10) / 10);
-      }
-    }
-
-    // If model didn't provide hold time or returned 0, use measured hold time bounded by section
-    if (finalHoldTime == null || finalHoldTime <= 0) {
-      if (kinematics?.detectedHoldSeconds && kinematics.detectedHoldSeconds > 0) {
-        finalHoldTime = Math.min(windowDuration, Math.round(kinematics.detectedHoldSeconds * 10) / 10);
-      } else {
-        finalHoldTime = Math.round(windowDuration * 10) / 10;
-      }
-    }
-  } else {
-    // Dynamic rep-based exercises:
-    // "If it's reps, it counts reps and the hold time stays as "N/A"."
-    // "And second, the rep or hold time counter has to be real. It counts wrong reps... It adds or takes away from reps constantly... Making it accurate doesn't mean more strict on score"
-    finalHoldTime = 'N/A';
-
-    let rawReps = source.rep_count ?? source.reps ?? source.repetition_count;
-    let modelReps = null;
-    if (rawReps != null) {
-      let parsedReps = Number(rawReps);
-      if (Number.isFinite(parsedReps) && parsedReps >= 0) {
-        modelReps = Math.round(parsedReps);
-      }
-    }
-
-    // Check if the model provided a verified rep_breakdown array
-    const breakdownLength = Array.isArray(source.rep_breakdown) ? source.rep_breakdown.length : 0;
-
-    // Check if the overall assessment or summary explicitly mentions a rep count
-    let textMentionedReps = null;
-    const textBlob = `${source.overall_assessment || ''} ${source.summary || ''} ${source.critique || ''}`;
-    const repMatch = textBlob.match(/\b(?:completed|performed|across all|total of|did)\s+(\d{1,2})\s+(?:reps?|repetitions?|push-?ups?|pull-?ups?|chin-?ups?|dips?|squats?|curls?|rows?|deadlifts?|rdls?|press(?:es)?|bench(?:es)?|snatches?|cleans?|jerks?|lunges?|thrusters?|raises?|fly(?:es|s)?|extensions?|shrugs?|lifts?|pulls?)\b/i);
-    if (repMatch) {
-      const parsedTextReps = parseInt(repMatch[1], 10);
-      if (Number.isFinite(parsedTextReps) && parsedTextReps > 0 && parsedTextReps <= 40) {
-        textMentionedReps = parsedTextReps;
-      }
-    }
-
-    // NEVER let a truncated breakdown or missed phase take away reps that were performed!
-    // Take the maximum of all verified signals so reps are never subtracted
-    const repCandidates = [];
-    if (modelReps !== null && modelReps > 0) repCandidates.push(modelReps);
-    if (breakdownLength > 0) repCandidates.push(breakdownLength);
-    if (textMentionedReps !== null && textMentionedReps > 0) repCandidates.push(textMentionedReps);
-
-    if (repCandidates.length > 0) {
-      finalRepCount = Math.max(...repCandidates);
-    } else if (kinematics?.detectedReps && kinematics.detectedReps > 0) {
-      finalRepCount = kinematics.detectedReps;
-    } else {
-      finalRepCount = 1;
-    }
-  }
-
-  let finalIssues = realComplaints;
-  let finalPriorityFocus = Array.isArray(source.priority_focus)
-    ? source.priority_focus
-    : (Array.isArray(source.cues) ? source.cues : []);
-
-  let finalAssessment = String(
-    source.overall_assessment ||
-    source.summary ||
-    source.critique ||
-    ''
-  ).trim();
-
-  // Format as flawless when score is at least 98% and zero complaints exist
-  if (finalScore >= 98 && realComplaints.length === 0) {
-    finalIssues = [];
-    if (!finalPriorityFocus.length) {
-      finalPriorityFocus = ['Maintain this textbook form and joint alignment as you increase volume.'];
-    }
-    if (!finalAssessment) {
-      finalAssessment = 'Flawless execution. Your posture, alignment, joint tracking, and control were textbook with zero detectable breakdown.';
-    }
-  } else if (!finalAssessment) {
-    finalAssessment = finalScore < 40
-      ? 'High-risk form breakdown detected. Correct the safety issues listed below before adding load or intensity.'
-      : finalScore < 65
-      ? 'Noticeable form breakdowns and compensation detected. Review the listed flaws and focus on clean control.'
-      : finalScore < 80
-      ? 'Decent base with a few areas that are slightly off. Focus on the technical adjustments below.'
-      : 'Good form overall. A small polish on the cue below will bring this right up to textbook execution.';
-  }
-
-  return {
-    camera_angle_ok:
-      source.camera_angle_ok !== false,
-
-    camera_angle_note:
-      String(
-        source.camera_angle_note || ''
-      ),
-
-    score:
-      finalScore,
-
-    rep_count:
-      finalRepCount,
-
-    hold_time_seconds:
-      finalHoldTime,
-
-    active_range_start:
-      source.active_range_start == null ? fallbackStart : Number(source.active_range_start),
-
-    active_range_end:
-      source.active_range_end == null ? fallbackEnd : Number(source.active_range_end),
-
-    overall_assessment:
-      finalAssessment,
-
-    issues:
-      finalIssues,
-
-    priority_focus:
-      finalPriorityFocus,
-  };
 }
 
 
 /**
- * Build multimodal prompt with frame timeline and kinematic telemetry.
+ * Build multimodal prompt with chronological frame timeline and auxiliary telemetry.
  */
 function buildFrameAnalysisPrompt(
   exercise,
@@ -892,7 +625,7 @@ function buildFrameAnalysisPrompt(
   kinematics = null
 ) {
   const kinematicSummary = kinematics?.summary
-    ? `KINEMATIC MOVEMENT ANALYSIS:\n- ${kinematics.summary}\n- Detected movement cycles: ${kinematics.detectedReps ?? 'N/A'}\n- Detected hold duration: ${kinematics.detectedHoldSeconds != null ? kinematics.detectedHoldSeconds + 's' : 'N/A'}`
+    ? `AUXILIARY PIXEL-MOTION SUMMARY:\n- ${kinematics.summary}\n- Pixel-motion candidate cycles: ${kinematics.detectedReps ?? 'N/A'} (${kinematics.repConfidence || 'n/a'} confidence${kinematics.partialCycles ? `, ${kinematics.partialCycles} incomplete excursion` : ''})\n- Pixel-motion stable hold window: ${kinematics.detectedHoldSeconds != null ? kinematics.detectedHoldSeconds + 's' : 'N/A'}${kinematics.holdConfidence ? ` (${kinematics.holdConfidence} confidence)` : ''}`
     : '';
 
   const basePrompt =
@@ -908,26 +641,19 @@ function buildFrameAnalysisPrompt(
   return `
 ${basePrompt}
 
-CHRONOLOGICAL KEYFRAME TIMELINE (FRAME-SKIPPED FOR KEY MOVEMENT PHASES: ${start.toFixed(2)}s to ${end.toFixed(2)}s):
+CHRONOLOGICAL KEYFRAME TIMELINE (${start.toFixed(2)}s to ${end.toFixed(2)}s):
 
 ${frameTimeline}
 
-VERY IMPORTANT ACCURACY & FAIRNESS RULES:
-1. KEY MOVEMENT PHASES PRIORITIZED: The provided frames have been intelligently filtered using frame-skipping to prioritize crucial inflection points (bottom turnaround depth, peak contraction, top lockout) and hold stability while skipping redundant idle/static pause frames.
-2. REAL REP COUNTER (NEVER DROP OR TAKE AWAY REPS): For dynamic movements, count EVERY single repetition the athlete attempts or performs across the video frames from start to finish. If a repetition had cut depth, partial range of motion, soft lockout, slight momentum, or fatigue breakdown near the end, THAT REPETITION STILL FULLY COUNTS AS A REP! Imperfect execution affects the form score, NEVER the rep count! Always count the initial rep and the final rep. Set "rep_count" to the exact total integer count of all repetitions performed. Set "hold_time_seconds": null.
-3. HOLD TIMES (FULL DURATION): For static holds, measure the continuous duration in seconds held strictly within this analyzed section until the athlete completely drops, releases, or touches down. Form adjustments or wobbles do NOT stop the hold timer. Set "hold_time_seconds": number. Set "rep_count": null.
-4. FAIR & ACCURATE SCORE MANDATE (1% TO 100% — BALANCED COACHING CALIBRATION):
-Start by evaluating what the athlete did right. Safe, controlled movement with good range of motion belongs in the 82%–100% range. Do NOT inflate genuinely broken or dangerous form, and do NOT brutally punish clean or mostly solid form over minor stylistic cues or ambiguous camera angles.
-- 95%–100% (Perfect / Near-Perfect): Clean, controlled execution with solid alignment and effective ROM. Award 100% with "issues": [] when reps or hold look genuinely clean and dialed in.
-- 80%–94% (Good Form): Safe, solid mechanics with 1–2 small polish cues ("minor" severity). Good form ALWAYS belongs in the 80s–90s.
-- 65%–79% (Needs Refinement): Form is noticeably off (e.g., moderate depth shortfall, mild-to-moderate elbow flare, soft lockout, mild momentum) WITHOUT injury hazard — keep safe off-form reasonable here.
-- 40%–64% (Poor Form): Clearly sloppy mechanics with major breakdowns (half-reps, heavy bouncing/kipping, collapsing torso/bracing).
-- 1%–39% (Dangerous / High Risk): Reserve strictly for unmistakable, extreme injury risk (severe lower-back collapse under heavy load, severe knee valgus collapse under heavy load, uncontrolled dropping).
-Do NOT label mild/minor cues as "major" or "critical". Leave "issues": [] if no real mechanical flaws are visible.
-5. BOUNDARIES: Only analyze movement within this analyzed section (${start.toFixed(2)}s to ${end.toFixed(2)}s).
+FINAL EXECUTION & ACCURACY RULES:
+1. TEMPORAL SET EVALUATION: Inspect ALL supplied frames from start to finish. Account for changes in mechanics between early and late repetitions (fatigue breakdown or warming into better groove), without judging the entire set solely from one best or worst frame.
+2. STRICT REPETITION CYCLE DETECTION: For dynamic movements, count ONLY legitimate repetitions whose full movement cycle (start -> turnaround -> completion endpoint) is confirmed in the frames. Exclude partial/incomplete reps, movement reversals that do not complete the cycle, setup shifts, shaking, duplicates, and background/bystander motion. Set "rep_count" to 0 if no completed rep can be confirmed.
+3. CONFIRMED HOLD DURATION: For static holds, measure ONLY confirmed time actively maintaining valid position alignment within [${start.toFixed(2)}s, ${end.toFixed(2)}s]. Stop timing on exit, dismount, substantial alignment breakdown, or occlusion — never substitute total video duration.
+4. WEIGHTED FULL-RANGE 1–100 SCORING: Score objectively across the entire 1–100 scale using the weighted rubric without artificial caps, artificial floors, middle-clustering, or double-penalizing one error across categories. Feedback must align logically with the score.
+5. UNCERTAINTY HONESTY: Never fabricate counts, hold times, or unobservable errors when camera angle or frame visibility is insufficient.
 
 OUTPUT RULE:
-Return ONLY valid JSON matching the structure. Do not use markdown. Do not wrap in backticks.
+Return ONLY valid JSON matching the requested structure. Do not use markdown or backticks.
 `;
 }
 
@@ -1268,7 +994,7 @@ export default function FormLab() {
 
   if (!isElite) {
     return (
-      <div className="px-5 safe-bottom pt-2 sm:pt-4">
+      <div className="px-5 pb-4 pt-2 sm:pt-4">
         <PageHeader
           title="Form Analysis"
           subtitle="AI form analysis · Elite feature"
@@ -1955,7 +1681,7 @@ export default function FormLab() {
    */
 
   return (
-    <div ref={containerRef} className="px-5 safe-bottom pt-2 sm:pt-4">
+    <div ref={containerRef} className="px-5 pb-4 pt-2 sm:pt-4">
 
       {/* Header */}
       <PageHeader

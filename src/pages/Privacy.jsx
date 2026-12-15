@@ -165,8 +165,8 @@ export default function Privacy() {
             <strong>Biometric &amp; Visual Media Clarification:</strong> Form Lab videos and Progress Photos are processed programmatically solely to return movement cues, rep/hold measurements, and visual fitness estimates inside your private account. {LEGAL_CONFIG.brandName} does <strong>not</strong> extract or sell government-ID facial recognition templates, does <strong>not</strong> use your photos or videos to identify you across external databases, and does <strong>not</strong> publish your private media publicly.
           </p>
           <p className="text-xs">
-            <strong>AI Data Handling &amp; Non-Sale Guarantee:</strong> Your private workout logs, training videos, chat messages, nutrition records, and progress photos are sent over encrypted server-to-server connections to our contracted AI processing provider (Google Gemini API) solely to generate responses for your session. Your personal data is{' '}
-            <strong>never sold, never shared for cross-context behavioral advertising, never published publicly, and never used by {LEGAL_CONFIG.entityName} to train public AI models</strong>.
+            <strong>AI Data Handling, Zero Training &amp; In-Memory Image Processing:</strong> Your private workout logs, training videos, chat messages, nutrition records, and progress photos are sent exclusively through authenticated server-side endpoints to Google&apos;s Gemini Paid API tier solely to generate responses for your session. Your inputs and photos are{' '}
+            <strong>never sold, never shared for cross-context behavioral advertising, never published publicly, and never used by {LEGAL_CONFIG.entityName} or Google to train AI models</strong>. Uploaded progress photos are retrieved transiently in memory by our server and are not persistently stored on Google servers.
           </p>
         </CardContent>
       </Card>
@@ -185,13 +185,13 @@ export default function Privacy() {
           </p>
           <ul className="space-y-1.5 list-disc list-inside text-xs">
             <li>
-              <strong>Supabase:</strong> Encrypted authentication, PostgreSQL database storage, edge functions, and private cloud media buckets (`user-media`) for avatars, progress photos, and Form Lab uploads.
+              <strong>Supabase:</strong> Encrypted authentication, Row-Level Security (RLS) protected PostgreSQL storage, server-side edge functions, and strictly private cloud media buckets (accessible only to your authenticated account via 60-second expiring signed URLs, with hard deletion of both storage files and database rows when removed or replaced) for avatars, progress photos, and Form Lab uploads.
             </li>
             <li>
               <strong>Stripe:</strong> Payment method collection, 7-day free trial billing, recurring monthly subscription billing, receipts, and webhook lifecycle updates.
             </li>
             <li>
-              <strong>Google Gemini (Server-Side AI):</strong> Encrypted AI processing for Coach Kael coaching, 12-week microcycle generation, Form Lab movement analysis, meal photo nutrition estimation, progress-photo visual body-composition estimation, and UI label translation.
+              <strong>Google Gemini (Server-Side Paid API):</strong> Encrypted AI processing for Coach Kael coaching, 12-week microcycle generation, Form Lab movement analysis, meal photo nutrition estimation, non-medical progress-photo coaching feedback (for eligible 18+ users with explicit consent), and UI label translation.
             </li>
             <li>
               <strong>OpenFoodFacts:</strong> Public nutrition database queried strictly by product barcode digits when you scan packaged food barcodes (no name, email, or account identifiers sent).
@@ -219,7 +219,7 @@ export default function Privacy() {
             <strong>Strictly Necessary Cookies &amp; Local Browser Storage:</strong> {LEGAL_CONFIG.brandName} uses strictly necessary session cookies alongside browser storage (`localStorage`, `sessionStorage`, `IndexedDB`, and Progressive Web App service-worker caches) to keep you signed in across tabs, preserve theme/language/unit settings, cache your active workout program, logs, nutrition entries, Coach Kael history, and progress-photo thumbnails for fast load speeds and offline training continuity, and sync pending offline edits once reconnected. We do <strong>not</strong> use third-party advertising or cross-site tracking cookies. Signing out or deleting your account clears active local session caches, and you may clear browser storage anytime via your browser settings.
           </p>
           <p className="text-xs">
-            <strong>Children Under {LEGAL_CONFIG.minimumAge} (COPPA):</strong> {LEGAL_CONFIG.brandName} is not directed to children under {LEGAL_CONFIG.minimumAge}, and we prohibit accounts for anyone under {LEGAL_CONFIG.minimumAge}. Users aged {LEGAL_CONFIG.minimumAge} to {LEGAL_CONFIG.adultAge - 1} must obtain parent or legal guardian review and permission during onboarding. If you believe a child under {LEGAL_CONFIG.minimumAge} has provided personal data without authorization, contact us immediately and we will promptly delete it.
+            <strong>Children Under {LEGAL_CONFIG.minimumAge} (COPPA) &amp; Youth Safeguards:</strong> {LEGAL_CONFIG.brandName} is not directed to children under {LEGAL_CONFIG.minimumAge}, and account creation is strictly blocked for anyone under {LEGAL_CONFIG.minimumAge}. Users aged {LEGAL_CONFIG.minimumAge} to {LEGAL_CONFIG.adultAge - 1} must obtain parent or legal guardian review and permission during onboarding, receive safe minimum daily calorie protections without extreme deficits, and do not have access to AI Progress Photo Analysis (which is restricted to users 18 and older). If you believe a child under {LEGAL_CONFIG.minimumAge} has provided personal data without authorization, contact us immediately and we will promptly delete it.
           </p>
         </CardContent>
       </Card>

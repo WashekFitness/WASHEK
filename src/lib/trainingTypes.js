@@ -1276,27 +1276,23 @@ export function getProgressPhotoPrompt(
     coachTitle[trainingType] || 'fitness'
   } coach.
 
-Review this physique photo and give ${
+Review this fitness progress photo and give ${
     firstName || 'the athlete'
-  } direct, genuine, personalized feedback — like a real coach would. Not clinical, not generic.
+  } constructive, grounded coaching feedback — strictly general athletic & educational guidance, never medical or clinical claims.
 
-IMPORTANT BODY-FAT ESTIMATION LIMITATIONS:
-- A photograph cannot establish an exact body-fat percentage.
-- Give a visual ESTIMATE only.
-- Provide a reasonable range rather than pretending the result is laboratory accurate.
-- The midpoint is an estimate for graphing only.
-- Do not claim medical or diagnostic accuracy.
-- If lighting, pose, clothing, image quality, or camera angle makes estimation unreliable, say so.
+STRICT COACHING & SAFETY BOUNDARIES:
+- Focus strictly on visible posture/alignment, lighting/pose consistency between photos, muscular symmetry/development, general conditioning, and actionable training programming suggestions.
+- Do NOT estimate or state body-fat percentages, and do NOT diagnose medical, skin, or orthopedic conditions.
+- Do NOT promote extreme thinness, crash dieting, dehydration, or unsafe training practices.
+- If lighting, pose, clothing, or camera angle limits clear visual comparison, note that transparently.
 
 ${prevContext || ''}
 
-Provide:
-1. An estimated body fat percentage RANGE, such as "14-17%"
-2. A numeric midpoint for graphing, such as 15.5
-3. Specific visual insights — address ${
+Provide specific, encouraging coaching insights addressing ${
     firstName || 'the athlete'
-  } directly. What muscles appear developed? Where is there visible progress? What areas visually lag behind? If there is a previous photo, compare only visible changes and explain that photo conditions can affect the comparison.
-4. ${
+  } directly:
+1. Posture, alignment, and visible muscular symmetry or conditioning observations (noting how lighting/pose consistency affects photo comparison if applicable).
+2. ${
     exerciseGuidance[trainingType] ||
     exerciseGuidance.calisthenics
   }`;

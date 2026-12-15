@@ -175,7 +175,11 @@ export function isStaticHoldExercise(exerciseName = '', category = '') {
     'crusher',
     'thruster',
     'pull',
+    'wiper',
+    'flag',
   ];
+  // Note: "human flag" is a hold, whereas "dragon flag" is dynamic
+  if (normalized.includes('human flag')) return true;
   if (dynamicDisqualifiers.some((d) => normalized.includes(d))) {
     return false;
   }
@@ -191,10 +195,11 @@ export function isStaticHoldExercise(exerciseName = '', category = '') {
     'v-sit',
     'vsit',
     'manna',
-    'flag',
     'lever',
     'planche',
     'handstand',
+    'isometric',
+    'static',
   ];
 
   return staticPatterns.some((p) => normalized.includes(p));
@@ -221,7 +226,229 @@ export function hasCalisthenics(
   );
 }
 
-// ── Kinematic motion & cycle analysis for exact rep & hold detection ──
+// ── Weighted Scoring Model (100% total) ──────────
+
+export const DEFAULT_CATEGORY_WEIGHTS = {
+  mechanics_technique: 0.30,
+  rom_completion: 0.20,
+  alignment_positioning: 0.20,
+  stability_control: 0.15,
+  tempo_execution: 0.10,
+  set_consistency: 0.05,
+};
+
+export const HOLD_CATEGORY_WEIGHTS = {
+  mechanics_technique: 0.25,
+  rom_completion: 0.10,
+  alignment_positioning: 0.25,
+  stability_control: 0.25,
+  tempo_execution: 0.05,
+  set_consistency: 0.10,
+};
+
+export const EXPLOSIVE_CATEGORY_WEIGHTS = {
+  mechanics_technique: 0.35,
+  rom_completion: 0.15,
+  alignment_positioning: 0.20,
+  stability_control: 0.15,
+  tempo_execution: 0.10,
+  set_consistency: 0.05,
+};
+
+export function getExerciseScoringWeights(exerciseName = '', category = 'dynamic') {
+  const isHold = isStaticHoldExercise(exerciseName, category);
+  if (isHold) {
+    return { ...HOLD_CATEGORY_WEIGHTS };
+  }
+  const normalized = String(exerciseName || '').toLowerCase();
+  if (/\b(clean|snatch|jerk|swing|thruster|muscle[- ]?up|jump)\b/.test(normalized)) {
+    return { ...EXPLOSIVE_CATEGORY_WEIGHTS };
+  }
+  return { ...DEFAULT_CATEGORY_WEIGHTS };
+}
+
+// ── Exercise-Specific Biomechanical Standards ──────────
+
+export function getExerciseBiomechanicalProfile(exerciseName = '', category = 'dynamic') {
+  const ex = String(exerciseName || '').trim().toLowerCase();
+  const isHold = isStaticHoldExercise(exerciseName, category);
+
+  if (isHold) {
+    if (ex.includes('handstand')) {
+      return {
+        family: 'Handstand / Inverted Balance Hold',
+        criteria:
+          'Wrist/finger balance over base of support, fully locked elbows, elevated/pushed shoulders, stacked ribcage over pelvis (avoiding excessive lower-back banana arch), tight line through legs/toes, and sustained balance without stepping/kicking down.',
+        holdRule:
+          'Start timer only once balanced/established (after kick-up settle); stop when athlete steps down, drops, collapses elbow/shoulder alignment substantially, or exits frame.',
+      };
+    }
+    if (ex.includes('planche')) {
+      return {
+        family: 'Planche Hold',
+        criteria:
+          'Locked straight elbows, strong scapular protraction and depression, appropriate shoulder lean ahead of wrists, posterior pelvic tilt (hollow lumbar without lower-back sag), and clean target progression shape (tuck, straddle, or full).',
+        holdRule:
+          'Count confirmed duration holding elevated body off support with required elbow lockout and line; stop when feet touch down, elbows collapse, or hip line drops substantially.',
+      };
+    }
+    if (ex.includes('lever')) {
+      return {
+        family: 'Lever Hold (Front / Back)',
+        criteria:
+          'Straight-arm elbow lockout, active scapular depression/retraction (front lever) or protraction/depression stability (back lever), horizontal torso/hip line for the intended progression without hip pike or sag.',
+        holdRule:
+          'Count confirmed time maintaining horizontal progression angle and straight arms; stop when hips drop steeply below tolerance, arms bend significantly, or athlete dismounts.',
+      };
+    }
+    if (ex.includes('l-sit') || ex.includes('v-sit') || ex.includes('lsit') || ex.includes('vsit')) {
+      return {
+        family: 'L-Sit / V-Sit Compression Hold',
+        criteria:
+          'Locked elbows, strong shoulder depression (chest lifted away from shoulders), pelvis supported off floor/parallettes, hip compression raising legs to horizontal (L-sit) or higher (V-sit) with straight knees.',
+        holdRule:
+          'Count confirmed time legs and hips remain elevated at target angle; stop when heels/hips touch down or legs drop far below horizontal.',
+      };
+    }
+    if (ex.includes('wall sit')) {
+      return {
+        family: 'Wall Sit',
+        criteria:
+          'Back flat against wall, thighs near parallel to floor (~90° knee flexion), shins vertical, knees tracking over toes (no inward collapse), heels planted, hands off thighs.',
+        holdRule:
+          'Count confirmed time seated at required depth with back supported and hands off legs; stop when athlete rises early, collapses, or pushes off knees.',
+      };
+    }
+    if (ex.includes('dead hang') || ex.includes('farmer')) {
+      return {
+        family: ex.includes('farmer') ? "Farmer's Hold" : 'Dead Hang / Passive-Active Hang',
+        criteria:
+          'Symmetric grip, controlled shoulder capsule engagement (no jerky swinging), braced trunk, feet fully clear of floor (dead hang) or upright braced posture with packed shoulders (farmer hold).',
+        holdRule:
+          'Count confirmed time fully suspended / holding load in position; stop when feet touch down, hands release, or load is lowered.',
+      };
+    }
+    if (ex.includes('hollow')) {
+      return {
+        family: 'Hollow Body Hold',
+        criteria:
+          'Lower lumbar spine pressed flat against floor (no gap/arch), shoulder blades lifted, posterior pelvic tilt, straight legs held at height sustainable without lumbar lift.',
+        holdRule:
+          'Count confirmed time lower back stays anchored with limbs elevated; stop when heels/shoulders rest down or lumbar arches off floor.',
+      };
+    }
+    return {
+      family: 'Plank / Isometric Trunk Hold',
+      criteria:
+        'Neutral head-to-heel/knee spinal alignment, ribs stacked over pelvis, glutes/abs braced without hip sagging or high piking, stacked shoulders/elbows/wrists with active floor push.',
+      holdRule:
+        'Start timer once set in alignment; minor natural breathing/tremor micro-adjustments are fine, but stop when knees/hips drop, substantial hip sag/pike collapse occurs, or athlete exits.',
+    };
+  }
+
+  if (/\b(squat|lunge|leg press)\b/.test(ex)) {
+    return {
+      family: 'Knee-Dominant Squat / Lunge Pattern',
+      criteria:
+        'Variation-appropriate stance and torso angle (e.g., upright front/goblet/split squat vs hip-hinged low-bar back squat), controlled descent to target depth for the variation and visible mobility, knees tracking aligned with toes (evaluating inward valgus cave fairly), midfoot/heel stability, neutral lumbar control, and complete return to tall standing lockout.',
+      cycleRule:
+        '1 confirmed rep = clear descent from standing starting position -> bottom depth reversal -> full ascent back to upright hip/knee extension. Exclude half-reps/unreturned descents and setup adjustments.',
+    };
+  }
+  if (/\b(deadlift|rdl|romanian|good morning|hip thrust|swing)\b/.test(ex)) {
+    return {
+      family: 'Hip-Hinge / Deadlift Pattern',
+      criteria:
+        'Variation-specific setup (conventional vs sumo vs RDL vs trap bar vs hip thrust), neutral lumbar and thoracic bracing under load, bar/bell tracking close over midfoot/legs without forward drift, synchronized hip-and-chest rise without early hip shoot-up or hitching, clean upright lockout without excessive lumbar hyperextension, and controlled return.',
+      cycleRule:
+        '1 confirmed rep = clean initiation from floor/hang/bench -> full lockout/extension endpoint -> controlled return (or start-to-lockout for single/dead-stop reps). Exclude bar-rolling, hitching half-lifts, or setup shakes.',
+    };
+  }
+  if (/\b(bench|dumbbell press|incline.*press|fly)\b/.test(ex)) {
+    return {
+      family: 'Horizontal Press / Chest Pattern',
+      criteria:
+        'Packed/retracted scapulae and stable shoulder position on bench, variation-appropriate grip and elbow angle (controlled ~45–60° tuck rather than excessive flare), stacked wrists/forearms over elbows, controlled eccentric without chest bouncing, even press path, and full elbow extension.',
+      cycleRule:
+        '1 confirmed rep = controlled lowering from lockout/top position -> chest/bottom turnaround -> full controlled press back to top lockout. Exclude unrack/rerack or partial quarter-presses.',
+    };
+  }
+  if (/\b(overhead press|shoulder press|arnold|pike push|handstand push|hspu)\b/.test(ex)) {
+    return {
+      family: 'Vertical Overhead Press Pattern',
+      criteria:
+        'Stacked wrists and vertical forearms under load, clear head-through bar/body path, active ribcage/glute brace preventing excessive lower-back arch, strict lower body (unless push-press variation), and balanced overhead lockout with shoulders active.',
+      cycleRule:
+        '1 confirmed rep = start position -> full overhead lockout -> controlled return (or inverted descent -> bottom contact/depth -> full elbow lockout for HSPU/pike). Exclude partial pushes.',
+    };
+  }
+  if (/\b(push-?up|dip)\b/.test(ex)) {
+    return {
+      family: 'Bodyweight Push-Up / Dip Pattern',
+      criteria:
+        'Solid plank/hollow trunk alignment (push-ups) or stable depressed shoulder/torso angle (dips), variation-specific lean/grip (e.g., pseudo-planche forward lean, diamond narrow grip), controlled descent to proper depth (chest near floor or shoulders below elbows on dips) with controlled elbow path, and full top lockout.',
+      cycleRule:
+        '1 confirmed rep = clean descent from top support -> full depth turnaround -> full press back to straight-arm lockout. Exclude worming half-dips or quick plank shifts.',
+    };
+  }
+  if (/\b(pull-?up|chin-?up|muscle-?up|pulldown|row|face pull)\b/.test(ex)) {
+    return {
+      family: 'Pulling / Row / Muscle-Up Pattern',
+      criteria:
+        'Controlled start (dead-hang/full arm extension where variation calls for it), active scapular depression/retraction initiating the pull without excessive kip/torso heave, clean pulling trajectory to top endpoint (chin/chest to bar, dip lockout on muscle-up, bar/handles to torso on rows), and controlled eccentric lowering.',
+      cycleRule:
+        '1 confirmed rep = start position -> clear concentric pull reaching top endpoint -> controlled return to extension. Exclude micro scapular shrugs (unless specifically Scapular Pull-ups) or failed/partial pulls.',
+    };
+  }
+  if (/\b(clean|snatch|jerk|thruster)\b/.test(ex)) {
+    return {
+      family: 'Olympic / Explosive Lift Pattern',
+      criteria:
+        'Disciplined start/first pull keeping bar close, explosive triple extension timing in second pull, fast pull-under and stable receiving rack/overhead position, and controlled stand-up/finish without unsafe press-outs or loss of balance.',
+      cycleRule:
+        '1 confirmed rep = lift initiation -> pull/catch -> full standing stabilization at completion.',
+    };
+  }
+  if (/\b(curl|extension|crusher|raise|shrug|calf)\b/.test(ex)) {
+    return {
+      family: 'Isolation / Accessory Pattern',
+      criteria:
+        'Stable proximal joint/torso anchor (minimizing hip swing or momentum cheating), targeted joint isolation through full lengthened-to-shortened ROM, and controlled eccentric lowering.',
+      cycleRule:
+        '1 confirmed rep = full start extension/length -> peak contraction turnaround -> controlled return to start.',
+    };
+  }
+  if (/\b(leg raise|toes to bar|wiper|dragon flag|nordic)\b/.test(ex)) {
+    return {
+      family: 'Core / Posterior Dynamic Pattern',
+      criteria:
+        'Controlled spine/pelvis tension without reckless swing momentum, target range attainment (e.g. toes/legs raised cleanly, body rigid on dragon flag/nordic), and controlled lowering.',
+      cycleRule:
+        '1 confirmed rep = clean start position -> target peak/extension turnaround -> controlled return.',
+    };
+  }
+  return {
+    family: 'Exercise-Specific Movement Analysis',
+    criteria:
+      'Identify the exact exercise and variation shown, then evaluate setup, posture, joint alignment, full variation-appropriate ROM, stability/control, tempo, and consistency across all visible repetitions.',
+    cycleRule:
+      '1 confirmed rep = clear initiation from start position -> movement turnaround -> return/completion at the required endpoint. Never count adjustments, shaking, partial failures, or bystanders.',
+  };
+}
+
+// ── Kinematic motion & cycle analysis for auxiliary telemetry ──────────
+
+function smoothSeries(arr) {
+  const n = arr.length;
+  const out = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const prev = arr[Math.max(0, i - 1)];
+    const curr = arr[i];
+    const next = arr[Math.min(n - 1, i + 1)];
+    out[i] = (prev + curr * 2 + next) / 4;
+  }
+  return out;
+}
 
 export function computeKinematicMetrics(
   samples,
@@ -231,142 +458,317 @@ export function computeKinematicMetrics(
   if (!Array.isArray(samples) || samples.length < 2) {
     return {
       detectedReps: null,
+      repConfidence: 'low',
+      partialCycles: 0,
       detectedHoldSeconds: null,
+      attemptSeconds: null,
+      holdConfidence: 'low',
+      holdIntervals: [],
       repTimelines: [],
       summary: '',
     };
   }
 
   const n = samples.length;
-  const smoothedY = [];
-  const smoothedEnergy = [];
+  const rawY = samples.map((s) => Number(s.verticalCentroid ?? 0.5));
+  const rawEnergy = samples.map((s) => {
+    const ce = s.centerEnergy;
+    const me = Number(s.motionEnergy ?? 0);
+    const be = s.borderEnergy;
+    if (Number.isFinite(ce)) {
+      // Suppress edge/bystander spikes when center of frame is mostly stationary
+      if (Number.isFinite(be) && be > ce * 2.0 && ce < 0.015) {
+        return ce * 0.5;
+      }
+      return ce;
+    }
+    return me;
+  });
 
-  for (let i = 0; i < n; i++) {
-    const prev = samples[Math.max(0, i - 1)];
-    const curr = samples[i];
-    const next = samples[Math.min(n - 1, i + 1)];
-
-    smoothedY.push(
-      (prev.verticalCentroid + curr.verticalCentroid * 2 + next.verticalCentroid) / 4
-    );
-    smoothedEnergy.push(
-      (prev.motionEnergy + curr.motionEnergy * 2 + next.motionEnergy) / 4
-    );
-  }
+  const smoothedY = smoothSeries(rawY);
+  const smoothedEnergy = smoothSeries(rawEnergy);
 
   const avgY = smoothedY.reduce((a, b) => a + b, 0) / n;
+  const minY = Math.min(...smoothedY);
+  const maxY = Math.max(...smoothedY);
+  const rangeY = maxY - minY;
   const varianceY = smoothedY.reduce((acc, val) => acc + Math.pow(val - avgY, 2), 0) / n;
   const stdY = Math.sqrt(varianceY);
   const avgEnergy = smoothedEnergy.reduce((a, b) => a + b, 0) / n;
+  const safeWindow = Math.max(0.1, Number(windowDuration) || (samples[n - 1].timestamp - samples[0].timestamp) || 0.1);
 
   if (category === 'hold') {
-    // For static isometric holds: identify the continuous stable window
-    const stabilityThreshold = Math.max(0.015, avgEnergy * 0.85);
-    let bestHoldStart = samples[0].timestamp;
-    let bestHoldEnd = samples[n - 1].timestamp;
-    let maxHoldDuration = 0;
-    let currentStart = null;
+    // Static hold: distinguish total window, active attempt, and confirmed low-motion intervals.
+    // Never default hold duration to elapsed video duration.
+    const stabilityCeiling = Math.min(0.055, Math.max(0.014, avgEnergy * 1.15));
+    const intervals = [];
+    let currentStartIdx = null;
+    let glitchRun = 0;
 
     for (let i = 0; i < n; i++) {
-      const isStable = smoothedEnergy[i] <= stabilityThreshold;
+      const e = smoothedEnergy[i];
+      // Check dark occlusion / frame dropout if luminanceMean exists
+      const darkOccluded = Number.isFinite(samples[i].luminanceMean) && samples[i].luminanceMean < 0.03;
+      const isStable = !darkOccluded && e <= stabilityCeiling;
+
       if (isStable) {
-        if (currentStart === null) currentStart = samples[i].timestamp;
+        if (currentStartIdx === null) {
+          currentStartIdx = i;
+        }
+        glitchRun = 0;
       } else {
-        if (currentStart !== null) {
-          const dur = samples[i].timestamp - currentStart;
-          if (dur > maxHoldDuration) {
-            maxHoldDuration = dur;
-            bestHoldStart = currentStart;
-            bestHoldEnd = samples[i].timestamp;
+        // Allow isolated 1-sample wobble (slight balance adjustment), terminate on sustained motion
+        if (currentStartIdx !== null) {
+          glitchRun += 1;
+          const isSevereBreak = e > stabilityCeiling * 2.2 || darkOccluded;
+          if (glitchRun >= 2 || isSevereBreak) {
+            const endIdx = Math.max(currentStartIdx, i - glitchRun);
+            const dur = samples[endIdx].timestamp - samples[currentStartIdx].timestamp;
+            if (dur >= 0.4) {
+              intervals.push({
+                start: Number(samples[currentStartIdx].timestamp.toFixed(2)),
+                end: Number(samples[endIdx].timestamp.toFixed(2)),
+                duration: Number(dur.toFixed(2)),
+              });
+            }
+            currentStartIdx = null;
+            glitchRun = 0;
           }
-          currentStart = null;
         }
       }
     }
 
-    if (currentStart !== null) {
-      const dur = samples[n - 1].timestamp - currentStart;
-      if (dur > maxHoldDuration) {
-        maxHoldDuration = dur;
-        bestHoldStart = currentStart;
-        bestHoldEnd = samples[n - 1].timestamp;
+    if (currentStartIdx !== null) {
+      const endIdx = Math.max(currentStartIdx, n - 1 - glitchRun);
+      const dur = samples[endIdx].timestamp - samples[currentStartIdx].timestamp;
+      if (dur >= 0.4) {
+        intervals.push({
+          start: Number(samples[currentStartIdx].timestamp.toFixed(2)),
+          end: Number(samples[endIdx].timestamp.toFixed(2)),
+          duration: Number(dur.toFixed(2)),
+        });
       }
     }
 
-    const detectedHoldSeconds = Math.max(
-      0.5,
-      Math.min(windowDuration, maxHoldDuration > 0 ? maxHoldDuration : windowDuration * 0.95)
+    const bestInterval = intervals.reduce(
+      (best, cur) => (cur.duration > best.duration ? cur : best),
+      { start: samples[0].timestamp, end: samples[0].timestamp, duration: 0 }
     );
+
+    // If every frame has high chaotic motion, do NOT fabricate hold time
+    const allChaotic = avgEnergy > 0.06 && bestInterval.duration < 0.5;
+    const detectedHoldSeconds = allChaotic
+      ? 0
+      : Number(Math.min(safeWindow, bestInterval.duration).toFixed(1));
+
+    const holdConfidence =
+      bestInterval.duration >= 1.5
+        ? 'high'
+        : bestInterval.duration >= 0.5
+          ? 'moderate'
+          : 'low';
 
     return {
       detectedReps: null,
-      detectedHoldSeconds: Number(detectedHoldSeconds.toFixed(1)),
+      repConfidence: null,
+      partialCycles: 0,
+      detectedHoldSeconds,
+      attemptSeconds: Number(safeWindow.toFixed(1)),
+      holdConfidence,
+      holdIntervals: intervals,
       repTimelines: [],
-      summary: `Kinematically tracked hold stability: ${bestHoldStart.toFixed(2)}s to ${bestHoldEnd.toFixed(2)}s (${detectedHoldSeconds.toFixed(1)}s)`,
+      summary:
+        detectedHoldSeconds > 0
+          ? `Kinematic stability window: ${bestInterval.start.toFixed(2)}s–${bestInterval.end.toFixed(2)}s (${detectedHoldSeconds.toFixed(1)}s, ${holdConfidence} confidence; verify exact alignment visually).`
+          : `No sustained low-motion isometric window confirmed in pixel telemetry (verify hold posture visually).`,
     };
   }
 
-  // Dynamic movement cycle detection (reps)
-  const peaks = [];
-  const troughs = [];
-  const minDistanceSamples = Math.max(2, Math.round(n / Math.max(1, windowDuration / 0.8)));
+  // Dynamic movement cycle detection (strict phase-pairing + hysteresis amplitude filter)
+  const effectiveRange = Math.max(rangeY, stdY * 2.2);
+  if (effectiveRange < 0.032 && avgEnergy < 0.012) {
+    return {
+      detectedReps: 0,
+      repConfidence: 'low',
+      partialCycles: 0,
+      detectedHoldSeconds: null,
+      attemptSeconds: null,
+      holdConfidence: null,
+      holdIntervals: [],
+      repTimelines: [],
+      summary: 'Minimal vertical movement variance detected; inspect frames carefully to confirm whether any full repetition occurred.',
+    };
+  }
 
-  for (let i = 1; i < n - 1; i++) {
-    const isLocalMax = smoothedY[i] > smoothedY[i - 1] && smoothedY[i] >= smoothedY[i + 1];
-    const isLocalMin = smoothedY[i] < smoothedY[i - 1] && smoothedY[i] <= smoothedY[i + 1];
+  const minProminence = Math.max(0.024, effectiveRange * 0.28);
+  const extrema = []; // chronological list of alternating peaks ('max') and troughs ('min')
 
-    if (isLocalMax && Math.abs(smoothedY[i] - avgY) > stdY * 0.3) {
-      if (peaks.length === 0 || i - peaks[peaks.length - 1].index >= minDistanceSamples) {
-        peaks.push({ index: i, timestamp: samples[i].timestamp, value: smoothedY[i] });
+  // Hysteresis turning-point detector starting from index 0 (handles boundary peaks/troughs,
+  // flat rest intervals, and mid-rep pauses without spurious jitter extrema).
+  let dir = null;
+  let initMinVal = smoothedY[0];
+  let initMinIdx = 0;
+  let initMaxVal = smoothedY[0];
+  let initMaxIdx = 0;
+  let candVal = smoothedY[0];
+  let candIdx = 0;
+
+  for (let i = 1; i < n; i++) {
+    const y = smoothedY[i];
+    if (dir === null) {
+      if (y < initMinVal) {
+        initMinVal = y;
+        initMinIdx = i;
       }
-    }
-    if (isLocalMin && Math.abs(smoothedY[i] - avgY) > stdY * 0.3) {
-      if (troughs.length === 0 || i - troughs[troughs.length - 1].index >= minDistanceSamples) {
-        troughs.push({ index: i, timestamp: samples[i].timestamp, value: smoothedY[i] });
+      if (y > initMaxVal) {
+        initMaxVal = y;
+        initMaxIdx = i;
+      }
+      if (y - initMinVal >= minProminence) {
+        extrema.push({
+          index: initMinIdx,
+          timestamp: samples[initMinIdx].timestamp,
+          value: initMinVal,
+          type: 'min',
+        });
+        dir = 'up';
+        candVal = y;
+        candIdx = i;
+      } else if (initMaxVal - y >= minProminence) {
+        extrema.push({
+          index: initMaxIdx,
+          timestamp: samples[initMaxIdx].timestamp,
+          value: initMaxVal,
+          type: 'max',
+        });
+        dir = 'down';
+        candVal = y;
+        candIdx = i;
+      }
+    } else if (dir === 'up') {
+      if (y > candVal + 1e-4) {
+        candVal = y;
+        candIdx = i;
+      } else if (candVal - y >= minProminence) {
+        const dt = samples[candIdx].timestamp - extrema[extrema.length - 1].timestamp;
+        if (dt >= 0.2) {
+          extrema.push({
+            index: candIdx,
+            timestamp: samples[candIdx].timestamp,
+            value: candVal,
+            type: 'max',
+          });
+          dir = 'down';
+          candVal = y;
+          candIdx = i;
+        }
+      }
+    } else if (dir === 'down') {
+      if (y < candVal - 1e-4) {
+        candVal = y;
+        candIdx = i;
+      } else if (y - candVal >= minProminence) {
+        const dt = samples[candIdx].timestamp - extrema[extrema.length - 1].timestamp;
+        if (dt >= 0.2) {
+          extrema.push({
+            index: candIdx,
+            timestamp: samples[candIdx].timestamp,
+            value: candVal,
+            type: 'min',
+          });
+          dir = 'up';
+          candVal = y;
+          candIdx = i;
+        }
       }
     }
   }
 
-  const energyPeaks = [];
-  for (let i = 1; i < n - 1; i++) {
-    if (
-      smoothedEnergy[i] > smoothedEnergy[i - 1] &&
-      smoothedEnergy[i] >= smoothedEnergy[i + 1] &&
-      smoothedEnergy[i] > avgEnergy * 0.55
-    ) {
-      if (
-        energyPeaks.length === 0 ||
-        samples[i].timestamp - energyPeaks[energyPeaks.length - 1].timestamp >= 0.7
-      ) {
-        energyPeaks.push({ timestamp: samples[i].timestamp });
-      }
+  // Close trailing return/turnaround at the end of the sequence if significant
+  if (dir !== null && extrema.length > 0) {
+    const last = extrema[extrema.length - 1];
+    const finalType = dir === 'up' ? 'max' : 'min';
+    const dt = samples[candIdx].timestamp - last.timestamp;
+    const excursion = Math.abs(candVal - last.value);
+    if (finalType !== last.type && excursion >= minProminence && dt >= 0.2) {
+      extrema.push({
+        index: candIdx,
+        timestamp: samples[candIdx].timestamp,
+        value: candVal,
+        type: finalType,
+      });
     }
   }
 
-  const inflectionCycles = Math.min(peaks.length, troughs.length);
-  const energyRepEstimate = Math.round(energyPeaks.length / 2);
+  // A full movement cycle requires at least 3 alternating extrema (start baseline -> turnaround -> return baseline),
+  // meaning step 2 indices per complete cycle: E0 -> E1 -> E2, E2 -> E3 -> E4, etc.
+  const confirmedTimelines = [];
+  let partialCycles = 0;
 
-  let detectedReps = inflectionCycles;
-  if (detectedReps === 0 && energyRepEstimate > 0) {
-    detectedReps = energyRepEstimate;
-  } else if (detectedReps > 0 && energyRepEstimate > 0 && Math.abs(detectedReps - energyRepEstimate) <= 2) {
-    detectedReps = Math.max(detectedReps, energyRepEstimate);
+  if (extrema.length >= 3) {
+    // Dominant inflection polarity is whichever moves farthest from starting extremum
+    const startPolarity = extrema[0].type;
+    let idx = 0;
+    while (idx + 2 < extrema.length) {
+      const eStart = extrema[idx];
+      const eInflect = extrema[idx + 1];
+      const eEnd = extrema[idx + 2];
+
+      if (eStart.type !== startPolarity) {
+        idx += 1;
+        continue;
+      }
+
+      const leg1 = Math.abs(eInflect.value - eStart.value);
+      const leg2 = Math.abs(eEnd.value - eInflect.value);
+      const cycleDur = eEnd.timestamp - eStart.timestamp;
+      // Return leg must recover at least 55% of the excursion so partial unreturned half-reps don't count
+      const ratio = leg1 > 0 ? leg2 / leg1 : 0;
+
+      if (cycleDur >= 0.45 && leg1 >= minProminence && ratio >= 0.55) {
+        confirmedTimelines.push({
+          rep: confirmedTimelines.length + 1,
+          startTimestamp: Number(eStart.timestamp.toFixed(2)),
+          inflectionTimestamp: Number(eInflect.timestamp.toFixed(2)),
+          completionTimestamp: Number(eEnd.timestamp.toFixed(2)),
+          confidence: ratio >= 0.75 && leg1 >= minProminence * 1.25 ? 'high' : 'moderate',
+        });
+        idx += 2;
+      } else {
+        partialCycles += 1;
+        idx += 1;
+      }
+    }
+    if (extrema.length - idx === 2) {
+      partialCycles += 1;
+    }
+  } else if (extrema.length === 2) {
+    partialCycles = 1;
   }
 
-  const maxPossibleReps = Math.max(1, Math.floor(windowDuration / 1.0));
-  detectedReps = Math.min(detectedReps, maxPossibleReps);
+  const maxPhysicalReps = Math.max(0, Math.floor(safeWindow / 0.45));
+  const detectedReps = Math.min(confirmedTimelines.length, maxPhysicalReps);
+  const repConfidence =
+    detectedReps > 0 && effectiveRange >= 0.055 && confirmedTimelines.every((r) => r.confidence === 'high')
+      ? 'high'
+      : detectedReps > 0
+        ? 'moderate'
+        : 'low';
 
-  const repTimelines = peaks.map((p, idx) => ({
-    rep: idx + 1,
-    inflectionTimestamp: Number(p.timestamp.toFixed(2)),
-  }));
-
-  const summary = `Kinematically verified ${detectedReps} movement cycle(s) in analyzed section.`;
+  const summary =
+    detectedReps > 0
+      ? `Kinematic phase signal suggests ~${detectedReps} full turnaround-and-return cycle(s)${partialCycles > 0 ? ` and ${partialCycles} partial/unreturned excursion(s)` : ''} (${repConfidence} signal clarity — verify visually across frames).`
+      : `No full bidirectional rep cycles confirmed in pixel telemetry${partialCycles > 0 ? ` (${partialCycles} incomplete excursion detected)` : ''}; count ONLY confirmed completed repetitions visible in frames.`;
 
   return {
     detectedReps,
+    repConfidence,
+    partialCycles,
     detectedHoldSeconds: null,
-    repTimelines,
+    attemptSeconds: null,
+    holdConfidence: null,
+    holdIntervals: [],
+    repTimelines: confirmedTimelines.slice(0, detectedReps),
     summary,
   };
 }
@@ -377,34 +779,29 @@ export function prioritizeKeyframeIndices(
   samples,
   category = 'dynamic',
   windowDuration = 10,
-  targetCount = 14
+  targetCount = 16
 ) {
   if (!Array.isArray(samples) || samples.length <= targetCount) {
     return (samples || []).map((s, idx) => ({
       sampleIndex: idx,
       keyframeNumber: idx + 1,
       timestamp: s.timestamp,
-      phase: s.phase || (idx === 0 ? 'Movement Setup / Initiation' : idx === samples.length - 1 ? 'Final Rep Completion' : 'Movement Phase'),
+      phase:
+        s.phase ||
+        (idx === 0
+          ? 'Window Start / Setup'
+          : idx === samples.length - 1
+            ? 'Window End'
+            : 'Movement Sequence'),
       priority: 100,
     }));
   }
 
   const n = samples.length;
-  const smoothedY = [];
-  const smoothedEnergy = [];
-
-  for (let i = 0; i < n; i++) {
-    const prev = samples[Math.max(0, i - 1)];
-    const curr = samples[i];
-    const next = samples[Math.min(n - 1, i + 1)];
-
-    smoothedY.push(
-      (prev.verticalCentroid + curr.verticalCentroid * 2 + next.verticalCentroid) / 4
-    );
-    smoothedEnergy.push(
-      (prev.motionEnergy + curr.motionEnergy * 2 + next.motionEnergy) / 4
-    );
-  }
+  const rawY = samples.map((s) => Number(s.verticalCentroid ?? 0.5));
+  const rawEnergy = samples.map((s) => Number(s.centerEnergy ?? s.motionEnergy ?? 0));
+  const smoothedY = smoothSeries(rawY);
+  const smoothedEnergy = smoothSeries(rawEnergy);
 
   const avgY = smoothedY.reduce((a, b) => a + b, 0) / n;
   const varianceY = smoothedY.reduce((acc, val) => acc + Math.pow(val - avgY, 2), 0) / n;
@@ -413,99 +810,88 @@ export function prioritizeKeyframeIndices(
 
   const keyframeMap = new Map(); // index -> { priority, phase }
 
-  // 1. Always prioritize movement boundaries
-  keyframeMap.set(0, { priority: 95, phase: 'Movement Setup / Initiation' });
-  keyframeMap.set(n - 1, { priority: 95, phase: 'Final Rep Lockout / Completion' });
+  // 1. Always preserve start and end boundaries
+  keyframeMap.set(0, { priority: 98, phase: 'Window Start / Initial Setup' });
+  keyframeMap.set(n - 1, { priority: 98, phase: 'Window End / Final State' });
 
   if (category === 'hold') {
-    // Static isometric holds:
-    const stabilityThreshold = Math.max(0.015, avgEnergy * 0.85);
-    let holdIndices = [];
+    const stabilityCeiling = Math.min(0.055, Math.max(0.015, avgEnergy * 1.15));
+    const holdIndices = [];
     for (let i = 0; i < n; i++) {
-      if (smoothedEnergy[i] <= stabilityThreshold) {
+      if (smoothedEnergy[i] <= stabilityCeiling) {
         holdIndices.push(i);
       }
     }
-    if (holdIndices.length < 3) {
-      holdIndices = samples.map((_, i) => i);
+
+    if (holdIndices.length >= 2) {
+      const entryIdx = holdIndices[0];
+      const exitIdx = holdIndices[holdIndices.length - 1];
+      if (!keyframeMap.has(entryIdx)) {
+        keyframeMap.set(entryIdx, { priority: 96, phase: 'Hold Entry / Stabilization' });
+      }
+      if (!keyframeMap.has(exitIdx)) {
+        keyframeMap.set(exitIdx, { priority: 96, phase: 'Hold Exit / Transition' });
+      }
     }
 
-    const entryIdx = holdIndices[0];
-    keyframeMap.set(entryIdx, { priority: 100, phase: 'Hold Entry & Stabilization' });
-
-    const exitIdx = holdIndices[holdIndices.length - 1];
-    keyframeMap.set(exitIdx, { priority: 100, phase: 'Hold Exit / Dismount' });
-
-    // Pick evenly spaced hold anchors across the stable window
-    const internalSlots = Math.max(4, targetCount - 4);
-    for (let s = 1; s <= internalSlots; s++) {
-      const ratio = s / (internalSlots + 1);
-      const chosenIdx = holdIndices[Math.floor(ratio * (holdIndices.length - 1))];
-      if (chosenIdx !== undefined && !keyframeMap.has(chosenIdx)) {
-        keyframeMap.set(chosenIdx, {
+    // Even coverage across the entire hold window to spot sag, drift, or breaks
+    const slots = Math.max(4, targetCount - keyframeMap.size);
+    for (let s = 1; s <= slots; s++) {
+      const idx = Math.round((s / (slots + 1)) * (n - 1));
+      if (!keyframeMap.has(idx)) {
+        keyframeMap.set(idx, {
           priority: 85,
-          phase: `Hold Stability Anchor (${samples[chosenIdx].timestamp.toFixed(1)}s)`,
+          phase: `Hold Alignment Check (${samples[idx].timestamp.toFixed(1)}s)`,
         });
       }
     }
   } else {
-    // Dynamic movements:
-    let repCount = 0;
-
+    // Dynamic: detect peaks/troughs WITHOUT pre-labeling biased rep numbers
     for (let i = 1; i < n - 1; i++) {
       const isLocalMax = smoothedY[i] > smoothedY[i - 1] && smoothedY[i] >= smoothedY[i + 1];
       const isLocalMin = smoothedY[i] < smoothedY[i - 1] && smoothedY[i] <= smoothedY[i + 1];
+      const significantDeviation = Math.abs(smoothedY[i] - avgY) > stdY * 0.25 || smoothedEnergy[i] > avgEnergy * 0.45;
 
-      // Turnaround inflection points (depth bottom or peak contraction)
-      if (isLocalMax && (Math.abs(smoothedY[i] - avgY) > stdY * 0.25 || smoothedEnergy[i] > avgEnergy * 0.4)) {
-        repCount++;
+      if (isLocalMax && significantDeviation) {
         keyframeMap.set(i, {
-          priority: 100, // Never skip inflection points!
-          phase: `Inflection Point / Turnaround (Rep ${repCount})`,
+          priority: 95,
+          phase: 'Movement Excursion Peak',
         });
-      }
-
-      // Lockout / extension inflection points
-      if (isLocalMin && (Math.abs(smoothedY[i] - avgY) > stdY * 0.25 || smoothedEnergy[i] > avgEnergy * 0.4)) {
+      } else if (isLocalMin && significantDeviation) {
         keyframeMap.set(i, {
-          priority: 100, // Never skip inflection points!
-          phase: `Concentric Lockout / Extension (Rep ${Math.max(1, repCount)})`,
+          priority: 95,
+          phase: 'Movement Excursion Baseline',
         });
       }
     }
 
-    // Velocity reversals for subtle or partial range reps
+    // Velocity reversals for quick transitions
     for (let i = 2; i < n - 2; i++) {
       if (keyframeMap.has(i)) continue;
       const vPrev = smoothedY[i] - smoothedY[i - 1];
       const vNext = smoothedY[i + 1] - smoothedY[i];
-      if (vPrev * vNext < 0 && Math.abs(vPrev - vNext) > stdY * 0.15) {
-        repCount++;
+      if (vPrev * vNext < 0 && Math.abs(vPrev - vNext) > stdY * 0.18) {
         keyframeMap.set(i, {
-          priority: 90,
-          phase: `Phase Reversal / Turnaround (Rep ${Math.max(1, repCount)})`,
+          priority: 88,
+          phase: 'Phase Reversal / Transition',
         });
       }
     }
 
-    // Mid-phase transition frames to capture body alignment and range of motion path
-    const selectedSorted = Array.from(keyframeMap.keys()).sort((a, b) => a - b);
-    for (let g = 0; g < selectedSorted.length - 1; g++) {
-      const idxA = selectedSorted[g];
-      const idxB = selectedSorted[g + 1];
-      if (idxB - idxA >= 3) {
-        const mid = Math.round((idxA + idxB) / 2);
-        if (!keyframeMap.has(mid)) {
-          keyframeMap.set(mid, {
-            priority: 70,
-            phase: 'Movement Transition / Path of Motion',
-          });
-        }
+    // Ensure regular temporal coverage so no part of the set (early, mid, or late fatigue) goes uninspected
+    const anchorCount = Math.max(4, Math.floor(targetCount * 0.45));
+    for (let s = 1; s <= anchorCount; s++) {
+      const idx = Math.round((s / (anchorCount + 1)) * (n - 1));
+      if (!keyframeMap.has(idx)) {
+        keyframeMap.set(idx, {
+          priority: 80,
+          phase: 'Chronological Set Coverage',
+        });
       }
     }
   }
 
-  // If fewer than targetCount, fill with highest motion energy candidate frames
+  // Fill remaining slots with highest motion-transition frames across uncovered gaps
   if (keyframeMap.size < targetCount) {
     const candidates = [];
     for (let i = 0; i < n; i++) {
@@ -518,18 +904,18 @@ export function prioritizeKeyframeIndices(
     for (const cand of candidates) {
       if (keyframeMap.size >= targetCount) break;
       keyframeMap.set(cand.index, {
-        priority: 50,
+        priority: 60,
         phase: 'Movement Transition',
       });
     }
   }
 
-  // If more than targetCount + 2, prune lowest-priority frames first (never prune priority >= 90)
-  if (keyframeMap.size > targetCount + 2) {
+  // Prune lowest-priority frames down to targetCount while keeping start/end and highest priorities
+  if (keyframeMap.size > targetCount) {
     const entries = Array.from(keyframeMap.entries()).sort((a, b) => a[1].priority - b[1].priority);
     for (const [idx, data] of entries) {
       if (keyframeMap.size <= targetCount) break;
-      if (data.priority >= 90) continue; // Never skip inflection points or anchors!
+      if (data.priority >= 98) continue;
       keyframeMap.delete(idx);
     }
   }
@@ -556,361 +942,163 @@ export function buildFormAnalysisPrompt(
 ) {
   const firstName =
     user?.first_name ||
-    user?.full_name
-      ?.split(' ')[0] ||
+    user?.full_name?.split(' ')[0] ||
     'Athlete';
-
-  const level =
-    user?.fitness_level ||
-    'intermediate';
-
-  const trainingType =
-    user?.training_type ||
-    'calisthenics';
-
-  const injuries =
-    user?.injuries ||
-    '';
-
+  const trainingType = user?.training_type || 'calisthenics';
+  const injuries = user?.injuries || '';
   const typeLabel =
     {
-      calisthenics:
-        'calisthenics',
+      calisthenics: 'calisthenics',
+      weighted_calisthenics: 'weighted calisthenics',
+      weights: 'weight training',
+      hybrid: 'hybrid (calisthenics + weights)',
+    }[trainingType] || 'calisthenics';
 
-      weighted_calisthenics:
-        'weighted calisthenics',
-
-      weights:
-        'weight training',
-
-      hybrid:
-        'hybrid (calisthenics + weights)',
-    }[
-      trainingType
-    ] ||
-    'calisthenics';
+  const isHold = isStaticHoldExercise(exercise, category);
+  const weights = getExerciseScoringWeights(exercise, category);
+  const bio = getExerciseBiomechanicalProfile(exercise, category);
 
   const trimInfo =
-    trimStart !=
-      null &&
-    trimEnd !=
-      null
-      ? `The selected analysis window is ${trimStart.toFixed(
-          1
-        )}s to ${trimEnd.toFixed(
-          1
-        )}s. The AI receives chronological still frames sampled from this exact window.`
-      : `The AI receives chronological still frames representing the movement sequence.`;
+    trimStart != null && trimEnd != null
+      ? `Analyzed window: ${trimStart.toFixed(2)}s to ${trimEnd.toFixed(2)}s (duration: ${(trimEnd - trimStart).toFixed(2)}s).`
+      : 'Analyzed window: full video sequence.';
+
+  const weightSummary = Object.entries(weights)
+    .filter(([, w]) => w > 0)
+    .map(([k, w]) => {
+      const label = {
+        mechanics_technique: 'Movement mechanics & exercise-specific technique',
+        rom_completion: 'Range of motion & completion',
+        alignment_positioning: 'Body positioning & joint alignment',
+        stability_control: 'Stability & control',
+        tempo_execution: 'Tempo & execution quality',
+        set_consistency: 'Consistency throughout set/hold',
+      }[k];
+      return `- ${label} (${k}): ${Math.round(w * 100)}%`;
+    })
+    .join('\n');
 
   return `
-You are an elite calisthenics and weightlifting (barbell, dumbbell, kettlebell, cable, and machine) form-analysis expert and coach.
+You are WASHEK's expert exercise biomechanics and movement-analysis engine.
+Analyze ONLY what is genuinely visible in the supplied chronological still frames.
 
-ATHLETE:
-Name: ${firstName}
-Level: ${level}
-Training type: ${typeLabel}
+ATHLETE CONTEXT (evaluate observable technique ONLY — never bias score by appearance, body size, muscularity, gender, weight load, equipment aesthetics, or beginner/advanced status):
+- Name: ${firstName} (training context: ${typeLabel})
+${injuries ? `- Reported injury/limitation notes: ${injuries}` : ''}
 
-EXERCISE:
-${exercise}
-
-MOVEMENT TYPE:
-${
-  category ===
-  'hold'
-    ? 'Static isometric hold'
-    : 'Dynamic rep-based movement'
-}
+TARGET EXERCISE & VARIATION CHECK:
+- User-selected exercise: ${exercise}
+- Expected category: ${isHold ? 'Static isometric hold' : 'Dynamic rep-based movement'}
+- Biomechanical family: ${bio.family}
+- Specific standards to apply: ${bio.criteria}
+- Variation rule: Identify the actual exercise variation visible and apply THAT variation's standards (never impose requirements from one variation onto another).
 
 ${trimInfo}
-
-${
-  injuries
-    ? `KNOWN INJURIES / LIMITATIONS:
-${injuries}`
-    : ''
-}
-
-${
-  kinematicInfo
-    ? `KINEMATIC MOVEMENT DATA:
-${kinematicInfo}`
-    : ''
-}
-
-IMPORTANT MEDIA INSTRUCTION:
-
-The input consists of chronological high-resolution still frames extracted from the selected video window.
-Analyze all supplied frames as ONE continuous chronological movement sequence ordered by timestamp.
+${kinematicInfo ? `\nAUXILIARY PIXEL-MOTION TELEMETRY (use strictly as a cross-check, NEVER override what your eyes observe in the frames):\n${kinematicInfo}` : ''}
 
 ============================================================
-1. CAMERA ANGLE
+1. VISIBILITY, ASSESSABILITY & UNCERTAINTY
 ============================================================
-
-Determine whether the camera angle is adequate for analyzing this exercise.
-
-Consider:
-- whether the athlete is visible
-- whether the full relevant body (and barbell, dumbbells, or weights when used) is visible
-- whether the angle allows the important joints, bar path, and body line to be evaluated
-- whether the camera is too far away
-- whether the movement is obstructed by plates, racks, or equipment
-
-If the angle is inadequate, explain exactly why.
+Evaluate camera angle, framing, lighting, and obstruction:
+- Set "assessability" to "full", "partial", or "insufficient".
+- Set "camera_angle_ok": true when key joints/body line are reasonably evaluable, or false when angle/occlusion/cutoff blocks key mechanics.
+- CRITICAL HONESTY RULE: Do NOT penalize aspects that cannot be evaluated from the available angle/quality, and do NOT invent errors, reps, or hold seconds when footage is insufficient. Acknowledge any limitations in "camera_angle_note" and "uncertainty_note".
 
 ============================================================
-2. CRITICAL ACCURACY MANDATE: REP COUNT & HOLD TIME
+2. REPETITION COUNTING vs TIMED HOLD MEASUREMENT
 ============================================================
-
-ANALYZED SECTION BOUNDARIES:
-- Analysis Start: ${trimStart != null ? trimStart.toFixed(2) + 's' : '0.00s'}
-- Analysis End: ${trimEnd != null ? trimEnd.toFixed(2) + 's' : 'end of video'}
-- Section Duration: ${trimStart != null && trimEnd != null ? (trimEnd - trimStart).toFixed(2) + 's' : 'full video'}
-
-CRITICAL SCOPING RULE:
-Count reps and measure hold times STRICTLY AND ONLY within this analyzed section.
-Do not count any repetitions or setup movements that occurred before ${trimStart != null ? trimStart.toFixed(2) + 's' : '0.00s'} or after ${trimEnd != null ? trimEnd.toFixed(2) + 's' : 'end of video'}.
-
-DYNAMIC REP COUNTING RULES (NEVER TAKE AWAY OR DROP REPS):
-- THE REP COUNTER MUST BE 100% REAL & EXACT: Do not guess, do not add phantom reps, and NEVER take away valid reps.
-- COUNT EVERY ATTEMPTED REPETITION: Count all repetitions the athlete performs in the analyzed window from the very first rep to the very last rep.
-- DO NOT DISQUALIFY REPS FOR FORM FLAWS: If a repetition has cut depth, partial range of motion, soft lockout, slight momentum, or technique breakdown near fatigue, IT STILL FULLY COUNTS AS A REP! A repetition is counted whenever the user initiates and reverses the movement (e.g. descends and presses/squats back up, pulls and lowers, or hinges and locks out). Form flaws reduce the form score; they NEVER subtract from the rep count!
-- COUNT FIRST AND LAST REPS: Count the initial rep (even if fast or setting up) and count the final rep (even if reaching muscular failure).
-- Set "rep_count" to the exact total integer count of all repetitions performed.
-- Set "hold_time_seconds": null.
-
-STATIC ISOMETRIC HOLD RULES (REAL HOLD DURATION):
-- NEVER COUNT REPS FOR STATIC HOLDS: For any static isometric hold (Planche, Front/Back Lever, L-Sit, V-Sit, Handstand, Dead Hang, Human Flag, Plank, Wall Sit, Isometric Hold, etc.), do NOT count repetitions under any circumstances. Set "rep_count": null.
-- Measure the full continuous hold duration in seconds strictly within the analyzed section from the moment the athlete stabilizes in the hold until they completely drop, dismount, or touch down.
-- Minor wobbles, balance micro-adjustments, or slight form sagging DO NOT terminate the hold timer — the timer continues until the athlete actually drops or exits the hold. Form imperfections affect the form score, NOT the hold time duration.
-- Set "hold_time_seconds": number (e.g. 8.5 or 12.0). Set "rep_count" strictly to null.
-
-============================================================
-3. ACTIVE RANGE
-============================================================
-
-Estimate:
-- active_range_start (the second within the analyzed window where the first rep/hold begins)
-- active_range_end (the second within the analyzed window where the final rep finishes or hold drops)
-
-============================================================
-4. FORM SCORE (FAIR, ACCURATE 1%-100% RATING)
-============================================================
-
-Give a fair, balanced overall form score from 1 to 100.
-
-SCORING FAIRNESS & ACCURACY STANDARD:
-- Apply the EXACT same fair 1%–100% scoring standard equally to both calisthenics and weightlifting exercises.
-- Start by recognizing what the athlete executed well. Safe, controlled sets with solid range of motion and stable posture naturally belong in the 82%–100% range.
-- Do NOT nitpick tiny stylistic preferences or camera-perspective quirks just to deduct points, and NEVER mark non-dangerous technique flaws as "critical" or "major". When still frames are slightly ambiguous due to angle, give the athlete the benefit of the doubt.
-- Score from 1% to 100% based on honest, reasonable gym/coaching standards:
-  * 95–100%: Textbook or near-perfect execution with full effective range of motion, controlled tempo, and strong alignment. Award 100% ("issues": []) whenever execution is genuinely clean and safe — 100% is attainable!
-  * 80–94%: Good, solid execution that is safe and effective with 1–2 small polish cues (e.g., slightly faster eccentric, tiny bar drift, small symmetry tweak). Good but imperfect form belongs in the 80s–90s.
-  * 65–79%: Noticeably off in one or more areas (e.g., slightly above-parallel squat depth, mild-to-moderate elbow flare, noticeable torso lean/bar drift, mild hip sag or momentum) WITHOUT real injury hazard. Keep non-dangerous off-form reasonable — never drag safe off-form into the 40s or below.
-  * 40–64%: Clearly poor or sloppy execution (cutting half the range of motion, worming push-ups, bouncing barbell off chest, hitching deadlifts, heavy kipping/swinging, major asymmetry, collapsing core bracing).
-  * 1–39%: Dangerous execution carrying real, immediate injury risk ONLY (e.g., severe collapsing/buckling lumbar spine under heavy load, severe knee valgus collapse under heavy load, uncontrolled dropping).
-- Severity deduction guide (only for clear, unmistakable flaws):
-  * "minor": small polish cue (-3 pts)
-  * "moderate": noticeable non-dangerous flaw (-8 pts)
-  * "major": clear large mechanical breakdown such as half-reps or heavy swinging/bouncing (-15 pts)
-  * "critical": ONLY extreme acute injury risk (-40 pts)
+${isHold ? `STATIC ISOMETRIC HOLD RULES (THIS IS A HOLD — DO NOT COUNT REPS):
+- Set "rep_count": null and "rep_breakdown": [].
+- Distinguish THREE durations within the analyzed window:
+  1) window_duration_s: total analyzed window duration
+  2) attempt_duration_s: total time the athlete spent attempting/entering/holding
+  3) confirmed_hold_seconds (and hold_time_seconds): ONLY confirmed time actively maintaining the required exercise position.
+- Start timing when the required position is established. Stop counting when the athlete exits the position, breaks down substantially beyond exercise tolerance, stops, footage ends, or position becomes unassessable.
+- Minor natural breathing/micro-wobbles do NOT terminate a hold, but dropping hips/knees/feet or major alignment collapse DOES.
+- NEVER substitute total video duration for confirmed hold time. If no confirmed valid hold is visible, set confirmed_hold_seconds and hold_time_seconds to 0 and explain why.` : `DYNAMIC REPETITION COUNTING RULES (STRICT CYCLE DETECTION):
+- Set "hold_time_seconds": null and "confirmed_hold_seconds": null.
+- Movement cycle requirement for this exercise: ${bio.cycleRule}
+- Count a repetition ONLY AFTER confirming the full required cycle: starting position -> initiation -> movement turnaround -> return/completion endpoint.
+- DO NOT count:
+  * Partial/incomplete reps that reverse early or fail to complete the cycle
+  * Double-counting one repetition
+  * Setup adjustments, bracing shifts, shaking, trembling, or involuntary motion
+  * Movements from another person in the background or non-exercise walking/setup
+- Record each candidate cycle in "rep_breakdown" with:
+  * "rep": number
+  * "start_time_s": number
+  * "inflection_time_s": number
+  * "completion_time_s": number
+  * "completed": boolean (true ONLY if full cycle completed)
+  * "is_partial": boolean (true if cut short / incomplete ROM cycle)
+  * "confidence": "high" | "moderate" | "low"
+- Confidence gate:
+  * "high" + completed=true + !is_partial -> COUNT
+  * "moderate" + completed=true + !is_partial -> COUNT carefully
+  * "low" -> DO NOT COUNT as a confirmed rep
+- Set "rep_count" strictly to the confirmed completed repetition count (0 if none completed — never invent a rep).`}
 
 ============================================================
-5. JOINT POSITION
+3. WEIGHTED 1–100 SCORING MODEL (NO ARTIFICIAL FLOORS OR CEILINGS)
 ============================================================
+Score each assessable category from 1 to 100 (or null if unassessable due to angle/occlusion):
+${weightSummary}
 
-Analyze what can actually be seen about:
+CALIBRATION SCALE (use the ENTIRE 1–100 range objectively):
+- 95–100: Exceptional technique. Extremely consistent execution with virtually no meaningful technical errors (100 is earned when execution is clean with no meaningful errors; "issues": []).
+- 90–94: Excellent technique. Very strong execution with only minor imperfections.
+- 80–89: Good technique. Correct overall execution with noticeable minor imperfections.
+- 70–79: Above-average technique. Generally correct execution with several imperfections.
+- 60–69: Average technique. Recognizable and mostly functional, but meaningful technical issues are present.
+- 50–59: Below-average technique. Multiple noticeable errors compromising execution.
+- 40–49: Poor technique. Significant technical problems throughout the movement.
+- 25–39: Very poor technique. Major execution errors, poor control, or large mechanical deviations.
+- 10–24: Extremely poor technique. Severe technical deficiencies.
+- 1–9: Critically poor execution. Almost no adherence to required movement mechanics.
 
-- shoulders
-- elbows
-- wrists
-- hips
-- knees
-- ankles / heels
-- spine (cervical, thoracic, lumbar)
-- bar / weight path & grip symmetry (when external load is used)
-
-============================================================
-6. BODY ALIGNMENT
-============================================================
-
-Look for:
-
-- excessive lumbar arching ("banana back") or spinal rounding ("cat-back" / butt wink)
-- excessive piking
-- sagging
-- twisting or uneven weight shift
-- loss of bracing / core body tension
-- poor pelvic position
-- knee valgus (caving inward) or heel lift
-- asymmetry
+SCORING DISCIPLINE:
+1. Evaluate ALL frames chronologically — notice early-vs-late rep fatigue breakdown OR improvement across the set. Never judge solely from one best or one worst frame.
+2. Never cap scores artificially (e.g. at 85/90), never inflate bad form to be nice, and never cluster scores toward the middle.
+3. Apply penalties proportionally to severity and frequency across reps/hold, and NEVER deduct twice for the exact same underlying mistake across different categories.
+4. Ensure written "issues", "overall_assessment", and "category_scores" logically agree with "score".
 
 ============================================================
-7. SCAPULAR MECHANICS
+4. ISSUES, PRIORITY FOCUS & FEEDBACK CONSISTENCY
 ============================================================
+- Only list "issues" that are genuinely visible and supported by the frames (return "issues": [] if no meaningful flaws exist).
+- Distinguish severity accurately: "minor" | "moderate" | "major" | "critical".
+- In "overall_assessment" (3–5 sentences), directly match the numerical score, note temporal progression across early vs late reps/hold if visible, and give concrete exercise-specific cues.
 
-Evaluate:
+INTERNAL CHECKLIST BEFORE RESPONDING:
+Verify exercise identity, variation mechanics, early-to-late consistency, non-duplication of penalties, confirmed completed reps (excluding partials/duplicates/non-exercise motion), confirmed valid hold time (excluding video-length substitution), score-to-feedback match, and honest uncertainty handling.
 
-- protraction
-- retraction
-- elevation
-- depression
-- scapular control & ribcage stability
-
-Judge these according to the specific movement.
-
-============================================================
-8. RANGE OF MOTION
-============================================================
-
-Determine whether the visible movement appears to use appropriate range of motion.
-
-Distinguish:
-
-- full
-- mostly full
-- partial
-- unclear
-
-============================================================
-9. TEMPO / CONTROL
-============================================================
-
-Assess control, bar/body speed, pause/touch-and-go habits, and momentum only where the sampled frames support the conclusion.
-
-Do not claim precise tempo if the frames are insufficient.
-
-============================================================
-10. EXERCISE-SPECIFIC DETAILS
-============================================================
-
-Judge strictly against the specific mechanics of whichever calisthenics or weightlifting movement is being analyzed:
-
---- CALISTHENICS ---
-HANDSTAND:
-- banana / arched shape, shoulder elevation, shoulder line, head position, finger balance, body line
-
-PLANCHE:
-- elbow lockout, scapular protraction, forward lean, pelvis tilt, leg line, sagging
-
-FRONT / BACK LEVER:
-- arm lockout, body line, scapular depression/retraction, hip height, piking / arching
-
-MUSCLE-UP:
-- transition path, unnecessary kip, ring/bar control, straight-bar/ring dip lockout
-
-PULL-UP / CHIN-UP:
-- dead-hang bottom range, chin/chest over bar top range, shoulder depression, kipping/swing, eccentric control
-
-DIP:
-- depth (shoulders below elbows), forward torso lean stability, elbow tracking, lockout control
-
-PUSH-UP:
-- hollow/plank body line, chest-to-floor depth, elbow tuck (30°–50° vs flared >60°), full lockout, scapular control
-
---- WEIGHTLIFTING ---
-SQUAT (BACK, FRONT, GOBLET, BULGARIAN SPLIT, HACK):
-- squat depth (hip crease at or below top of knee / parallel)
-- knee tracking in line with toes vs inward knee valgus collapse
-- lumbar spine neutrality vs "butt wink" or chest collapse/good-morning hips shooting up early
-- midfoot balance vs heels lifting or toes rolling up
-- vertical bar path over midfoot & upper-back/rack tightness
-
-DEADLIFT / HINGE (CONVENTIONAL, SUMO, RDL, TRAP BAR):
-- neutral lumbar and thoracic spine under tension (zero lumbar rounding / "cat-back")
-- bar staying tight against shins and thighs over midfoot (no forward bar drift)
-- proper hip-hinge initiation & pulling slack out vs yanking or squatting the barbell
-- synchronized hip and chest rise (hips not shooting up first)
-- clean, vertical hip/knee lockout without exaggerated lumbar hyperextension at the top
-- controlled eccentric vs bouncing plates off the floor
-
-BENCH PRESS & HORIZONTAL PRESS (BARBELL, DUMBBELL, INCLINE):
-- scapular retraction & depression on the bench with stable leg drive and glutes planted
-- 45°–60° elbow tuck (avoid flaring elbows >75° at the shoulders)
-- forearms vertical under wrists/bar at the bottom
-- controlled J-curve bar path from chest/sternum up over shoulders without chest bouncing
-- symmetrical press and clean elbow lockout without shoulder protraction collapse
-
-OVERHEAD PRESS / SHOULDER PRESS (BARBELL, DUMBBELL, ARNOLD):
-- vertical bar path clearing the chin/nose cleanly to stacked wrist-elbow-shoulder-hip lockout
-- stacked wrists (not bent back excessively) and locked ribcage/glute brace (avoid excessive lower-back "banana" hyperextension)
-- strict lower-body control (no unintended knee-dip push-press cheating on strict reps)
-
-ROWS, PULLDOWNS & ISOLATION (BARBELL/DB/CABLE ROW, LAT PULLDOWN, CURLS, RAISES, TRICEPS):
-- stable torso angle and braced spine without excessive hip heave, torso jerking, or momentum swinging
-- scapular glide and elbow-driven pull without shrugging shoulders into ears
-- upper-arm stability on curls/tricep extensions (elbows not swinging far forward/outward to cheat weight)
-- controlled eccentric and full lengthened/shortened range of motion
-
-OLYMPIC & EXPLOSIVE LIFTS (POWER CLEAN, HANG CLEAN, SNATCH, CLEAN & JERK, KETTLEBELL SWING):
-- first and second pull torso angle, bar/bell staying close to body, and crisp triple extension timing
-- aggressive pull-under / fast front-rack elbows or overhead catch stability without excessive starfishing or press-out
-- on kettlebell swings: crisp hip hinge snap (not a squat) with ribcage locked at top (no lumbar lean-back)
-
-============================================================
-11. ISSUES FOUND
-============================================================
-
-Identify only REAL, meaningful issues supported by the frames.
-
-CRITICAL ZERO COMPLAINTS RULE:
-If the movement was performed cleanly with textbook mechanics and you have no complaints or flaws to report, you MUST return an empty issues list: "issues": [].
-Do NOT manufacture fake problems or invent minor nitpicks if the athlete executed clean, safe form.
-
-For each issue (if any real breakdown exists):
-
-- area
-- problem
-- severity
-- fix
-- corrective_exercises
-
-Severity must be chosen conservatively:
-
-minor — small technical polish cue (safe form, good rep overall)
-moderate — noticeable off-form habit without acute safety risk
-major — clearly broken mechanics (e.g. half ROM, heavy kipping/swinging, bouncing bar off chest)
-critical — ONLY unmistakable, extreme acute injury hazard under load
-
-Corrective exercises should be specific to the identified problem.
-
-============================================================
-12. PRIORITY FOCUS
-============================================================
-
-If issues were found, list the top 1-3 actionable corrections in priority order.
-If the form was clean and textbook with no complaints (score is 100%), set:
-"priority_focus": ["Maintain this textbook form and joint alignment as you increase volume."]
-
-============================================================
-13. OVERALL ASSESSMENT
-============================================================
-
-Give a direct 3-5 sentence coaching summary that accurately matches the score and issues.
-- If the score is 100% (zero complaints): celebrate their flawless execution and praise their alignment, joint tracking, and control.
-- If issues exist: explain what looked good, what specific flaw needs refinement, and the single most important correction.
-
-============================================================
-OUTPUT
-============================================================
-
-Return ONLY valid JSON.
-
-Use exactly this structure:
-
+RETURN VALID RAW JSON ONLY matching this exact schema (no markdown fences):
 {
+  "identified_exercise": "${exercise}",
+  "exercise_variation": "string",
+  "is_static_hold": ${isHold ? 'true' : 'false'},
+  "assessability": "full",
   "camera_angle_ok": true,
   "camera_angle_note": "string",
+  "uncertainty_note": "",
+  "category_scores": {
+    "mechanics_technique": 88,
+    "rom_completion": 86,
+    "alignment_positioning": 90,
+    "stability_control": 85,
+    "tempo_execution": 88,
+    "set_consistency": 87
+  },
   "score": 88,
-  "rep_count": null,
-  "rep_breakdown": [
-    {
-      "rep": 1,
-      "start_time_s": 0.0,
-      "inflection_time_s": 1.2,
-      "completion_time_s": 2.1
-    }
-  ],
-  "hold_time_seconds": null,
+  "rep_count": ${isHold ? 'null' : '0'},
+  "rep_confidence": "${isHold ? 'low' : 'high'}",
+  "rep_breakdown": [],
+  "hold_time_seconds": ${isHold ? '0' : 'null'},
+  "confirmed_hold_seconds": ${isHold ? '0' : 'null'},
+  "attempt_duration_s": ${isHold ? '0' : 'null'},
+  "hold_start_s": null,
+  "hold_end_s": null,
+  "hold_confidence": "${isHold ? 'high' : 'low'}",
   "active_range_start": null,
   "active_range_end": null,
   "overall_assessment": "string",
@@ -919,13 +1107,481 @@ Use exactly this structure:
       "area": "string",
       "problem": "string",
       "severity": "minor",
+      "frequency": "some reps",
       "fix": "string",
       "corrective_exercises": ["string"]
     }
   ],
   "priority_focus": ["string"]
 }
-
-Return nothing except the JSON object.
 `;
+}
+
+// ── Deterministic Post-Analysis Calibration, Verification & Anti-Inflation ──
+
+const BENIGN_COMPLAINT_KEYWORDS = [
+  'no issue',
+  'no flaw',
+  'no major issue',
+  'no complaints',
+  'none',
+  'n/a',
+  'na',
+  'nothing',
+  'perfect',
+  'flawless',
+  'solid',
+  'clean form',
+  'textbook',
+  'good form',
+  'keep it up',
+  'maintain current',
+];
+
+function cleanIssuesList(rawIssues, assessability, cameraAngleOk) {
+  if (!Array.isArray(rawIssues)) return [];
+  const filtered = rawIssues.filter((iss) => {
+    if (!iss || typeof iss !== 'object') return false;
+    const problem = String(iss.problem || '').trim().toLowerCase();
+    const area = String(iss.area || '').trim().toLowerCase();
+    const fix = String(iss.fix || '').trim().toLowerCase();
+    if (!`${area} ${problem} ${fix}`.trim()) return false;
+    return !BENIGN_COMPLAINT_KEYWORDS.some(
+      (bk) => problem === bk || problem.startsWith(bk) || area === bk
+    );
+  });
+
+  // Deduplicate overlapping issues so the same root error is never counted twice
+  const sevRank = { critical: 4, major: 3, moderate: 2, minor: 1 };
+  const deduped = [];
+
+  for (const iss of filtered) {
+    let sev = String(iss.severity || 'minor').toLowerCase().trim();
+    if (!sevRank[sev]) sev = 'minor';
+
+    // When visibility is blocked/insufficient, prevent unverified escalation into critical
+    if (assessability === 'insufficient' || cameraAngleOk === false) {
+      const probLower = String(iss.problem || '').toLowerCase();
+      if (/\b(not visible|cannot see|obscured|occluded|out of frame|unclear)\b/.test(probLower)) {
+        continue; // Do not log unassessable visibility gaps as mechanical errors
+      }
+    }
+
+    const tokenize = (str) =>
+      new Set(
+        String(str || '')
+          .toLowerCase()
+          .split(/[^a-z0-9]+/)
+          .filter((w) => w.length >= 3)
+          .map((w) => (w.length > 4 && w.endsWith('s') ? w.slice(0, -1) : w))
+      );
+
+    const areaTokens = tokenize(iss.area);
+    const problemTokens = tokenize(iss.problem);
+
+    const existingIdx = deduped.findIndex((prev) => {
+      const prevAreaTokens = tokenize(prev.area);
+      const prevProbTokens = tokenize(prev.problem);
+
+      let areaOverlap = 0;
+      for (const t of areaTokens) {
+        if (prevAreaTokens.has(t)) areaOverlap++;
+      }
+      const sameArea =
+        areaOverlap > 0 ||
+        String(prev.area || '').trim().toLowerCase() === String(iss.area || '').trim().toLowerCase();
+
+      if (problemTokens.size === 0 || prevProbTokens.size === 0) return sameArea;
+      let probOverlap = 0;
+      for (const t of problemTokens) {
+        if (prevProbTokens.has(t)) probOverlap++;
+      }
+      const probRatio = probOverlap / Math.min(problemTokens.size, prevProbTokens.size);
+      // Match same root error whether area is phrased slightly differently ("Knees" vs "Knee Alignment")
+      // or identical mistake repeated under two labels.
+      return (sameArea && probRatio >= 0.45) || probRatio >= 0.65;
+    });
+
+    const normalizedIssue = {
+      area: String(iss.area || 'Technique').trim(),
+      problem: String(iss.problem || '').trim(),
+      severity: sev,
+      ...(iss.frequency ? { frequency: String(iss.frequency).trim() } : {}),
+      fix: String(iss.fix || '').trim(),
+      corrective_exercises: Array.isArray(iss.corrective_exercises)
+        ? iss.corrective_exercises.map((c) => String(c || '').trim()).filter(Boolean)
+        : [],
+    };
+
+    if (existingIdx >= 0) {
+      if (sevRank[sev] > sevRank[deduped[existingIdx].severity]) {
+        deduped[existingIdx] = normalizedIssue;
+      }
+    } else {
+      deduped.push(normalizedIssue);
+    }
+  }
+
+  return deduped;
+}
+
+function computeWeightedCategoryScore(categoryScores, weights) {
+  if (!categoryScores || typeof categoryScores !== 'object') return null;
+  let weightedSum = 0;
+  let activeWeightSum = 0;
+
+  for (const [key, weight] of Object.entries(weights)) {
+    if (!weight || weight <= 0) continue;
+    const rawVal = categoryScores[key];
+    if (rawVal === null || rawVal === undefined || rawVal === '') continue;
+    const num = Number(rawVal);
+    if (!Number.isFinite(num)) continue;
+    const clamped = Math.max(1, Math.min(100, num));
+    weightedSum += clamped * weight;
+    activeWeightSum += weight;
+  }
+
+  if (activeWeightSum <= 0) return null;
+  return weightedSum / activeWeightSum;
+}
+
+function validateRepetitionCycles(source, rawModelReps, fallbackStart, fallbackEnd, kinematics, assessability) {
+  const windowDuration = Math.max(0.1, fallbackEnd - fallbackStart);
+  const rawBreakdown = Array.isArray(source.rep_breakdown) ? source.rep_breakdown : [];
+  const repConfidenceGlobal = String(source.rep_confidence || '').toLowerCase().trim();
+
+  if (rawBreakdown.length > 0) {
+    const validCycles = [];
+
+    for (const item of rawBreakdown) {
+      if (!item || typeof item !== 'object') continue;
+      if (item.completed === false) continue;
+      if (item.is_partial === true) continue;
+      if (item.is_adjustment === true || item.is_non_exercise === true || item.is_bystander === true) continue;
+
+      const conf = String(item.confidence || 'high').toLowerCase().trim();
+      if (conf === 'low') continue;
+
+      const sTime = Number(item.start_time_s);
+      const iTime = Number(item.inflection_time_s);
+      const cTime = Number(item.completion_time_s);
+
+      // Bounds check against selected analysis window (allowing small 0.25s boundary tolerance)
+      if (Number.isFinite(iTime) && (iTime < fallbackStart - 0.25 || iTime > fallbackEnd + 0.25)) continue;
+      if (Number.isFinite(cTime) && (cTime < fallbackStart - 0.25 || cTime > fallbackEnd + 0.25)) continue;
+
+      if (Number.isFinite(sTime) && Number.isFinite(cTime)) {
+        const dur = cTime - sTime;
+        if (dur < 0.25) continue; // Reject micro-twitches / involuntary shaking
+      }
+
+      // Deduplicate duplicate entries covering the same cycle / turnaround
+      const isDuplicate = validCycles.some((prev) => {
+        if (Number.isFinite(iTime) && Number.isFinite(prev.inflection_time_s)) {
+          if (Math.abs(iTime - prev.inflection_time_s) < 0.4) return true;
+        }
+        if (
+          Number.isFinite(sTime) &&
+          Number.isFinite(cTime) &&
+          Number.isFinite(prev.start_time_s) &&
+          Number.isFinite(prev.completion_time_s)
+        ) {
+          const overlapStart = Math.max(sTime, prev.start_time_s);
+          const overlapEnd = Math.min(cTime, prev.completion_time_s);
+          const overlap = Math.max(0, overlapEnd - overlapStart);
+          const minLen = Math.max(0.1, Math.min(cTime - sTime, prev.completion_time_s - prev.start_time_s));
+          if (overlap / minLen > 0.65) return true;
+        }
+        return false;
+      });
+
+      if (!isDuplicate) {
+        validCycles.push({
+          ...item,
+          start_time_s: Number.isFinite(sTime) ? sTime : null,
+          inflection_time_s: Number.isFinite(iTime) ? iTime : null,
+          completion_time_s: Number.isFinite(cTime) ? cTime : null,
+          confidence: conf,
+        });
+      }
+    }
+
+    if (rawModelReps === 0 && !validCycles.some((c) => c.confidence === 'high')) {
+      return 0;
+    }
+    if (assessability === 'insufficient' && validCycles.length === 0) {
+      return 0;
+    }
+    if (rawModelReps !== null && rawModelReps >= 0 && rawModelReps < validCycles.length && repConfidenceGlobal === 'low') {
+      return rawModelReps;
+    }
+    const maxPhys = Math.max(0, Math.floor(windowDuration / 0.4));
+    return maxPhys > 0 ? Math.min(validCycles.length, maxPhys) : validCycles.length;
+  }
+
+  // No structured rep_breakdown returned
+  if (rawModelReps !== null) {
+    if (assessability === 'insufficient' && repConfidenceGlobal === 'low') {
+      return 0;
+    }
+    if (repConfidenceGlobal === 'low' && rawModelReps > 0) {
+      return kinematics?.repConfidence === 'high' && Number.isFinite(kinematics.detectedReps)
+        ? kinematics.detectedReps
+        : 0;
+    }
+    const maxPhys = Math.max(1, Math.floor(windowDuration / 0.4));
+    return Math.max(0, Math.min(Math.round(rawModelReps), maxPhys));
+  }
+
+  // Fallback to verified high/moderate kinematic telemetry ONLY (never blind "1")
+  if (kinematics && kinematics.repConfidence !== 'low' && Number.isFinite(kinematics.detectedReps)) {
+    return Math.max(0, kinematics.detectedReps);
+  }
+  return 0;
+}
+
+function validateHoldDuration(source, fallbackStart, fallbackEnd, kinematics, assessability) {
+  const windowDuration = Math.max(0.1, fallbackEnd - fallbackStart);
+  const rawHold =
+    source.confirmed_hold_seconds ??
+    source.hold_time_seconds ??
+    source.hold_time ??
+    source.duration_seconds;
+  const holdConfidence = String(source.hold_confidence || '').toLowerCase().trim();
+  const holdStart = Number(source.hold_start_s);
+  const holdEnd = Number(source.hold_end_s);
+
+  let intervalSpan = null;
+  if (Number.isFinite(holdStart) && Number.isFinite(holdEnd) && holdEnd >= holdStart) {
+    const clampedStart = Math.max(fallbackStart, Math.min(fallbackEnd, holdStart));
+    const clampedEnd = Math.max(clampedStart, Math.min(fallbackEnd, holdEnd));
+    intervalSpan = Math.round((clampedEnd - clampedStart) * 10) / 10;
+  }
+
+  if (rawHold != null && rawHold !== '' && Number.isFinite(Number(rawHold))) {
+    let parsedHold = Math.max(0, Math.min(windowDuration, Math.round(Number(rawHold) * 10) / 10));
+
+    if (intervalSpan !== null && intervalSpan > 0 && parsedHold > intervalSpan + 0.4) {
+      parsedHold = intervalSpan;
+    }
+    if (holdConfidence === 'low' && assessability === 'insufficient') {
+      return 0;
+    }
+    return parsedHold;
+  }
+
+  if (intervalSpan !== null && intervalSpan > 0) {
+    return intervalSpan;
+  }
+  if (
+    kinematics &&
+    kinematics.holdConfidence !== 'low' &&
+    Number.isFinite(kinematics.detectedHoldSeconds)
+  ) {
+    return Math.min(windowDuration, Math.max(0, Math.round(kinematics.detectedHoldSeconds * 10) / 10));
+  }
+  return 0;
+}
+
+export function calibrateFormAnalysisResult(
+  value,
+  {
+    fallbackStart = 0,
+    fallbackEnd = 10,
+    kinematics = null,
+    category = 'dynamic',
+    exercise = '',
+  } = {}
+) {
+  const source =
+    value && typeof value === 'object'
+      ? value.result && typeof value.result === 'object'
+        ? value.result
+        : value
+      : {};
+
+  const identifiedExercise = String(source.identified_exercise || exercise || '').trim();
+  const isHold =
+    typeof source.is_static_hold === 'boolean'
+      ? source.is_static_hold
+      : isStaticHoldExercise(identifiedExercise, source.exercise_category || category);
+
+  const rawAssessability = String(source.assessability || '').toLowerCase().trim();
+  const cameraAngleOk = source.camera_angle_ok !== false;
+  const assessability = ['full', 'partial', 'insufficient'].includes(rawAssessability)
+    ? rawAssessability
+    : cameraAngleOk
+      ? 'full'
+      : 'partial';
+
+  const finalIssues = cleanIssuesList(
+    Array.isArray(source.issues) ? source.issues : source.flaws,
+    assessability,
+    cameraAngleOk
+  );
+
+  // Compute raw score & 6-category weighted score across the full 1-100 spectrum
+  let rawScore =
+    source.score ??
+    source.form_score ??
+    source.overall_score ??
+    source.rating ??
+    source.technique_score;
+  let parsedScore = Number(rawScore);
+  if (!Number.isFinite(parsedScore) && typeof rawScore === 'string') {
+    const match = rawScore.match(/(\d+(?:\.\d+)?)/);
+    if (match) parsedScore = parseFloat(match[1]);
+  }
+  const modelScore =
+    Number.isFinite(parsedScore) && parsedScore >= 1 && parsedScore <= 100
+      ? Math.round(parsedScore)
+      : null;
+
+  const weights = getExerciseScoringWeights(identifiedExercise, isHold ? 'hold' : category);
+  const weightedScore = computeWeightedCategoryScore(source.category_scores, weights);
+
+  let finalScore;
+  if (weightedScore !== null && modelScore !== null) {
+    finalScore = Math.round(weightedScore * 0.70 + modelScore * 0.30);
+  } else if (weightedScore !== null) {
+    finalScore = Math.round(weightedScore);
+  } else if (modelScore !== null) {
+    finalScore = modelScore;
+  } else if (finalIssues.length === 0) {
+    finalScore = assessability === 'insufficient' ? 75 : 96;
+  } else {
+    let deduction = 0;
+    for (const iss of finalIssues) {
+      if (iss.severity === 'critical') deduction += 35;
+      else if (iss.severity === 'major') deduction += 18;
+      else if (iss.severity === 'moderate') deduction += 9;
+      else deduction += 4;
+    }
+    finalScore = Math.max(1, 100 - deduction);
+  }
+
+  // Coherent consistency bounds (NO artificial ceiling below 100 and NO artificial floor above 1):
+  // Ensure written severity profile and numeric score never flatly contradict each other.
+  const criticalCount = finalIssues.filter((i) => i.severity === 'critical').length;
+  const majorCount = finalIssues.filter((i) => i.severity === 'major').length;
+  const moderateCount = finalIssues.filter((i) => i.severity === 'moderate').length;
+
+  if (finalIssues.length > 0) {
+    if (criticalCount > 0 && finalScore > 59) {
+      finalScore = 59;
+    } else if (majorCount >= 2 && finalScore > 69) {
+      finalScore = 69;
+    } else if (majorCount === 1 && finalScore > 84) {
+      finalScore = 84;
+    } else if (moderateCount >= 1 && majorCount === 0 && criticalCount === 0 && finalScore > 91) {
+      finalScore = 91;
+    } else if (majorCount === 0 && criticalCount === 0 && moderateCount === 0 && finalScore > 94) {
+      // Minor imperfections exist -> 90–94 or 80–89 range per rubric
+      finalScore = 94;
+    }
+  } else if (assessability === 'insufficient' && finalScore > 85) {
+    // Cannot certify 95–100 mastery when footage is insufficient to inspect key mechanics
+    finalScore = 85;
+  }
+
+  finalScore = Math.max(1, Math.min(100, Math.round(finalScore)));
+
+  // Reps vs Holds
+  let finalRepCount = null;
+  let finalHoldTime = null;
+
+  if (isHold) {
+    finalRepCount = 'N/A';
+    finalHoldTime = validateHoldDuration(
+      source,
+      fallbackStart,
+      fallbackEnd,
+      kinematics,
+      assessability
+    );
+  } else {
+    finalHoldTime = 'N/A';
+    const rawReps = source.rep_count ?? source.reps ?? source.repetition_count;
+    let parsedReps = null;
+    if (rawReps !== null && rawReps !== undefined && rawReps !== '' && rawReps !== 'N/A') {
+      const n = Number(rawReps);
+      if (Number.isFinite(n) && n >= 0) {
+        parsedReps = Math.round(n);
+      }
+    }
+    finalRepCount = validateRepetitionCycles(
+      source,
+      parsedReps,
+      fallbackStart,
+      fallbackEnd,
+      kinematics,
+      assessability
+    );
+  }
+
+  const finalPriorityFocus = Array.isArray(source.priority_focus)
+    ? source.priority_focus.map((p) => String(p || '').trim()).filter(Boolean)
+    : Array.isArray(source.cues)
+      ? source.cues.map((p) => String(p || '').trim()).filter(Boolean)
+      : [];
+
+  let finalAssessment = String(
+    source.overall_assessment || source.summary || source.critique || ''
+  ).trim();
+
+  if (finalScore >= 95 && finalIssues.length === 0) {
+    if (!finalPriorityFocus.length) {
+      finalPriorityFocus.push('Maintain this controlled execution and alignment as load or volume progresses.');
+    }
+    if (!finalAssessment) {
+      finalAssessment =
+        'Exceptional execution across the analyzed window with strong mechanics, full variation-appropriate range of motion, and consistent stability.';
+    }
+  } else if (!finalAssessment) {
+    if (finalScore >= 90) {
+      finalAssessment = 'Excellent technique with strong overall mechanics and only minor polish cues.';
+    } else if (finalScore >= 80) {
+      finalAssessment = 'Good overall technique with mostly solid execution and a few minor errors to refine.';
+    } else if (finalScore >= 70) {
+      finalAssessment = 'Above-average execution overall with several noticeable imperfections to address.';
+    } else if (finalScore >= 60) {
+      finalAssessment = 'Average technique: the movement is recognizable and functional, though meaningful technical flaws are present.';
+    } else if (finalScore >= 40) {
+      finalAssessment = 'Below-average to poor mechanics with multiple significant errors compromising movement quality.';
+    } else if (finalScore >= 25) {
+      finalAssessment = 'Very poor technique with major mechanical breakdowns and inadequate control.';
+    } else {
+      finalAssessment = 'Severe technical deficiencies detected across the movement; rebuild mechanics before adding intensity.';
+    }
+  }
+
+  if (source.uncertainty_note && !finalAssessment.includes(String(source.uncertainty_note).trim())) {
+    const unc = String(source.uncertainty_note).trim();
+    if (unc && assessability !== 'full') {
+      finalAssessment = `${finalAssessment} Note: ${unc}`;
+    }
+  }
+
+  const safeStart =
+    source.active_range_start == null || !Number.isFinite(Number(source.active_range_start))
+      ? fallbackStart
+      : Math.max(fallbackStart, Math.min(fallbackEnd, Number(source.active_range_start)));
+  const safeEnd =
+    source.active_range_end == null || !Number.isFinite(Number(source.active_range_end))
+      ? fallbackEnd
+      : Math.max(safeStart, Math.min(fallbackEnd, Number(source.active_range_end)));
+
+  return {
+    camera_angle_ok: cameraAngleOk,
+    camera_angle_note: String(source.camera_angle_note || ''),
+    exercise_category: isHold ? 'hold' : 'dynamic',
+    score: finalScore,
+    rep_count: finalRepCount,
+    hold_time_seconds: finalHoldTime,
+    active_range_start: safeStart,
+    active_range_end: safeEnd,
+    overall_assessment: finalAssessment,
+    issues: finalIssues,
+    priority_focus: finalPriorityFocus,
+  };
 }

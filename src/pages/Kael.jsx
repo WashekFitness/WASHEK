@@ -110,6 +110,14 @@ function formatRelativeTime(dateString) {
 }
 
 
+function isMobileTouchViewport() {
+  if (typeof window === 'undefined') return false;
+  return Boolean(
+    window.matchMedia?.('(max-width: 639px), (pointer: coarse)')?.matches
+  );
+}
+
+
 export default function Kael() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -224,6 +232,9 @@ export default function Kael() {
   const bottomRef =
     useRef(null);
 
+  const messagesContainerRef =
+    useRef(null);
+
   /*
    * Keeps the message box ready for typing so the user does not
    * have to click it again after Kael responds.
@@ -233,6 +244,9 @@ export default function Kael() {
 
   const lastScrolledChatRef =
     useRef(null);
+
+  const wasLoadingRef =
+    useRef(false);
 
   const appContextTextRef =
     useRef('');
@@ -451,8 +465,9 @@ export default function Kael() {
         }
       },
       onReplyComplete: () => {
+        if (isMobileTouchViewport()) return;
         window.requestAnimationFrame(() => {
-          inputRef.current?.focus();
+          inputRef.current?.focus({ preventScroll: true });
         });
       },
     });
@@ -469,9 +484,11 @@ export default function Kael() {
     kaelStore.createNewChat();
     setIsHistoryOpen(false);
     setInput('');
-    window.requestAnimationFrame(() => {
-      inputRef.current?.focus();
-    });
+    if (!isMobileTouchViewport()) {
+      window.requestAnimationFrame(() => {
+        inputRef.current?.focus({ preventScroll: true });
+      });
+    }
   };
 
   const handleSelectChat = (chatId) => {
@@ -482,9 +499,11 @@ export default function Kael() {
     kaelStore.selectChat(chatId);
     setIsHistoryOpen(false);
     setInput('');
-    window.requestAnimationFrame(() => {
-      inputRef.current?.focus();
-    });
+    if (!isMobileTouchViewport()) {
+      window.requestAnimationFrame(() => {
+        inputRef.current?.focus({ preventScroll: true });
+      });
+    }
   };
 
   const handleDeleteChat = async (chatId) => {
@@ -512,10 +531,33 @@ export default function Kael() {
     const isInitialOrChatSwitch =
       lastScrolledChatRef.current !== activeChatId;
     lastScrolledChatRef.current = activeChatId;
-    bottomRef.current?.scrollIntoView({
-      behavior: isInitialOrChatSwitch ? 'auto' : 'smooth',
-      block: 'end',
+    const el = messagesContainerRef.current;
+    if (!el) return undefined;
+
+    if (isInitialOrChatSwitch) {
+      el.scrollTop = el.scrollHeight;
+      let raf2 = 0;
+      const raf1 = window.requestAnimationFrame(() => {
+        if (messagesContainerRef.current) {
+          messagesContainerRef.current.scrollTop = messagesContainerRef.current.scrollHeight;
+        }
+        raf2 = window.requestAnimationFrame(() => {
+          if (messagesContainerRef.current) {
+            messagesContainerRef.current.scrollTop = messagesContainerRef.current.scrollHeight;
+          }
+        });
+      });
+      return () => {
+        window.cancelAnimationFrame(raf1);
+        if (raf2) window.cancelAnimationFrame(raf2);
+      };
+    }
+
+    el.scrollTo({
+      top: el.scrollHeight,
+      behavior: 'smooth',
     });
+    return undefined;
   }, [
     activeMessages.length,
     loading,
@@ -524,6 +566,22 @@ export default function Kael() {
     ]?.content,
     activeChatId,
   ]);
+
+  // Keep latest message visible inside the chat scroller when mobile virtual keyboard opens
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.visualViewport) return undefined;
+    const onVvResize = () => {
+      if (document.activeElement !== inputRef.current) return;
+      const el = messagesContainerRef.current;
+      if (el) {
+        el.scrollTo({ top: el.scrollHeight, behavior: 'auto' });
+      }
+    };
+    window.visualViewport.addEventListener('resize', onVvResize);
+    return () => {
+      window.visualViewport?.removeEventListener('resize', onVvResize);
+    };
+  }, []);
 
 
   /*
@@ -561,17 +619,18 @@ export default function Kael() {
 
 
   /*
-   * Keep the Kael message box focused whenever the user is able
-   * to type. This runs after loading finishes so focus returns
-   * automatically when Kael has completed a response.
+   * Return focus on desktop only after a reply completes (never steal focus on initial mount or touch devices)
    */
   useEffect(() => {
+    const finishedReply = wasLoadingRef.current && !loading;
+    wasLoadingRef.current = loading;
     if (
-      !loading &&
-      !atLimit
+      finishedReply &&
+      !atLimit &&
+      !isMobileTouchViewport()
     ) {
       window.requestAnimationFrame(() => {
-        inputRef.current?.focus();
+        inputRef.current?.focus({ preventScroll: true });
       });
     }
   }, [
@@ -787,10 +846,14 @@ export default function Kael() {
     <div className="
       flex
       flex-col
+      flex-1
+      h-full
+      max-h-full
       w-full
+      min-h-0
       min-w-0
-      overflow-x-hidden
-      h-[calc(100vh-3rem)]
+      overflow-hidden
+      relative
     ">
 
       {/* ======================================================
@@ -799,26 +862,30 @@ export default function Kael() {
 
       <div className="
         px-4
-        py-2.5
+        sm:px-6
+        py-3
         safe-top-compact
         border-b
         border-border
-        bg-card/60
-        backdrop-blur-md
+        bg-card/75
+        backdrop-blur-xl
         flex-shrink-0
       ">
 
         <div className="
           flex
           items-center
-          gap-2.5
+          gap-3
+          max-w-4xl
+          mx-auto
+          w-full
         ">
 
           {/* Avatar */}
           <div className="relative shrink-0">
             <div className="
-              w-9
-              h-9
+              w-10
+              h-10
               rounded-2xl
               bg-gradient-to-br
               from-primary/30
@@ -831,8 +898,8 @@ export default function Kael() {
               shadow-[0_0_18px_rgba(37,99,235,0.4)]
             ">
               <Zap className="
-                w-4
-                h-4
+                w-5
+                h-5
                 text-primary
               " />
             </div>
@@ -852,7 +919,7 @@ export default function Kael() {
               <h1 className="
                 font-heading
                 font-bold
-                text-base
+                text-lg
                 leading-tight
               ">
                 Kael
@@ -944,6 +1011,8 @@ export default function Kael() {
                     py-0.5
                     rounded-full
                     border
+                    whitespace-nowrap
+                    shrink-0
                   `,
                   atLimit
                     ? `
@@ -976,82 +1045,92 @@ export default function Kael() {
           MESSAGES
           ====================================================== */}
 
-      <div className="
-        flex-1
-        min-w-0
-        overflow-y-auto
-        overflow-x-hidden
-        px-4
-        py-4
-        space-y-4
-      ">
+      <div
+        ref={messagesContainerRef}
+        className="
+          flex-1
+          min-h-0
+          min-w-0
+          overflow-y-auto
+          overflow-x-hidden
+          overscroll-y-contain
+          touch-pan-y
+          px-4
+          sm:px-6
+          py-4
+        "
+        style={{ WebkitOverflowScrolling: 'touch' }}
+      >
+        <div className="max-w-4xl mx-auto w-full space-y-4">
 
-        {activeMessages.length ===
-          0 &&
-          !loading && (
-            <MessageBubble
-              msg={
-                greeting
-              }
-              isUser={
-                false
-              }
-              userOrPlan={effectiveUser || plan}
-            />
+          {activeMessages.length ===
+            0 &&
+            !loading && (
+              <MessageBubble
+                msg={
+                  greeting
+                }
+                isUser={
+                  false
+                }
+                userOrPlan={effectiveUser || plan}
+              />
+            )}
+
+
+          {activeMessages.map(
+            (message) => {
+
+              const isTypingMessage =
+                Boolean(message.isStreaming) ||
+                String(
+                  message.id
+                ).startsWith(
+                  '_typing_'
+                );
+
+              return (
+                <div
+                  key={
+                    message.id
+                  }
+                  className={cn(
+                    'min-w-0 max-w-full',
+                    isTypingMessage ? 'kael-typing-message' : undefined
+                  )}
+                >
+
+                  <MessageBubble
+                    msg={
+                      message
+                    }
+                    isUser={
+                      message.role ===
+                      'user'
+                    }
+                    userOrPlan={effectiveUser || plan}
+                    onRetry={(retryText) => sendMessage(retryText)}
+                    onAction={(action) =>
+                      executeKaelAction(action, {
+                        isAuto: false,
+                        messageId: message.id,
+                      })
+                    }
+                  />
+
+                </div>
+              );
+            }
           )}
 
 
-        {activeMessages.map(
-          (message) => {
+          <div
+            ref={
+              bottomRef
+            }
+          />
 
-            const isTypingMessage =
-              Boolean(message.isStreaming) ||
-              String(
-                message.id
-              ).startsWith(
-                '_typing_'
-              );
-
-            return (
-              <div
-                key={
-                  message.id
-                }
-                className={cn(
-                  'min-w-0 max-w-full',
-                  isTypingMessage ? 'kael-typing-message' : undefined
-                )}
-              >
-
-                <MessageBubble
-                  msg={
-                    message
-                  }
-                  isUser={
-                    message.role ===
-                    'user'
-                  }
-                  userOrPlan={effectiveUser || plan}
-                  onRetry={(retryText) => sendMessage(retryText)}
-                  onAction={(action) =>
-                    executeKaelAction(action, {
-                      isAuto: false,
-                      messageId: message.id,
-                    })
-                  }
-                />
-
-              </div>
-            );
-          }
-        )}
-
-
-        <div
-          ref={
-            bottomRef
-          }
-        />
+        </div>
 
       </div>
 
@@ -1063,6 +1142,7 @@ export default function Kael() {
       {atLimit && (
           <div className="
             mx-4
+            sm:mx-6
             mb-2
             p-4
             rounded-2xl
@@ -1072,6 +1152,10 @@ export default function Kael() {
             flex
             items-start
             gap-3
+            flex-shrink-0
+            max-w-4xl
+            lg:mx-auto
+            lg:w-full
           ">
 
             <Lock className="
@@ -1127,6 +1211,7 @@ export default function Kael() {
             text-center
             pb-1
             px-4
+            flex-shrink-0
           ">
             {
               displayStats.remaining
@@ -1144,109 +1229,119 @@ export default function Kael() {
           INPUT
           ====================================================== */}
 
-      <div className="
-        px-4
-        pt-2.5
-        border-t
-        border-border/90
-        dark:border-white/[0.08]
-        bg-card/95
-        backdrop-blur-xl
-        flex-shrink-0
-        pb-[calc(4.25rem+env(safe-area-inset-bottom,0px))]
-        sm:pb-4
-      ">
+      <div
+        className="
+          px-4
+          sm:px-6
+          py-2.5
+          sm:py-3
+          border-t
+          border-border/90
+          dark:border-white/[0.08]
+          bg-card/98
+          backdrop-blur-xl
+          flex-shrink-0
+        "
+      >
 
-        <div className="
-          flex
-          gap-2
-          items-end
-          w-full
-          min-w-0
-        ">
+        <div className="max-w-4xl mx-auto w-full">
 
-          <Textarea
-            ref={
-              inputRef
-            }
-            value={
-              input
-            }
-            onChange={
-              (event) =>
-                setInput(
-                  event.target.value
-                )
-            }
-            onKeyDown={
-              handleKeyDown
-            }
-            placeholder={
-              atLimit
-                ? 'Upgrade to keep chatting…'
-                : 'Ask Kael anything…'
-            }
-            disabled={
-              atLimit ||
-              loading
-            }
-            className="
-              flex-1
-              min-w-0
-              w-full
-              min-h-[46px]
-              max-h-32
-              resize-none
-              rounded-2xl
-              border-border/90
-              dark:border-white/[0.08]
-              bg-background
-              focus-visible:border-primary/50
-              focus-visible:ring-1
-              focus-visible:ring-primary/30
-              text-sm
-              py-3
-              px-4
-              shadow-inner
-              [overflow-wrap:anywhere]
-              [word-break:break-word]
-            "
-            rows={1}
-          />
+          <div className="
+            flex
+            gap-2
+            items-end
+            w-full
+            min-w-0
+          ">
 
-          <Button
-            type="button"
-            size="icon"
-            className="
-              h-11
-              w-11
-              rounded-2xl
-              bg-gradient-to-r
-              from-primary
-              to-blue-600
-              hover:from-primary/95
-              hover:to-blue-600/95
-              text-white
-              shadow-[0_0_20px_rgba(37,99,235,0.45)]
-              hover:shadow-[0_0_28px_rgba(37,99,235,0.65)]
-              disabled:opacity-40
-              disabled:shadow-none
-              flex-shrink-0
-              transition-all
-            "
-            disabled={
-              !input.trim() ||
-              loading ||
-              atLimit
-            }
-            onClick={
-              () => sendMessage()
-            }
-          >
+            <Textarea
+              ref={
+                inputRef
+              }
+              value={
+                input
+              }
+              onChange={
+                (event) =>
+                  setInput(
+                    event.target.value
+                  )
+              }
+              onKeyDown={
+                handleKeyDown
+              }
+              placeholder={
+                atLimit
+                  ? 'Upgrade to keep chatting…'
+                  : 'Ask Kael anything…'
+              }
+              disabled={
+                atLimit ||
+                loading
+              }
+              className="
+                flex-1
+                min-w-0
+                w-full
+                min-h-[44px]
+                max-h-32
+                resize-none
+                rounded-2xl
+                border-border/90
+                dark:border-white/[0.08]
+                bg-background
+                focus-visible:border-primary/50
+                focus-visible:ring-1
+                focus-visible:ring-primary/30
+                text-sm
+                py-2.5
+                px-4
+                shadow-inner
+                [overflow-wrap:anywhere]
+                [word-break:break-word]
+              "
+              rows={1}
+            />
 
-            <Send className="w-4 h-4" />
+            <Button
+              type="button"
+              size="icon"
+              className="
+                h-11
+                w-11
+                rounded-2xl
+                bg-gradient-to-r
+                from-primary
+                to-blue-600
+                hover:from-primary/95
+                hover:to-blue-600/95
+                text-white
+                shadow-[0_0_20px_rgba(37,99,235,0.45)]
+                hover:shadow-[0_0_28px_rgba(37,99,235,0.65)]
+                disabled:opacity-40
+                disabled:shadow-none
+                flex-shrink-0
+                transition-all
+              "
+              disabled={
+                !input.trim() ||
+                loading ||
+                atLimit
+              }
+              onClick={
+                () => sendMessage()
+              }
+            >
 
-          </Button>
+              <Send className="w-4 h-4" />
+
+            </Button>
+
+          </div>
+
+          <p className="mt-1 text-center text-[10px] text-muted-foreground/75 leading-tight px-1">
+            Educational fitness guidance only — not medical advice. AI can make mistakes.
+          </p>
 
         </div>
 

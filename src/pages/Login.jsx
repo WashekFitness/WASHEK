@@ -7,6 +7,7 @@ import { toast } from 'sonner';
 import { Shield, ArrowRight, KeyRound, CheckCircle2, Mail, AlertTriangle, UserX } from 'lucide-react';
 import { BRAND_LOGO_SRC, handleBrandLogoError } from '@/lib/brandLogo';
 import { LEGAL_VERSION } from '@/lib/legalConfig';
+import { evaluateSignupDob, getTodayLocalIsoDate } from '@/lib/ageValidation';
 
 export default function Login() {
   const navigate = useNavigate();
@@ -17,6 +18,7 @@ export default function Login() {
   const [password, setPassword] = useState('');
   const [firstName, setFirstName] = useState('');
   const [lastName, setLastName] = useState('');
+  const [dob, setDob] = useState('');
   const [acceptedLegal, setAcceptedLegal] = useState(false);
   const [loading, setLoading] = useState(false);
   const [showForgotPassword, setShowForgotPassword] = useState(false);
@@ -84,6 +86,37 @@ export default function Login() {
           return;
         }
 
+        const dobEval = evaluateSignupDob(dob);
+        if (dobEval.status === 'empty') {
+          toast.error('Please enter your birthday.');
+          setLoading(false);
+          return;
+        }
+        if (dobEval.status === 'invalid') {
+          setDiagnosticNotice({
+            type: 'invalid_dob',
+            email: cleanEmail,
+            title: 'Invalid Birthday',
+            message: 'Please enter a valid birthday before creating your account.',
+            suggestion: 'none',
+          });
+          toast.error('Please enter a valid birthday.');
+          setLoading(false);
+          return;
+        }
+        if (dobEval.status === 'underage') {
+          setDiagnosticNotice({
+            type: 'underage_coppa',
+            email: cleanEmail,
+            title: 'Age Requirement Not Met',
+            message: 'You must be at least 13 years old to create a WASHEK account. No information has been saved.',
+            suggestion: 'none',
+          });
+          toast.error('You must be at least 13 years old to create an account.');
+          setLoading(false);
+          return;
+        }
+
         if (!acceptedLegal) {
           toast.error('Please agree to the Terms of Service and Privacy Policy to create an account.');
           setLoading(false);
@@ -95,6 +128,9 @@ export default function Login() {
           const createdUser = await signUpWithEmail(cleanEmail, password, {
             firstName: firstName.trim(),
             lastName: lastName.trim(),
+            dob: dobEval.dob,
+            birthYear: dobEval.birthYear,
+            age: dobEval.age,
             termsAcceptedAt: consentTimestamp,
             privacyAcceptedAt: consentTimestamp,
             legalVersion: LEGAL_VERSION,
@@ -175,11 +211,34 @@ export default function Login() {
           suggestion: 'resend_confirmation',
         });
         toast.error(`Email confirmation pending for ${targetEmail}.`);
+      } else if (reason === 'underage_coppa' || error?.code === 'auth/underage-coppa') {
+        setDiagnosticNotice({
+          type: 'underage_coppa',
+          email: targetEmail,
+          title: 'Age Requirement Not Met',
+          message: 'You must be at least 13 years old to create a WASHEK account. No information has been saved.',
+          suggestion: 'none',
+        });
+        toast.error('You must be at least 13 years old to create an account.');
+      } else if (
+        reason === 'dob_required' ||
+        reason === 'invalid_dob' ||
+        error?.code === 'auth/dob-required' ||
+        error?.code === 'auth/invalid-dob'
+      ) {
+        setDiagnosticNotice({
+          type: 'invalid_dob',
+          email: targetEmail,
+          title: 'Birthday Required',
+          message: rawMsg || 'Please enter a valid birthday. You must be at least 13 years old to create an account.',
+          suggestion: 'none',
+        });
+        toast.error(rawMsg || 'Please enter a valid birthday.');
       } else {
         setDiagnosticNotice({
           type: 'error',
           email: targetEmail,
-          title: 'Sign In Failed',
+          title: mode === 'signup' ? 'Sign Up Failed' : 'Sign In Failed',
           message: rawMsg || 'Authentication failed. Please verify your credentials.',
           suggestion: 'retry',
         });
@@ -189,6 +248,10 @@ export default function Login() {
       setLoading(false);
     }
   };
+
+  const todayLocalIso = getTodayLocalIsoDate();
+  const dobCheck = mode === 'signup' ? evaluateSignupDob(dob) : { status: 'empty', message: '' };
+  const isUnderageBlocked = mode === 'signup' && (dobCheck.status === 'underage' || dobCheck.status === 'invalid');
 
   const sendPasswordReset = async (e) => {
     e.preventDefault();
@@ -214,7 +277,7 @@ export default function Login() {
   };
 
   return (
-    <div className="min-h-screen bg-background relative flex items-center justify-center px-6 py-12 safe-top safe-bottom overflow-hidden selection:bg-primary/20">
+    <div className="min-h-screen bg-background relative flex flex-col items-center justify-center px-6 py-12 safe-top safe-bottom overflow-x-hidden selection:bg-primary/20">
       {/* Mega Glowing Ambient Atmosphere */}
       <div className="fixed top-1/4 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[580px] h-[580px] bg-primary/20 dark:bg-primary/25 rounded-full blur-[140px] pointer-events-none z-0" />
       <div className="fixed bottom-10 right-10 w-96 h-96 bg-blue-600/15 dark:bg-blue-600/20 rounded-full blur-[120px] pointer-events-none z-0" />
@@ -249,14 +312,19 @@ export default function Login() {
 
 
           {/* Granular Diagnostic Authentication Feedback Banner */}
-          {diagnosticNotice && mode === 'login' && (
+          {diagnosticNotice &&
+            (mode === 'login' ||
+              diagnosticNotice.type === 'underage_coppa' ||
+              diagnosticNotice.type === 'invalid_dob') && (
             <div
               className={`mb-5 p-4 rounded-2xl border shadow-[0_0_25px_rgba(37,99,235,0.22)] relative overflow-hidden ${
                 diagnosticNotice.type === 'incorrect_password' || diagnosticNotice.type === 'invalid_credentials'
                   ? 'bg-amber-500/10 border-amber-500/40 text-amber-200'
                   : diagnosticNotice.type === 'user_not_found'
                     ? 'bg-blue-500/10 border-blue-500/40 text-blue-200'
-                    : 'bg-primary/10 border-primary/40 text-foreground'
+                    : diagnosticNotice.type === 'underage_coppa' || diagnosticNotice.type === 'invalid_dob'
+                      ? 'bg-destructive/10 border-destructive/40 text-foreground'
+                      : 'bg-primary/10 border-primary/40 text-foreground'
               }`}
             >
               <div className="relative z-10 space-y-2">
@@ -415,21 +483,56 @@ export default function Login() {
 
           <form onSubmit={submit} className="space-y-4">
             {mode === 'signup' && (
-              <div className="grid grid-cols-2 gap-3">
-                <Input
-                  placeholder="First name"
-                  value={firstName}
-                  onChange={(e) => setFirstName(e.target.value)}
-                  className="rounded-xl h-11 bg-background/50 border-border/70 dark:border-white/10 text-sm focus:border-primary focus:shadow-[0_0_15px_rgba(37,99,235,0.25)] transition-all"
-                  required
-                />
-                <Input
-                  placeholder="Last name"
-                  value={lastName}
-                  onChange={(e) => setLastName(e.target.value)}
-                  className="rounded-xl h-11 bg-background/50 border-border/70 dark:border-white/10 text-sm focus:border-primary focus:shadow-[0_0_15px_rgba(37,99,235,0.25)] transition-all"
-                />
-              </div>
+              <>
+                <div className="grid grid-cols-2 gap-3">
+                  <Input
+                    placeholder="First name"
+                    value={firstName}
+                    onChange={(e) => setFirstName(e.target.value)}
+                    className="rounded-xl h-11 bg-background/50 border-border/70 dark:border-white/10 text-sm focus:border-primary focus:shadow-[0_0_15px_rgba(37,99,235,0.25)] transition-all"
+                    required
+                  />
+                  <Input
+                    placeholder="Last name"
+                    value={lastName}
+                    onChange={(e) => setLastName(e.target.value)}
+                    className="rounded-xl h-11 bg-background/50 border-border/70 dark:border-white/10 text-sm focus:border-primary focus:shadow-[0_0_15px_rgba(37,99,235,0.25)] transition-all"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="signup-dob"
+                    className="block text-xs font-medium text-muted-foreground pl-1"
+                  >
+                    Birthday <span className="text-muted-foreground/70">(must be 13+)</span>
+                  </label>
+                  <Input
+                    id="signup-dob"
+                    type="date"
+                    min="1900-01-01"
+                    max={todayLocalIso}
+                    value={dob}
+                    onChange={(e) => {
+                      setDob(e.target.value);
+                      if (
+                        diagnosticNotice?.type === 'underage_coppa' ||
+                        diagnosticNotice?.type === 'invalid_dob'
+                      ) {
+                        setDiagnosticNotice(null);
+                      }
+                    }}
+                    className={`rounded-xl h-11 bg-background/50 border-border/70 dark:border-white/10 text-base sm:text-sm focus:border-primary focus:shadow-[0_0_15px_rgba(37,99,235,0.25)] transition-all ${
+                      isUnderageBlocked ? 'border-destructive/70 focus:border-destructive' : ''
+                    }`}
+                    required
+                  />
+                  {isUnderageBlocked && (
+                    <p role="alert" className="text-xs font-medium text-destructive pl-1">
+                      {dobCheck.message} No account will be created.
+                    </p>
+                  )}
+                </div>
+              </>
             )}
 
             <Input
@@ -491,7 +594,7 @@ export default function Login() {
             <Button
               type="submit"
               className="w-full h-12 rounded-2xl font-bold font-heading text-sm bg-primary text-primary-foreground hover:bg-primary/95 transition-all duration-200 active:scale-[0.98] shadow-[0_0_24px_rgba(37,99,235,0.45)] hover:shadow-[0_0_35px_rgba(37,99,235,0.65)] border border-primary/40 flex items-center justify-center gap-2"
-              disabled={loading || (mode === 'signup' && !acceptedLegal)}
+              disabled={loading || (mode === 'signup' && (!acceptedLegal || isUnderageBlocked))}
             >
               {loading ? (
                 'Processing…'

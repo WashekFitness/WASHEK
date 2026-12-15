@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { Suspense, useEffect, useLayoutEffect, useRef } from 'react';
 import {
   Outlet,
   Link,
@@ -121,13 +121,26 @@ export default function AppLayout() {
     '/kael';
 
 
-  useEffect(() => {
-    scrollRef.current?.scrollTo({
-      top: 0,
-      behavior: 'auto',
-    });
+  useLayoutEffect(() => {
+    if (scrollRef.current) {
+      scrollRef.current.scrollTop = 0;
+    }
+    if (typeof window !== 'undefined') {
+      window.scrollTo(0, 0);
+    }
   }, [location.pathname]);
 
+  useEffect(() => {
+    if (isKael && scrollRef.current) {
+      scrollRef.current.scrollTop = 0;
+      const frame = requestAnimationFrame(() => {
+        if (scrollRef.current) {
+          scrollRef.current.scrollTop = 0;
+        }
+      });
+      return () => cancelAnimationFrame(frame);
+    }
+  }, [isKael]);
 
   if (
     location.pathname ===
@@ -136,14 +149,12 @@ export default function AppLayout() {
     return <Outlet />;
   }
 
-
   return (
     <div
       className="
-        relative
-        z-0
+        fixed
+        inset-0
         w-full
-        h-screen
         bg-background
         font-body
         flex
@@ -273,28 +284,78 @@ export default function AppLayout() {
           SCROLLING CONTENT AREA
           ===================================================== */}
 
-      <div
-        ref={
-          scrollRef
-        }
-        className="
-          relative
-          z-0
-          flex-1
-          sm:ml-16
-          md:ml-56
-          min-w-0
-          h-screen
-          overflow-y-auto
-          overflow-x-hidden
-          overscroll-y-contain
-          pointer-events-auto
-        "
-      >
+      {isKael ? (
+        <div
+          key="kael-shell"
+          className="
+            relative
+            z-0
+            flex-1
+            sm:ml-16
+            md:ml-56
+            min-w-0
+            h-full
+            flex
+            flex-col
+            overflow-hidden
+            pointer-events-auto
+          "
+          style={{ paddingBottom: 'var(--mobile-nav-total-h, 0px)' }}
+        >
+          <main
+            className="
+              relative
+              z-0
+              w-full
+              max-w-3xl
+              lg:max-w-5xl
+              xl:max-w-6xl
+              mx-auto
+              flex-1
+              min-h-0
+              flex
+              flex-col
+              overflow-hidden
+              px-0
+              pt-0
+              pb-0
+              pointer-events-auto
+            "
+          >
+            <Suspense
+              fallback={
+                <div className="flex-1 flex items-center justify-center">
+                  <div className="h-8 w-8 animate-spin rounded-full border-4 border-muted border-t-primary" />
+                </div>
+              }
+            >
+              <Outlet />
+            </Suspense>
+          </main>
+        </div>
+      ) : (
+        <div
+          key="page-shell"
+          ref={
+            scrollRef
+          }
+          className="
+            relative
+            z-0
+            flex-1
+            sm:ml-16
+            md:ml-56
+            min-w-0
+            h-full
+            overflow-y-auto
+            overflow-x-hidden
+            overscroll-y-contain
+            pointer-events-auto
+          "
+        >
 
-        <main
-          className={cn(
-            `
+          <main
+            className="
               relative
               z-0
               w-full
@@ -304,64 +365,66 @@ export default function AppLayout() {
               mx-auto
               px-4
               sm:px-6
+              pt-[calc(max(0.5rem,env(safe-area-inset-top,0px))+4.25rem)]
+              pb-safe
+              sm:pt-6
+              sm:pb-6
               pointer-events-auto
-            `,
-
-            isKael
-              ? 'pt-0 pb-0'
-              : 'pt-[calc(env(safe-area-inset-top,0px)+4.25rem)] pb-safe sm:pt-6 sm:pb-6'
-          )}
-        >
-
-          <AnimatePresence
-            mode="wait"
-            initial={false}
+            "
           >
 
-            <motion.div
-              key={
-                location.pathname
-              }
-
-              initial={{
-                opacity: 0,
-              }}
-
-              animate={{
-                opacity: 1,
-              }}
-
-              exit={{
-                opacity: 0,
-              }}
-
-              transition={{
-                duration: 0.15,
-              }}
-
-              className="
-                relative
-                z-0
-                pointer-events-auto
-              "
+            <AnimatePresence
+              mode="wait"
+              initial={false}
             >
-              <PullToRefresh>
-                <Outlet />
-              </PullToRefresh>
-            </motion.div>
 
-          </AnimatePresence>
+              <motion.div
+                key={
+                  location.pathname
+                }
+
+                initial={{
+                  opacity: 0,
+                }}
+
+                animate={{
+                  opacity: 1,
+                }}
+
+                exit={{
+                  opacity: 0,
+                }}
+
+                transition={{
+                  duration: 0.15,
+                }}
+
+                className="relative z-0 pointer-events-auto"
+              >
+                <PullToRefresh>
+                  <Suspense
+                    fallback={
+                      <div className="min-h-[40vh] flex items-center justify-center">
+                        <div className="h-8 w-8 animate-spin rounded-full border-4 border-muted border-t-primary" />
+                      </div>
+                    }
+                  >
+                    <Outlet />
+                  </Suspense>
+                </PullToRefresh>
+              </motion.div>
+
+            </AnimatePresence>
 
 
-          {!isKael && (
             <div className="relative z-0 pointer-events-auto">
               <Footer />
             </div>
-          )}
 
-        </main>
+          </main>
 
-      </div>
+        </div>
+      )}
 
 
       {/* =====================================================
@@ -370,39 +433,34 @@ export default function AppLayout() {
 
       <nav
         className="
+          mobile-bottom-nav
           sm:hidden
           fixed
           bottom-0
           left-0
           right-0
           z-50
-          bg-card/95
+          bg-background/95
+          dark:bg-card/95
           backdrop-blur-2xl
           border-t
-          border-border/90
+          border-border/80
           dark:border-white/[0.08]
-          shadow-[0_-4px_24px_rgba(15,23,42,0.08)]
-          dark:shadow-[0_-8px_32px_rgba(0,0,0,0.55)]
           pointer-events-auto
+          select-none
         "
         style={{
-          paddingBottom:
-            'env(safe-area-inset-bottom)',
+          transform: 'translate3d(0, 0, 0)',
+          WebkitTransform: 'translate3d(0, 0, 0)',
+          backfaceVisibility: 'hidden',
+          WebkitBackfaceVisibility: 'hidden',
         }}
         aria-label="Mobile navigation"
       >
-
         <div
-          className="
-            flex
-            items-center
-            justify-around
-            px-1
-            py-2
-            pointer-events-auto
-          "
+          className="grid grid-cols-5 items-stretch w-full px-1.5"
+          style={{ height: 'var(--mobile-nav-row-h)' }}
         >
-
           {navItems.map(
             ({
               path,
@@ -410,119 +468,68 @@ export default function AppLayout() {
               label,
               shortLabel,
             }) => {
-
               const isActive =
                 location.pathname ===
                 path;
 
               return (
                 <Link
-                  key={
-                    path
-                  }
-
-                  to={
-                    path
-                  }
-
-                  aria-label={
-                    label
-                  }
-
+                  key={path}
+                  to={path}
+                  aria-label={label}
                   aria-current={
                     isActive
                       ? 'page'
                       : undefined
                   }
-
                   onClick={() => {
-                    if (
-                      isActive
-                    ) {
-                      scrollRef.current?.scrollTo(
-                        {
-                          top: 0,
-                          behavior:
-                            'smooth',
-                        }
-                      );
+                    if (isActive) {
+                      scrollRef.current?.scrollTo({
+                        top: 0,
+                        behavior: 'smooth',
+                      });
                     }
                   }}
-
                   className={cn(
-                    `
-                      relative
-                      z-10
-                      flex
-                      flex-col
-                      items-center
-                      gap-0.5
-                      px-2
-                      rounded-xl
-                      transition-all
-                      pointer-events-auto
-                      touch-manipulation
-                    `,
-
+                    'h-full w-full flex flex-col items-center justify-end gap-0.5 pt-1 pb-[10px] text-center transition-colors pointer-events-auto touch-manipulation select-none',
                     isActive
                       ? 'text-primary'
-                      : 'text-muted-foreground hover:text-foreground'
+                      : 'text-slate-500 dark:text-muted-foreground hover:text-foreground'
                   )}
-
-                  style={{
-                    minHeight:
-                      44,
-                    minWidth:
-                      52,
-                  }}
                 >
-
                   <div
                     className={cn(
-                      `
-                        p-1.5
-                        rounded-xl
-                        transition-all
-                        duration-200
-                      `,
+                      'p-[6px] rounded-xl transition-all duration-200',
                       isActive
                         ? 'bg-gradient-to-br from-primary/25 to-primary/10 text-primary border border-primary/30 shadow-[0_0_14px_rgba(37,99,235,0.35)] scale-105'
                         : 'text-slate-500 dark:text-muted-foreground'
                     )}
                   >
-
                     <Icon
-                      className="
-                        w-5
-                        h-5
-                      "
+                      className="w-[22px] h-[22px] shrink-0"
                       strokeWidth={
                         isActive
                           ? 2.5
                           : 1.75
                       }
                     />
-
                   </div>
 
-
-                  <span className={cn(
-                    "text-[10px] whitespace-nowrap transition-colors",
-                    isActive ? "font-heading font-bold text-primary tracking-tight" : "font-heading font-medium text-slate-500 dark:text-muted-foreground"
-                  )}>
-                    {
-                      shortLabel ||
-                      label
-                    }
+                  <span
+                    className={cn(
+                      'text-[11px] leading-none tracking-tight',
+                      isActive
+                        ? 'font-heading font-bold text-primary'
+                        : 'font-heading font-medium text-slate-500 dark:text-muted-foreground'
+                    )}
+                  >
+                    {shortLabel || label}
                   </span>
-
                 </Link>
               );
             }
           )}
-
         </div>
-
       </nav>
 
     </div>

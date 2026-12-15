@@ -1818,7 +1818,14 @@ async function deleteProgressPhotoFromRemote(id, { user = null, validUserId = nu
   }
 
   const allPaths = Array.from(extraPaths);
-  if (allPaths.length > 0) {
+  const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+  if (allPaths.length > 0 && isOnline && !user?._isLocalVault) {
+    const deleteResults = await Promise.all(allPaths.map((p) => deleteFile(p).catch(() => false)));
+    const anyFailed = deleteResults.some((ok) => !ok);
+    if (anyFailed) {
+      throw new Error('Could not remove photo file from private cloud storage. Please try again.');
+    }
+  } else if (allPaths.length > 0) {
     await Promise.all(allPaths.map((p) => deleteFile(p).catch(() => false)));
   }
 
@@ -2746,30 +2753,23 @@ function entity(table) {
 
       const initialPaths = Array.from(candidateStoragePaths);
 
-      // 1. Mark tombstone & purge device storage (localStorage + IndexedDB) immediately
-      if (table === 'progress_photos') {
-        markProgressPhotoDeleted(idStr, initialPaths, false);
-      }
-      removeLocalEntityRecord(table, validUserId, idStr);
-      if (table === 'progress_photos') {
-        await deletePhotoData(idStr);
-      }
-
-      // 2. Remove from Firestore
-      await syncToFirestore(table, { id: idStr }, 'delete');
-
-      // 3. Dedicated full remote deletion (DB + Storage) for progress_photos
+      // 1. Delete from remote storage + DB FIRST while preserving tombstone state safely
       if (table === 'progress_photos') {
         const result = await deleteProgressPhotoFromRemote(idStr, {
           user,
           validUserId,
           storagePaths: initialPaths,
         });
-        if (result.deleted) {
-          markProgressPhotoRemoteSynced(idStr);
-        }
+        markProgressPhotoDeleted(idStr, initialPaths, Boolean(result.deleted));
+        removeLocalEntityRecord(table, validUserId, idStr);
+        await deletePhotoData(idStr);
+        await syncToFirestore(table, { id: idStr }, 'delete');
         return true;
       }
+
+      // Remove from local caches & Firestore for other tables
+      removeLocalEntityRecord(table, validUserId, idStr);
+      await syncToFirestore(table, { id: idStr }, 'delete');
 
       // 4. Delete media files + row for other tables (verify deleted count with .select('id'))
       const otherPaths = Array.from(candidateStoragePaths);
@@ -2875,12 +2875,12 @@ async function validateOwnStoragePath(value) {
   }
 }
 
-async function createSignedUrl(value, expiresIn = 3600) {
+async function createSignedUrl(value, expiresIn = 60) {
   const { path } = await validateOwnStoragePath(value);
   if (!path) throw new Error('A valid media storage path is required.');
 
   const bucketsToTry = Array.from(
-    new Set([MEDIA_BUCKET, 'user-media', 'washek-media', 'media'].filter(Boolean))
+    new Set([MEDIA_BUCKET, 'user-media', 'washek-media', 'media', 'avatars'].filter(Boolean))
   );
   let lastErr = null;
 
@@ -2943,7 +2943,7 @@ async function createSignedUrl(value, expiresIn = 3600) {
   throw new Error('Unable to create a secure media URL.');
 }
 
-async function createSignedUrls(values = [], expiresIn = 3600) {
+async function createSignedUrls(values = [], expiresIn = 60) {
   if (!Array.isArray(values) || values.length === 0) return [];
   const cleanPaths = values.map(getStoragePath);
   const uniquePaths = Array.from(new Set(cleanPaths.filter(Boolean)));
@@ -2994,7 +2994,7 @@ async function createSignedUrls(values = [], expiresIn = 3600) {
   return cleanPaths.map((p) => (p ? urlMap[p] || null : null));
 }
 
-async function resolveMediaUrl(value, expiresIn = 3600) {
+async function resolveMediaUrl(value, expiresIn = 60) {
   if (!value) return null;
   const raw = String(value).trim();
   if (!raw) return null;
@@ -3117,11 +3117,11 @@ async function uploadFile(input, folder = 'uploads') {
 
   let fileUrl = null;
   try {
-    const { data, error: signErr } = await supabase.storage.from(uploadedBucket).createSignedUrl(path, 3600);
+    const { data, error: signErr } = await supabase.storage.from(uploadedBucket).createSignedUrl(path, 60);
     if (!signErr && data?.signedUrl) {
       fileUrl = data.signedUrl;
     } else {
-      fileUrl = await createSignedUrl(path, 3600);
+      fileUrl = await createSignedUrl(path, 60);
     }
   } catch {
     // ignore signing failures
@@ -3135,7 +3135,7 @@ async function deleteFile(value) {
   if (!path) return false;
 
   const bucketsToTry = Array.from(
-    new Set([MEDIA_BUCKET, 'user-media', 'washek-media', 'media'].filter(Boolean))
+    new Set([MEDIA_BUCKET, 'user-media', 'washek-media', 'media', 'avatars'].filter(Boolean))
   );
 
   let removedDirectly = false;
@@ -3188,9 +3188,83 @@ async function deleteFile(value) {
   return false;
 }
 
+async function cleanupOldAvatars({ keepPath = null, previousPath = null } = {}) {
+  const cleanKeep = keepPath ? getStoragePath(keepPath) : null;
+  const cleanPrev = previousPath ? getStoragePath(previousPath) : null;
+
+  if (cleanPrev && cleanPrev !== cleanKeep) {
+    await deleteFile(cleanPrev).catch(() => false);
+  }
+
+  const mediaBuckets = Array.from(
+    new Set([MEDIA_BUCKET, 'user-media', 'washek-media', 'media'].filter(Boolean))
+  );
+
+  let sweptDirectly = false;
+  try {
+    const activeSession = await ensureSupabaseSessionReady();
+    const uid = activeSession?.user?.id;
+    if (uid && !activeSession?._sdkNotSynced) {
+      const stripBucketPrefix = (p, bucket) => (p.startsWith(`${bucket}/`) ? p.slice(bucket.length + 1) : p);
+      const removeFolder = async (bucket, prefix) => {
+        try {
+          const { data: items, error } = await supabase.storage.from(bucket).list(prefix, { limit: 200 });
+          if (error || !Array.isArray(items) || items.length === 0) return;
+          const keepTarget = cleanKeep ? stripBucketPrefix(cleanKeep, bucket) : null;
+          const victims = items
+            .filter((item) => Boolean(item?.id && item?.name))
+            .map((item) => `${prefix}/${item.name}`)
+            .filter((full) => !keepTarget || full !== keepTarget);
+          if (victims.length > 0) {
+            const { error: remErr } = await supabase.storage.from(bucket).remove(victims);
+            if (!remErr) sweptDirectly = true;
+          } else {
+            sweptDirectly = true;
+          }
+        } catch {
+          // ignore missing bucket/folder
+        }
+      };
+
+      for (const bucket of mediaBuckets) {
+        await removeFolder(bucket, `${uid}/avatars`);
+      }
+      await removeFolder('avatars', uid);
+      await removeFolder('avatars', `${uid}/avatars`);
+    }
+  } catch {
+    // fall through to backend cleanup endpoint
+  }
+
+  try {
+    const headers = await getAuthenticatedServerHeaders();
+    const refreshTok =
+      typeof localStorage !== 'undefined' ? localStorage.getItem('washek_refresh_token') || '' : '';
+    const res = await fetch('/api/storage/cleanup-avatars', {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+      body: JSON.stringify({
+        keepPath: cleanKeep || null,
+        previousPath: cleanPrev || null,
+        ...(refreshTok ? { refreshToken: refreshTok } : {}),
+      }),
+    });
+    const json = await res.json().catch(() => null);
+    if (json?.recoveredSession?.access_token) {
+      await applyRecoveredServerSession(json.recoveredSession);
+    }
+    if (res.ok && json?.success) return true;
+  } catch {
+    // non-fatal if offline or SDK sweep already succeeded
+  }
+
+  return sweptDirectly;
+}
+
 async function purgeUserFiles(extraPrefixes = []) {
   const bucketsToTry = Array.from(
-    new Set([MEDIA_BUCKET, 'user-media', 'washek-media', 'media'].filter(Boolean))
+    new Set([MEDIA_BUCKET, 'user-media', 'washek-media', 'media', 'avatars'].filter(Boolean))
   );
 
   const prefixSet = new Set(
@@ -3398,8 +3472,22 @@ async function resolveFastAiSession({ plan = 'free', user_id = null, email = nul
     }
   }
 
-  if (!authToken && storedToken) {
+  if (!authToken && storedToken && !isVaultTokenString(storedToken)) {
     authToken = storedToken;
+  }
+  if (!authToken && !isStoredVaultToken) {
+    try {
+      const nativeSess = typeof readNativeSupabaseStorageSession === 'function'
+        ? readNativeSupabaseStorageSession()
+        : null;
+      if (nativeSess?.access_token && !isVaultTokenString(nativeSess.access_token)) {
+        authToken = nativeSess.access_token;
+        sessionUser = sessionUser || nativeSess.user || null;
+        refreshToken = refreshToken || nativeSess.refresh_token || null;
+      }
+    } catch {
+      // ignore
+    }
   }
 
   currentUserId = currentUserId || sessionUser?.id || null;
@@ -3472,6 +3560,13 @@ function buildAiRequestHeaders({ authToken, refreshToken, userTz }) {
 
 async function tryRecoverAiAuthAndEntitlement({ previousToken, resolvedPlanHint, userId, email, type }) {
   try {
+    const previousSrvToken = (() => {
+      try {
+        return localStorage.getItem('washek_srv_session') || '';
+      } catch {
+        return '';
+      }
+    })();
     const refreshedSession = await resolveValidSupabaseSession(true).catch(() => null);
     const nextToken =
       refreshedSession?.access_token && !isJwtExpiredSoon(refreshedSession.access_token)
@@ -3484,6 +3579,13 @@ async function tryRecoverAiAuthAndEntitlement({ previousToken, resolvedPlanHint,
               return '';
             }
           })();
+    const nextSrvToken = (() => {
+      try {
+        return localStorage.getItem('washek_srv_session') || '';
+      } catch {
+        return '';
+      }
+    })();
 
     let entitlementVerified = false;
     if (resolvedPlanHint !== 'free' || getRedirectUpgradeReceipt()) {
@@ -3504,7 +3606,8 @@ async function tryRecoverAiAuthAndEntitlement({ previousToken, resolvedPlanHint,
     }
 
     const tokenChanged = Boolean(nextToken && nextToken !== previousToken);
-    if (!tokenChanged && !entitlementVerified) {
+    const srvChanged = Boolean(nextSrvToken && nextSrvToken !== previousSrvToken);
+    if (!tokenChanged && !srvChanged && !entitlementVerified) {
       return null;
     }
 
@@ -3584,7 +3687,7 @@ async function streamAI({
     type,
     prompt,
     file_urls: normalizedFileUrls,
-    model: model || 'gemini-3.1-flash-lite',
+    model: model || 'gemini-3.5-flash-lite',
     schema: schema || response_json_schema || null,
     response_json_schema: response_json_schema || schema || null,
     plan: resolvedPlan,
@@ -3620,6 +3723,9 @@ async function streamAI({
     'SUBSCRIPTION_REQUIRED',
     'FEATURE_REQUIRES_PLAN',
     'KAEL_LIMIT_REACHED',
+    'AGE_RESTRICTED_18_PLUS',
+    'RATE_LIMIT_EXCEEDED',
+    'AUTH_REQUIRED',
     'INVALID_MEDIA_INPUT',
     'INVALID_REQUEST',
   ]);
@@ -3634,7 +3740,13 @@ async function streamAI({
       signal: streamController.signal,
     });
 
-    if (res.status === 401 || (res.status === 403 && resolvedPlan !== 'free')) {
+    let peekErrData = null;
+    if (res.status === 403) {
+      peekErrData = await res.clone().json().catch(() => null);
+    }
+    const isAgeRestriction403 = peekErrData?.error_code === 'AGE_RESTRICTED_18_PLUS';
+
+    if (res.status === 401 || (res.status === 403 && !isAgeRestriction403 && resolvedPlan !== 'free')) {
       const recovered = await tryRecoverAiAuthAndEntitlement({
         previousToken: authToken,
         resolvedPlanHint: resolvedPlan,
@@ -3669,8 +3781,18 @@ async function streamAI({
       };
     }
 
-    if (res.status === 403) {
+    if (res.status === 401) {
       const errData = await res.json().catch(() => ({}));
+      return {
+        __ai_error: true,
+        message: errData?.error || 'Please sign in again to continue.',
+        code: errData?.error_code || 'AUTH_REQUIRED',
+        details: errData,
+      };
+    }
+
+    if (res.status === 403) {
+      const errData = (await res.json().catch(() => peekErrData)) || {};
       return {
         __ai_error: true,
         message: errData?.error || 'An upgraded plan is required to access this feature.',
@@ -3684,10 +3806,15 @@ async function streamAI({
       if (errData?.quota && typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('kael-quota-updated', { detail: errData.quota }));
       }
+      const isDailyRateLimit = errData?.error_code === 'RATE_LIMIT_EXCEEDED';
       return {
         __ai_error: true,
-        message: errData?.error || 'You have reached your monthly message limit for Coach Kael.',
-        code: 'KAEL_LIMIT_REACHED',
+        message:
+          errData?.error ||
+          (isDailyRateLimit
+            ? 'Daily AI usage limit reached. Please try again tomorrow.'
+            : 'You have reached your monthly message limit for Coach Kael.'),
+        code: errData?.error_code || 'KAEL_LIMIT_REACHED',
         details: errData,
       };
     }
@@ -3823,7 +3950,7 @@ async function streamAI({
   const fallback = await invokeAI({
     prompt,
     file_urls,
-    model: model || 'gemini-3.1-flash-lite',
+    model: model || 'gemini-3.5-flash-lite',
     response_json_schema,
     schema,
     type,
@@ -3924,7 +4051,7 @@ async function invokeAI({
       type,
       prompt,
       file_urls: normalizedFileUrls,
-      model: model || 'gemini-3.1-flash-lite',
+      model: model || 'gemini-3.5-flash-lite',
       schema: schema || response_json_schema || null,
       response_json_schema: response_json_schema || schema || null,
       plan: resolvedPlan,
@@ -3948,7 +4075,13 @@ async function invokeAI({
         body: requestBody,
       });
 
-      if (res.status === 401 || (res.status === 403 && resolvedPlan !== 'free')) {
+      let peekErrData = null;
+      if (res.status === 403) {
+        peekErrData = await res.clone().json().catch(() => null);
+      }
+      const isAgeRestriction403 = peekErrData?.error_code === 'AGE_RESTRICTED_18_PLUS';
+
+      if (res.status === 401 || (res.status === 403 && !isAgeRestriction403 && resolvedPlan !== 'free')) {
         const recovered = await tryRecoverAiAuthAndEntitlement({
           previousToken: authToken,
           resolvedPlanHint: resolvedPlan,
@@ -3975,9 +4108,27 @@ async function invokeAI({
       clearTimeout(invokeTimer);
     }
 
-    // Authoritative backend tier & quota enforcement
+    // Authoritative backend tier, age-gate & quota enforcement
     if (!res.ok) {
       const errData = await res.json().catch(() => ({}));
+      if (errData?.error_code === 'AGE_RESTRICTED_18_PLUS') {
+        return {
+          __ai_error: true,
+          message:
+            errData?.error ||
+            'AI progress photo analysis is available to athletes aged 18 and older.',
+          code: 'AGE_RESTRICTED_18_PLUS',
+          details: errData,
+        };
+      }
+      if (res.status === 401 || errData?.error_code === 'AUTH_REQUIRED') {
+        return {
+          __ai_error: true,
+          message: errData?.error || 'Please sign in again to continue.',
+          code: 'AUTH_REQUIRED',
+          details: errData,
+        };
+      }
       if (
         errData?.error_code === 'SUBSCRIPTION_REQUIRED' ||
         errData?.error_code === 'FEATURE_REQUIRES_PLAN' ||
@@ -3992,17 +4143,23 @@ async function invokeAI({
       }
       if (
         res.status === 429 ||
-        errData?.error_code === 'KAEL_LIMIT_REACHED'
+        errData?.error_code === 'KAEL_LIMIT_REACHED' ||
+        errData?.error_code === 'RATE_LIMIT_EXCEEDED'
       ) {
         if (errData?.quota && typeof window !== 'undefined') {
           window.dispatchEvent(
             new CustomEvent('kael-quota-updated', { detail: errData.quota })
           );
         }
+        const isDailyRateLimit = errData?.error_code === 'RATE_LIMIT_EXCEEDED';
         return {
           __ai_error: true,
-          message: errData?.error || 'You have reached your monthly message limit for Coach Kael.',
-          code: 'KAEL_LIMIT_REACHED',
+          message:
+            errData?.error ||
+            (isDailyRateLimit
+              ? 'Daily AI usage limit reached. Please try again tomorrow.'
+              : 'You have reached your monthly message limit for Coach Kael.'),
+          code: errData?.error_code || 'KAEL_LIMIT_REACHED',
           details: errData,
         };
       }
@@ -5167,6 +5324,7 @@ export const supabaseApi = {
   storage: {
     uploadFile,
     deleteFile,
+    cleanupOldAvatars,
     purgeUserFiles,
     createSignedUrl,
     createSignedUrls,

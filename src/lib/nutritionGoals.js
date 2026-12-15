@@ -610,9 +610,14 @@ export function calcNutritionGoals(user, options = {}) {
     workload.weeklyHardSets >= 75 || workload.weeklyLowerBodySets >= 26 ? 0.03 : 0;
   const calibratedProteinPerLb = goalProfile.proteinPerLb + proteinBoost;
 
-  let rawCalories = Math.round(estimatedMaintenance * goalProfile.goalMultiplier);
+  const isMinor = age < 18;
+  const effectiveGoalMultiplier = isMinor && goalProfile.key === 'lose'
+    ? Math.max(goalProfile.goalMultiplier, 0.92)
+    : goalProfile.goalMultiplier;
+
+  let rawCalories = Math.round(estimatedMaintenance * effectiveGoalMultiplier);
   if (goalProfile.key === 'lose') {
-    const maxSafeDeficit = goalProfile.goalMultiplier <= 0.82 ? 620 : 520;
+    const maxSafeDeficit = isMinor ? 250 : (goalProfile.goalMultiplier <= 0.82 ? 620 : 520);
     rawCalories = Math.max(rawCalories, Math.round(estimatedMaintenance - maxSafeDeficit));
   } else if (goalProfile.key === 'gain') {
     const minSurplus = Math.round(estimatedMaintenance + 160);
@@ -620,8 +625,11 @@ export function calcNutritionGoals(user, options = {}) {
     rawCalories = Math.min(maxSurplus, Math.max(minSurplus, rawCalories));
   }
 
-  const genderMinCalories = gender === 'female' ? 1250 : 1450;
-  const conservativeMinimum = Math.max(genderMinCalories, Math.round(bmr * 1.20));
+  const genderMinCalories = isMinor
+    ? (gender === 'female' ? 1600 : 1800)
+    : (gender === 'female' ? 1250 : 1450);
+  const bmrMultiplier = isMinor ? 1.35 : 1.20;
+  const conservativeMinimum = Math.max(genderMinCalories, Math.round(bmr * bmrMultiplier));
   const baseTargetCalories = Math.max(rawCalories, conservativeMinimum);
 
   // Use lean reference ceiling only when weight is markedly above healthy athletic BMI (>29.4)
@@ -796,9 +804,14 @@ export function calcNutritionGoals(user, options = {}) {
   const totalFatDelta = Math.min(3, adaptiveFatDelta);
 
   const finalProtein = Math.max(baseMacros.protein + totalProteinDelta, 50);
-  const finalCarbs = Math.max(baseMacros.carbs + totalCarbDelta, isCut ? 55 : 65);
-  const finalFat = Math.max(baseMacros.fat + totalFatDelta, 35);
-  const finalCalories = finalProtein * 4 + finalCarbs * 4 + finalFat * 9;
+  let finalCarbs = Math.max(baseMacros.carbs + totalCarbDelta, isMinor ? 110 : isCut ? 55 : 65);
+  const finalFat = Math.max(baseMacros.fat + totalFatDelta, isMinor ? 45 : 35);
+  let finalCalories = finalProtein * 4 + finalCarbs * 4 + finalFat * 9;
+  if (isMinor && finalCalories < conservativeMinimum) {
+    const shortfall = conservativeMinimum - finalCalories;
+    finalCarbs += Math.ceil(shortfall / 4);
+    finalCalories = finalProtein * 4 + finalCarbs * 4 + finalFat * 9;
+  }
   const totalCalorieDelta = Math.max(0, finalCalories - baseMacros.calories);
 
   return {

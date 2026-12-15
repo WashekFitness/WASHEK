@@ -43,7 +43,7 @@ export default function PublicPageLayout() {
     <PublicLayoutContext.Provider value={true}>
       <div
         ref={scrollRef}
-        className="relative min-h-screen bg-background font-body flex flex-col overflow-x-hidden"
+        className="relative min-h-[100dvh] bg-background font-body flex flex-col overflow-x-hidden"
       >
         {/* Ambient Atmosphere */}
         <div className="fixed -top-28 left-[18%] w-[520px] h-[520px] bg-primary/15 dark:bg-primary/20 rounded-full blur-[140px] pointer-events-none z-0" />
@@ -114,7 +114,7 @@ export default function PublicPageLayout() {
         </header>
 
         {/* Public Page Content + Public Footer */}
-        <main className="relative z-10 flex-1 w-full max-w-4xl mx-auto px-4 sm:px-6 pt-6 pb-8 safe-bottom flex flex-col">
+        <main className="relative z-10 flex-1 w-full max-w-4xl mx-auto px-4 sm:px-6 pt-6 pb-[calc(1rem+env(safe-area-inset-bottom,0px))] sm:pb-4 flex flex-col">
           <div className="flex-1">
             <Outlet />
           </div>

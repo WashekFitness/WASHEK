@@ -6,13 +6,15 @@ function Footer() {
   return (
     <footer
       className="
-        mt-8
+        mt-4
+        sm:mt-6
         border-t
         border-border/80
         dark:border-white/[0.08]
-        pt-6
-        pb-3
-        sm:pb-4
+        pt-4
+        sm:pt-5
+        pb-2
+        sm:pb-2
       "
     >
 
@@ -23,7 +25,8 @@ function Footer() {
           sm:flex-row
           items-center
           justify-between
-          gap-4
+          gap-2
+          sm:gap-4
         "
       >
 
@@ -66,7 +69,7 @@ function Footer() {
             items-center
             justify-center
             gap-1
-            pb-1
+            pb-0
           "
         >
 
@@ -74,13 +77,16 @@ function Footer() {
             to="/about"
             className="
               inline-flex
-              min-h-11
-              min-w-24
+              min-h-9
+              sm:min-h-10
+              min-w-20
+              sm:min-w-24
               items-center
               justify-center
               rounded-lg
-              px-4
-              py-2
+              px-3
+              sm:px-4
+              py-1.5
               text-sm
               font-medium
               text-muted-foreground
@@ -98,12 +104,13 @@ function Footer() {
             to="/contact"
             className="
               inline-flex
-              min-h-11
+              min-h-9
+              sm:min-h-10
               items-center
               justify-center
               rounded-lg
               px-3
-              py-2
+              py-1.5
               text-sm
               font-medium
               text-muted-foreground
@@ -120,12 +127,13 @@ function Footer() {
             to="/terms"
             className="
               inline-flex
-              min-h-11
+              min-h-9
+              sm:min-h-10
               items-center
               justify-center
               rounded-lg
               px-3
-              py-2
+              py-1.5
               text-xs
               font-medium
               text-muted-foreground
@@ -142,12 +150,13 @@ function Footer() {
             to="/privacy"
             className="
               inline-flex
-              min-h-11
+              min-h-9
+              sm:min-h-10
               items-center
               justify-center
               rounded-lg
               px-3
-              py-2
+              py-1.5
               text-xs
               font-medium
               text-muted-foreground

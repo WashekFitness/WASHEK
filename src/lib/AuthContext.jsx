@@ -29,6 +29,7 @@ import {
 import { isLogo } from '@/lib/avatarUtils';
 import { clearAllPhotoData } from '@/lib/photoDb';
 import { queryClientInstance } from '@/lib/query-client';
+import { evaluateSignupDob } from '@/lib/ageValidation';
 import {
   enforceUserSubscriptionState,
   isActiveSubscriptionStatus,
@@ -225,6 +226,9 @@ export const AuthProvider = ({ children }) => {
       'fitness_goals',
       'current_skills',
       'age',
+      'birth_year',
+      'dob',
+      'ai_photo_consent_at',
       'gender',
       'weight_lbs',
       'height_inches',
@@ -1558,6 +1562,29 @@ export const AuthProvider = ({ children }) => {
       [firstName, lastName].filter(Boolean).join(' ').trim() || cleanEmail.split('@')[0] || 'Athlete';
 
     try {
+      const dobCheck = evaluateSignupDob(metadata?.dob);
+      if (dobCheck.status === 'empty') {
+        const dobReqErr = new Error(dobCheck.message);
+        dobReqErr.code = 'auth/dob-required';
+        dobReqErr.reason = 'dob_required';
+        dobReqErr.targetEmail = cleanEmail;
+        throw dobReqErr;
+      }
+      if (dobCheck.status === 'invalid') {
+        const dobInvErr = new Error(dobCheck.message);
+        dobInvErr.code = 'auth/invalid-dob';
+        dobInvErr.reason = 'invalid_dob';
+        dobInvErr.targetEmail = cleanEmail;
+        throw dobInvErr;
+      }
+      if (dobCheck.status === 'underage') {
+        const underageErr = new Error('You must be at least 13 years old to create an account.');
+        underageErr.code = 'auth/underage-coppa';
+        underageErr.reason = 'underage_coppa';
+        underageErr.targetEmail = cleanEmail;
+        throw underageErr;
+      }
+
       // Primary signup via server proxy (creates Supabase account, profile, & session)
       const response = await fetch('/api/auth/signup', {
         method: 'POST',
@@ -1569,6 +1596,9 @@ export const AuthProvider = ({ children }) => {
             firstName,
             lastName,
             fullName,
+            dob: dobCheck.dob,
+            birthYear: dobCheck.birthYear,
+            age: dobCheck.age,
             termsAcceptedAt: metadata?.termsAcceptedAt || null,
             privacyAcceptedAt: metadata?.privacyAcceptedAt || null,
             legalVersion: metadata?.legalVersion || null,
@@ -1633,6 +1663,9 @@ export const AuthProvider = ({ children }) => {
           last_name: lastName || p.last_name || meta.last_name || '',
           full_name: resolvedName,
           role: p.role || meta.role || 'athlete',
+          dob: p.dob ?? meta.dob ?? metadata?.dob ?? null,
+          birth_year: p.birth_year ?? meta.birth_year ?? metadata?.birthYear ?? null,
+          age: p.age ?? meta.age ?? metadata?.age ?? null,
           onboarded: isBrandNewAccount ? false : (p.onboarded ?? true),
           _justSignedUp: isBrandNewAccount,
           subscription_plan: p.subscription_plan || 'free',

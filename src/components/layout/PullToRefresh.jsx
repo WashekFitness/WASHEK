@@ -31,6 +31,8 @@ function isInteractiveTarget(target) {
 export default function PullToRefresh({
   children,
   onRefresh,
+  className = '',
+  disabled = false,
 }) {
   const [pullY, setPullY] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
@@ -43,6 +45,7 @@ export default function PullToRefresh({
   const wrapperRef = useRef(null);
 
   useEffect(() => {
+    if (disabled) return;
     // Locate the nearest scrolling parent container
     let scroller = wrapperRef.current?.parentElement;
 
@@ -196,18 +199,19 @@ export default function PullToRefresh({
       scroller.removeEventListener('touchend', onTouchEnd);
       scroller.removeEventListener('touchcancel', onTouchCancel);
     };
-  }, [onRefresh]);
+  }, [onRefresh, disabled]);
 
   const progress = Math.min(pullY / THRESHOLD, 1);
 
   return (
-    <div ref={wrapperRef} className="relative w-full">
-      <div
-        className="flex items-center justify-center overflow-hidden transition-all duration-200 pointer-events-none select-none z-50"
-        style={{
-          height: refreshing ? 52 : pullY > 0 ? pullY : 0,
-        }}
-      >
+    <div ref={wrapperRef} className={cn('relative w-full', className)}>
+      {!disabled && (
+        <div
+          className="flex items-center justify-center overflow-hidden transition-all duration-200 pointer-events-none select-none z-50"
+          style={{
+            height: refreshing ? 52 : pullY > 0 ? pullY : 0,
+          }}
+        >
         <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-card/90 backdrop-blur-md border border-border shadow-md">
           <RefreshCw
             className={cn(
@@ -223,7 +227,8 @@ export default function PullToRefresh({
             {refreshing ? 'Refreshing…' : progress >= 1 ? 'Release to refresh' : 'Pull to refresh'}
           </span>
         </div>
-      </div>
+        </div>
+      )}
 
       {children}
     </div>

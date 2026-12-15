@@ -124,25 +124,43 @@ const PROGRESS_PHOTO_SCHEMA = {
   additionalProperties: false,
 
   properties: {
-    body_fat_range: {
-      type: 'string',
-    },
-
-    body_fat_numeric: {
-      type: 'number',
-    },
-
     insights: {
       type: 'string',
     },
   },
 
   required: [
-    'body_fat_range',
-    'body_fat_numeric',
     'insights',
   ],
 };
+
+function resolveProgressPhotoUserAge(profile) {
+  if (!profile || typeof profile !== 'object') return null;
+  if (profile.age !== undefined && profile.age !== null && profile.age !== '') {
+    const n = Number(profile.age);
+    if (Number.isFinite(n) && n > 0 && n < 130) return Math.floor(n);
+  }
+  if (profile.birth_year !== undefined && profile.birth_year !== null && profile.birth_year !== '') {
+    const by = Number(profile.birth_year);
+    const curYear = new Date().getFullYear();
+    if (Number.isFinite(by) && by >= 1900 && by <= curYear) {
+      return curYear - Math.floor(by);
+    }
+  }
+  if (profile.dob) {
+    const d = new Date(profile.dob);
+    if (!Number.isNaN(d.getTime())) {
+      const now = new Date();
+      let computed = now.getUTCFullYear() - d.getUTCFullYear();
+      const mDiff = now.getUTCMonth() - d.getUTCMonth();
+      if (mDiff < 0 || (mDiff === 0 && now.getUTCDate() < d.getUTCDate())) {
+        computed -= 1;
+      }
+      return computed;
+    }
+  }
+  return null;
+}
 
 
 /* ==========================================================
@@ -670,8 +688,12 @@ export default function ProgressPhotos() {
       return false;
     }
     retriedSignIdsRef.current.add(photo.id);
+    // Allow re-signing cleanly if the 60s signed URL expires while gallery remains open
+    window.setTimeout(() => {
+      retriedSignIdsRef.current.delete(photo.id);
+    }, 50_000);
     try {
-      const signed = await supabaseApi.storage.resolveMediaUrl(rawTarget, 3600);
+      const signed = await supabaseApi.storage.resolveMediaUrl(rawTarget, 60);
       if (signed && !isBrokenOrExpiredMediaUrl(signed)) {
         clearPhotoFailed(photo.id);
         setCachedPhotoMap((prev) => ({ ...prev, [photo.id]: signed }));
@@ -829,6 +851,24 @@ export default function ProgressPhotos() {
   const [
     photoToDelete,
     setPhotoToDelete,
+  ] =
+    useState(null);
+
+  const [
+    pendingAiConsentPhoto,
+    setPendingAiConsentPhoto,
+  ] =
+    useState(null);
+
+  const [
+    savingAiConsent,
+    setSavingAiConsent,
+  ] =
+    useState(false);
+
+  const [
+    under18AiNoticePhotoId,
+    setUnder18AiNoticePhotoId,
   ] =
     useState(null);
 
@@ -1110,7 +1150,7 @@ export default function ProgressPhotos() {
         const signedMap = {};
         if (uniquePaths.length > 0) {
           const signedResults = await supabaseApi.storage
-            .createSignedUrls(uniquePaths, 3600)
+            .createSignedUrls(uniquePaths, 60)
             .catch(() => []);
           uniquePaths.forEach((rawPath, idx) => {
             if (signedResults?.[idx]) {
@@ -1932,16 +1972,16 @@ export default function ProgressPhotos() {
                   (
                     item
                   ) =>
-                    item.body_fat_estimate
+                    item.ai_insights
                 )
             : null;
 
 
         const previousContext =
           previousPhoto
-            ? `Previous estimate from ${formatPhotoDate(
+            ? `Previous coaching note from ${formatPhotoDate(
                 previousPhoto
-              )}: ${previousPhoto.body_fat_estimate}.`
+              )} is on file for visual consistency comparison.`
             : '';
 
 
@@ -1968,14 +2008,10 @@ IMPORTANT OUTPUT REQUIREMENT:
 Return ONLY this JSON object:
 
 {
-  "body_fat_range": "14-17%",
-  "body_fat_numeric": 15.5,
-  "insights": "Your personalized coaching observations..."
+  "insights": "Your personalized fitness coaching observations on posture, lighting/pose consistency, muscular symmetry, conditioning, and training recommendations..."
 }
 
-body_fat_range must be a range, not an exact percentage.
-body_fat_numeric must be the numeric midpoint of that range.
-insights must contain personalized coaching analysis.
+insights must contain specific, practical, non-medical coaching feedback.
 `;
 
 
@@ -1988,7 +2024,7 @@ insights must contain personalized coaching analysis.
 
         if (!photoUrl && photo?.photo_url && !String(photo.photo_url).startsWith('idb://')) {
           try {
-            photoUrl = await supabaseApi.storage.resolveMediaUrl(photo.photo_url, 3600);
+            photoUrl = await supabaseApi.storage.resolveMediaUrl(photo.photo_url, 60);
           } catch (resErr) {
             console.warn('[ProgressPhotos] Failed to resolve photo URL:', resErr);
           }
@@ -2044,6 +2080,7 @@ insights must contain personalized coaching analysis.
 
         const isPlanDeniedError = (resObj) =>
           Boolean(resObj?.__ai_error) &&
+          resObj.code !== 'AGE_RESTRICTED_18_PLUS' &&
           (resObj.code === 'SUBSCRIPTION_REQUIRED' ||
             resObj.code === 'FEATURE_REQUIRES_PLAN' ||
             /requires the (performance|elite) plan/i.test(String(resObj.message || '')));
@@ -2101,7 +2138,9 @@ insights must contain personalized coaching analysis.
         }
 
         if (rawResult?.__ai_error) {
-          throw new Error(rawResult.message || 'Body composition analysis failed.');
+          const aiErr = new Error(rawResult.message || 'Progress photo analysis failed.');
+          aiErr.code = rawResult.code;
+          throw aiErr;
         }
 
         let parsed = rawResult;
@@ -2130,59 +2169,13 @@ insights must contain personalized coaching analysis.
           throw new Error(parsed.error || parsed.message);
         }
 
-        let bodyFatRange =
-          String(
-            parsed?.body_fat_range ||
-              ''
-          ).trim();
-
-        let bodyFatNumeric =
-          Number(
-            parsed?.body_fat_numeric
-          );
-
-        // Smart extraction if format was string or numeric had subtle variations
-        if (!Number.isFinite(bodyFatNumeric) && bodyFatRange) {
-          const match = bodyFatRange.match(/(\d+(?:\.\d+)?)[^\d]+(\d+(?:\.\d+)?)/);
-          if (match) {
-            bodyFatNumeric = Number(((parseFloat(match[1]) + parseFloat(match[2])) / 2).toFixed(1));
-          } else {
-            const single = bodyFatRange.match(/(\d+(?:\.\d+)?)/);
-            if (single) {
-              bodyFatNumeric = Number(parseFloat(single[1]).toFixed(1));
-            }
-          }
-        }
-
-        if (!bodyFatRange && Number.isFinite(bodyFatNumeric)) {
-          bodyFatRange = `${(bodyFatNumeric - 1.5).toFixed(1)}-${(bodyFatNumeric + 1.5).toFixed(1)}%`;
-        }
-
         const insights =
           String(
             parsed?.insights ||
               parsed?.coaching_insights ||
               parsed?.summary ||
-              ''
+              (typeof parsed === 'string' ? parsed : '')
           ).trim();
-
-        if (
-          !bodyFatRange
-        ) {
-          throw new Error(
-            'The AI did not return a body-fat range.'
-          );
-        }
-
-        if (
-          !Number.isFinite(
-            bodyFatNumeric
-          )
-        ) {
-          throw new Error(
-            'The AI did not return a valid body-fat estimate.'
-          );
-        }
 
         if (
           !insights
@@ -2199,12 +2192,6 @@ insights must contain personalized coaching analysis.
               photo.id,
 
             data: {
-              body_fat_estimate:
-                bodyFatRange,
-
-              body_fat_numeric:
-                bodyFatNumeric,
-
               ai_insights:
                 insights,
             },
@@ -2235,6 +2222,21 @@ insights must contain personalized coaching analysis.
           error
         );
 
+        if (
+          error?.code === 'AGE_RESTRICTED_18_PLUS' ||
+          /18 and older|age[_\s-]*restricted|under 18|under-18/i.test(String(error?.message || ''))
+        ) {
+          setUnder18AiNoticePhotoId(photo.id);
+          setAnalysisError((previous) => ({
+            ...previous,
+            [photo.id]: '',
+          }));
+          toast.info(
+            'AI Progress Photo Analysis is restricted to users 18 and older. Manual progress photo storage and workout/macro tracking remain available.'
+          );
+          return;
+        }
+
         setAnalysisError(
           (
             previous
@@ -2257,6 +2259,53 @@ insights must contain personalized coaching analysis.
         );
       }
     };
+
+  const handleRequestAnalyze = (photo) => {
+    if (!photo || analyzing) return;
+    const resolvedAge = resolveProgressPhotoUserAge(effectiveUser);
+    if (resolvedAge !== null && resolvedAge < 18) {
+      setUnder18AiNoticePhotoId(photo.id);
+      toast.info('AI Progress Photo Analysis is restricted to users 18 and older. Manual progress photo storage and workout/macro tracking remain available.');
+      return;
+    }
+
+    const consentKey = `washek_ai_photo_consent_${userKey}`;
+    const hasLocalConsent = (() => {
+      try {
+        return Boolean(localStorage.getItem(consentKey));
+      } catch {
+        return false;
+      }
+    })();
+
+    if (!effectiveUser?.ai_photo_consent_at && !hasLocalConsent) {
+      setPendingAiConsentPhoto(photo);
+      return;
+    }
+
+    handleAnalyze(photo);
+  };
+
+  const handleConfirmAiPhotoConsent = async () => {
+    if (!pendingAiConsentPhoto || savingAiConsent) return;
+    const targetPhoto = pendingAiConsentPhoto;
+    const consentTimestamp = new Date().toISOString();
+    const consentKey = `washek_ai_photo_consent_${userKey}`;
+    setSavingAiConsent(true);
+    try {
+      try {
+        localStorage.setItem(consentKey, consentTimestamp);
+      } catch {
+        // ignore storage write failure
+      }
+      setUser((prev) => (prev ? { ...prev, ai_photo_consent_at: consentTimestamp } : prev));
+      await supabaseApi.auth.updateMe({ ai_photo_consent_at: consentTimestamp }).catch(() => {});
+      setPendingAiConsentPhoto(null);
+      handleAnalyze(targetPhoto);
+    } finally {
+      setSavingAiConsent(false);
+    }
+  };
 
 
   /* ==========================================================
@@ -2577,7 +2626,7 @@ insights must contain personalized coaching analysis.
   return (
     <div className="
       px-5
-      safe-bottom
+      pb-4
     ">
 
       {/* =====================================================
@@ -3054,6 +3103,61 @@ insights must contain personalized coaching analysis.
                     <Trash2 className="w-3.5 h-3.5" />
                     <span>Delete Photo</span>
                   </>
+                )}
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {pendingAiConsentPhoto && (
+        <div
+          className="fixed inset-0 z-[1100] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in-50"
+          onClick={() => !savingAiConsent && setPendingAiConsentPhoto(null)}
+        >
+          <div
+            className="w-full max-w-sm bg-card border border-border rounded-2xl shadow-2xl p-5 text-card-foreground animate-in zoom-in-95"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center gap-3 mb-3">
+              <div className="w-10 h-10 rounded-full bg-primary/15 text-primary flex items-center justify-center shrink-0">
+                <Sparkles className="w-5 h-5" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <h3 className="font-heading font-bold text-base leading-tight">
+                  AI Progress Photo Consent
+                </h3>
+              </div>
+            </div>
+
+            <p className="text-xs text-muted-foreground leading-relaxed mb-5">
+              Your selected photo will be securely processed via Google&apos;s Gemini API to generate general fitness feedback and is not used to train AI models. Do you agree?
+            </p>
+
+            <div className="flex items-center justify-end gap-2.5">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setPendingAiConsentPhoto(null)}
+                disabled={savingAiConsent}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                onClick={handleConfirmAiPhotoConsent}
+                disabled={savingAiConsent}
+                className="gap-1.5"
+              >
+                {savingAiConsent ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>Starting…</span>
+                  </>
+                ) : (
+                  <span>I Agree &amp; Analyze</span>
                 )}
               </Button>
             </div>
@@ -4506,7 +4610,7 @@ insights must contain personalized coaching analysis.
                                   const resolved =
                                     await supabaseApi.storage.resolveMediaUrl(
                                       photo.photo_url,
-                                      3600
+                                      60
                                     );
                                   if (resolved) url = resolved;
                                 } catch {
@@ -4858,6 +4962,15 @@ insights must contain personalized coaching analysis.
                                 )}
 
 
+                                {under18AiNoticePhotoId === photo.id && (
+                                  <div className="flex items-start gap-2 p-3 rounded-xl border border-amber-500/30 bg-amber-500/10">
+                                    <Lock className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+                                    <p className="text-xs text-muted-foreground leading-relaxed">
+                                      AI Progress Photo Analysis is restricted to users 18 and older. Your manual progress photo storage and workout/macro tracking remain available.
+                                    </p>
+                                  </div>
+                                )}
+
                                 <Button
                                   type="button"
                                   variant="outline"
@@ -4871,7 +4984,7 @@ insights must contain personalized coaching analysis.
                                     photo.id
                                   }
                                   onClick={() =>
-                                    handleAnalyze(
+                                    handleRequestAnalyze(
                                       photo
                                     )
                                   }

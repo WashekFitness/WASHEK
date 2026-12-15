@@ -224,7 +224,7 @@ export async function hydrateUserAccountData(user, { force = false, triggerFlush
         let signedByRaw = {};
         if (pathsToSign.length > 0) {
           const signedList = await supabaseApi.storage
-            .createSignedUrls(pathsToSign, 3600)
+            .createSignedUrls(pathsToSign, 60)
             .catch(() => []);
           pathsToSign.forEach((rawPath, idx) => {
             if (signedList?.[idx]) {

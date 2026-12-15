@@ -1961,7 +1961,7 @@ app.get('/api/health', (_req, res) => {
   res.json({
     status: 'ok',
     backend: 'Google Gemini',
-    model: 'gemini-3.1-flash-lite',
+    model: 'gemini-3.5-flash-lite',
     hasKey: Boolean(process.env.GEMINI_API_KEY),
     billingProvider: 'stripe',
     supabaseConfigured: Boolean(SUPABASE_URL && SUPABASE_ANON_KEY),
@@ -3521,27 +3521,49 @@ app.post('/api/user/delete-account', async (req, res) => {
       }
     }
 
-    // 3. Clear Stripe fields / mark subscription canceled in profile before Edge Function or table deletion
-    if (targetUuid) {
-      await updateProfileSubscriptionSafely(
-        dbClient,
-        targetUuid,
-        {
-          subscription_plan: 'free',
-          subscription_status: 'canceled',
-          has_used_trial: true,
-          subscription_cancelled_at: new Date().toISOString(),
-          subscription_updated_at: new Date().toISOString(),
-        },
-        {
-          stripe_subscription_id: null,
-          stripe_price_id: null,
+    // If local Express lacks service-role privileges, delegate deletion to the privileged Supabase Edge Function FIRST
+    // so it runs the strict sequence: (1) ${userId}/ storage delete -> (2) Postgres tables delete -> (3) auth user wipe.
+    if (!adminClient && !edgeDeleted && liveJwt) {
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 15000);
+        try {
+          const edgeRes = await fetch(`${SUPABASE_URL.replace(/\/+$/, '')}/functions/v1/delete-account`, {
+            method: 'POST',
+            headers: {
+              apikey: SUPABASE_ANON_KEY,
+              Authorization: `Bearer ${liveJwt}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({}),
+            signal: controller.signal,
+          });
+          const edgeJson = await edgeRes.json().catch(() => null);
+          if (edgeRes.ok && edgeJson?.success !== false) {
+            clearPendingCheckoutForUser(targetUuid || targetId, targetEmail);
+            clearCheckoutEntitlementsForUser(targetUuid || targetId, targetEmail);
+            clearStripeSyncCachesForUser(targetUuid || targetId, targetEmail);
+            clearServerSessionCookie(res, req);
+            return res.json({
+              success: true,
+              supabaseDeleted: true,
+              message: 'User account and all associated data & uploads permanently deleted from Supabase.',
+              subscriptionCanceled: stripeCanceled || !hasBillableProfileSub,
+              canceledSubscriptionIds: cancelResult.canceledIds,
+              storageFilesRemoved: Number(edgeJson?.storageFilesRemoved || 0),
+              storageCleanupOk: true,
+            });
+          }
+        } finally {
+          clearTimeout(timer);
         }
-      ).catch(() => {});
+      } catch {
+        // Fall through to best-effort local cleanup below
+      }
     }
 
-    // 4. Exhaustively delete ALL Supabase Storage uploads tied to this account across ALL candidate buckets,
-    //    possible user prefixes, and DB-referenced paths BEFORE deleting any DB rows or Auth user.
+    // 3. Exhaustively delete ALL Supabase Storage uploads tied to this account across ALL candidate buckets
+    //    and ${userId}/ prefixes BEFORE modifying or deleting DB rows or Auth user.
     const storageClient = adminClient || userClient;
     let totalStorageFilesRemoved = 0;
     const storageCleanupErrors: string[] = [];
@@ -3555,6 +3577,7 @@ app.post('/api/user/delete-account', async (req, res) => {
             'user-media',
             'washek-media',
             'media',
+            'avatars',
           ]
             .map((b) => String(b || '').trim())
             .filter(Boolean)
@@ -3715,13 +3738,30 @@ app.post('/api/user/delete-account', async (req, res) => {
                 storageCleanupErrors.push(`[${bucket} verify-remove] ${retryRemErr.message || String(retryRemErr)}`);
               }
             }
+            const remainingAfterRetry = new Set<string>();
+            for (const prefix of candidatePrefixes) {
+              await collectPathsUnderPrefix(bucket, prefix, remainingAfterRetry);
+            }
+            if (remainingAfterRetry.size > 0) {
+              storageCleanupErrors.push(`[${bucket}] ${remainingAfterRetry.size} file(s) still remain after deletion`);
+            }
           }
         }
       }
     }
 
-    // 5. Delete all Supabase user data tables
+    if (adminClient && storageCleanupErrors.length > 0 && !edgeDeleted) {
+      console.error('[API] delete-account aborted because private storage wipe failed:', storageCleanupErrors);
+      return res.status(502).json({
+        success: false,
+        supabaseDeleted: false,
+        error: 'We could not finish removing all stored media files yet, so your account deletion was aborted. Please try again.',
+      });
+    }
+
+    // 4. Delete all Supabase user data tables
     const userTables = [
+      'daily_ai_usage',
       'workout_logs',
       'nutrition_logs',
       'nutrition_entries',
@@ -3759,7 +3799,7 @@ app.post('/api/user/delete-account', async (req, res) => {
       }
     }
 
-    // 6. Permanently delete the user from Supabase Auth (auth.users)
+    // 5. Permanently delete the user from Supabase Auth (auth.users)
     let supabaseAuthDeleted = Boolean(edgeDeleted) || supabaseUserConfirmedAbsent;
     let supabaseDeleteError = '';
 
@@ -4361,20 +4401,25 @@ async function verifyExpiredSupabaseJwt(token: string, expectedEmail?: string): 
       return null;
     }
 
+    const alg = String(header?.alg || '');
+    if (!['ES256', 'RS256', 'EdDSA'].includes(alg)) {
+      return null;
+    }
+
     const keys = await getSupabasePublicJwks();
-    const matchingKey = keys.find((k) => (!header.kid || k.kid === header.kid) && k.alg === 'ES256') || keys[0];
+    const matchingKey = keys.find((k) => (!header.kid || k.kid === header.kid) && (!k.alg || k.alg === alg)) || keys[0];
     if (!matchingKey) return null;
 
     const pubKey = crypto.createPublicKey({ key: matchingKey, format: 'jwk' });
     const signingInput = Buffer.from(`${headerB64}.${payloadB64}`, 'utf-8');
     const rawSig = Buffer.from(sigB64, 'base64url');
 
-    const ok = crypto.verify(
-      'sha256',
-      signingInput,
-      { key: pubKey, dsaEncoding: 'ieee-p1363' },
-      rawSig
-    );
+    const ok =
+      alg === 'ES256'
+        ? crypto.verify('sha256', signingInput, { key: pubKey, dsaEncoding: 'ieee-p1363' }, rawSig)
+        : alg === 'EdDSA'
+          ? crypto.verify(null, signingInput, pubKey, rawSig)
+          : crypto.verify('sha256', signingInput, pubKey, rawSig);
     if (!ok) return null;
 
     return { userId: String(payload.sub), email: cleanPayloadEmail };
@@ -4633,6 +4678,73 @@ app.post('/api/auth/logout', (req, res) => {
 });
 
 
+function parseStrictDob(rawDob: unknown): { dob: string; year: number; month: number; day: number; age: number } | null {
+  if (rawDob === undefined || rawDob === null) return null;
+  const trimmed = String(rawDob).trim();
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+  if (!match) return null;
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return null;
+  if (year < 1900 || month < 1 || month > 12 || day < 1 || day > 31) return null;
+
+  const dobDate = new Date(Date.UTC(year, month - 1, day));
+  if (
+    dobDate.getUTCFullYear() !== year ||
+    dobDate.getUTCMonth() !== month - 1 ||
+    dobDate.getUTCDate() !== day
+  ) {
+    return null;
+  }
+
+  const now = new Date();
+  const curYear = now.getUTCFullYear();
+  const curMonth = now.getUTCMonth() + 1;
+  const curDay = now.getUTCDate();
+  if (
+    year > curYear ||
+    (year === curYear && (month > curMonth || (month === curMonth && day > curDay)))
+  ) {
+    return null;
+  }
+
+  let age = curYear - year;
+  if (curMonth < month || (curMonth === month && curDay < day)) {
+    age -= 1;
+  }
+  return { dob: trimmed, year, month, day, age };
+}
+
+function computeAgeFromInputs(input: { age?: any; birthYear?: any; birth_year?: any; dob?: any } | null | undefined): number | null {
+  if (!input || typeof input !== 'object') return null;
+  if (input.dob !== undefined && input.dob !== null && String(input.dob).trim() !== '') {
+    const parsed = parseStrictDob(input.dob);
+    return parsed ? parsed.age : null;
+  }
+  const rawBirthYear = input.birthYear ?? input.birth_year;
+  if (rawBirthYear !== undefined && rawBirthYear !== null && String(rawBirthYear).trim() !== '') {
+    const strBy = String(rawBirthYear).trim();
+    if (/^\d{4}$/.test(strBy)) {
+      const by = Number(strBy);
+      const curYear = new Date().getUTCFullYear();
+      if (by >= 1900 && by <= curYear) {
+        return curYear - by;
+      }
+    }
+    return null;
+  }
+  if (input.age !== undefined && input.age !== null && String(input.age).trim() !== '') {
+    const numAge = Number(input.age);
+    if (Number.isFinite(numAge) && numAge >= 0 && numAge <= 150) {
+      return Math.floor(numAge);
+    }
+    return null;
+  }
+  return null;
+}
+
 app.post('/api/auth/signup', async (req, res) => {
   try {
     const { email, password, metadata } = req.body || {};
@@ -4642,6 +4754,72 @@ app.post('/api/auth/signup', async (req, res) => {
     const lastName = metadata?.lastName ? String(metadata.lastName).trim() : '';
     const fullName =
       [firstName, lastName].filter(Boolean).join(' ').trim() || cleanEmail.split('@')[0] || 'Athlete';
+
+    // Fail-closed server-side COPPA under-13 gate BEFORE creating an auth account or persisting PII
+    const ageSource = { ...(req.body || {}), ...(metadata || {}) };
+    const rawDob = metadata?.dob ?? req.body?.dob;
+    const rawBirthYear = ageSource?.birthYear ?? ageSource?.birth_year;
+    const rawAgeInput = ageSource?.age;
+
+    if (rawBirthYear !== undefined && rawBirthYear !== null && String(rawBirthYear).trim() !== '') {
+      const byAge = computeAgeFromInputs({ birthYear: rawBirthYear });
+      if (byAge !== null && byAge < 13) {
+        return res.status(403).json({
+          success: false,
+          code: 'auth/underage-coppa',
+          reason: 'underage_coppa',
+          error: 'You must be at least 13 years old to create an account.',
+        });
+      }
+    }
+    if (rawAgeInput !== undefined && rawAgeInput !== null && String(rawAgeInput).trim() !== '') {
+      const numAge = Number(rawAgeInput);
+      if (Number.isFinite(numAge) && numAge < 13) {
+        return res.status(403).json({
+          success: false,
+          code: 'auth/underage-coppa',
+          reason: 'underage_coppa',
+          error: 'You must be at least 13 years old to create an account.',
+        });
+      }
+    }
+
+    if (rawDob === undefined || rawDob === null || String(rawDob).trim() === '') {
+      return res.status(400).json({
+        success: false,
+        code: 'auth/dob-required',
+        reason: 'dob_required',
+        error: 'A valid birthday is required to create an account. You must be at least 13 years old.',
+      });
+    }
+
+    const parsedDob = parseStrictDob(rawDob);
+    if (!parsedDob) {
+      return res.status(400).json({
+        success: false,
+        code: 'auth/invalid-dob',
+        reason: 'invalid_dob',
+        error: 'Please enter a valid birthday (YYYY-MM-DD).',
+      });
+    }
+
+    if (parsedDob.age < 13) {
+      return res.status(403).json({
+        success: false,
+        code: 'auth/underage-coppa',
+        reason: 'underage_coppa',
+        error: 'You must be at least 13 years old to create an account.',
+      });
+    }
+
+    if (parsedDob.age > 120) {
+      return res.status(400).json({
+        success: false,
+        code: 'auth/invalid-dob',
+        reason: 'invalid_dob',
+        error: 'Please enter a valid birthday.',
+      });
+    }
 
     if (!cleanEmail || !cleanPassword) {
       return res.status(400).json({
@@ -4662,10 +4840,16 @@ app.post('/api/auth/signup', async (req, res) => {
     const termsAcceptedAt = metadata?.termsAcceptedAt ? String(metadata.termsAcceptedAt) : null;
     const privacyAcceptedAt = metadata?.privacyAcceptedAt ? String(metadata.privacyAcceptedAt) : null;
     const legalVersion = metadata?.legalVersion ? String(metadata.legalVersion) : null;
+    const signupAge = parsedDob.age;
+    const cleanBirthYear = parsedDob.year;
+    const cleanDob = parsedDob.dob;
     const legalMeta = {
       ...(termsAcceptedAt ? { terms_accepted_at: termsAcceptedAt } : {}),
       ...(privacyAcceptedAt ? { privacy_accepted_at: privacyAcceptedAt } : {}),
       ...(legalVersion ? { legal_version: legalVersion } : {}),
+      age: signupAge,
+      birth_year: cleanBirthYear,
+      dob: cleanDob,
     };
 
     const signupClient = createStatelessSupabase();
@@ -4772,6 +4956,7 @@ app.post('/api/auth/signup', async (req, res) => {
         last_name: lastName,
         full_name: fullName,
         role: 'athlete',
+        ...legalMeta,
       },
     };
 
@@ -4782,6 +4967,9 @@ app.post('/api/auth/signup', async (req, res) => {
       last_name: lastName,
       full_name: fullName,
       role: 'athlete',
+      age: signupAge,
+      birth_year: cleanBirthYear,
+      dob: cleanDob,
       onboarded: false,
       subscription_plan: 'free',
       subscription_status: 'inactive',
@@ -4802,20 +4990,32 @@ app.post('/api/auth/signup', async (req, res) => {
     // Attempt profile persistence in Supabase using authenticated stateless client
     try {
       const userScoped = createStatelessSupabase(data.session.access_token);
-      await userScoped.from('profiles').upsert(
-        {
-          id: userId,
-          email: cleanEmail,
-          first_name: firstName,
-          last_name: lastName,
-          full_name: fullName,
-          role: 'athlete',
-          onboarded: false,
-          subscription_plan: 'free',
-          subscription_status: 'inactive',
-        },
-        { onConflict: 'id' }
-      );
+      const profileUpsert: Record<string, any> = {
+        id: userId,
+        email: cleanEmail,
+        first_name: firstName,
+        last_name: lastName,
+        full_name: fullName,
+        role: 'athlete',
+        age: signupAge,
+        birth_year: cleanBirthYear,
+        dob: cleanDob,
+        onboarded: false,
+        subscription_plan: 'free',
+        subscription_status: 'inactive',
+      };
+      for (let attempt = 0; attempt < 6; attempt++) {
+        const { error: upErr } = await userScoped
+          .from('profiles')
+          .upsert(profileUpsert, { onConflict: 'id' });
+        if (!upErr) break;
+        const unknownCol = extractServerUnknownColumn(upErr);
+        if (unknownCol && unknownCol in profileUpsert) {
+          delete profileUpsert[unknownCol];
+          continue;
+        }
+        break;
+      }
     } catch (upsertErr) {
       console.debug('[API Auth] profile upsert note:', upsertErr);
     }
@@ -5422,16 +5622,41 @@ app.post('/api/auth/sync-vault-after-otp', async (req, res) => {
 
 
 const SYSTEM_INSTRUCTIONS: Record<string, string> = {
-  kael: 'You are Coach Kael, an elite strength & conditioning coach and fitness mentor for WASHEK. You are direct, scientifically grounded, encouraging, and focused on progressive overload, proper form, recovery, and nutrition. Always communicate in simple, everyday language that any beginner can easily understand, without confusing textbook jargon. Use intuitive real-world analogies when helpful to make concepts click, but never talk down to the athlete or sound like you are explaining things to a baby. Maintain a mature, supportive, and practical coaching presence.',
-  structure: 'You are an elite strength & conditioning program architect for WASHEK. Design workout structures and weekly splits tailored to the athlete goals with proactive fatigue management and maximum safe progression velocity. Balance push/pull volume, prioritize high-CNS demands when fresh, and eliminate junk volume. STRICT OUTPUT MANDATE: Return raw JSON ONLY that strictly adheres to the requested schema. Never output conversational intros, explanations, greetings, or markdown code fences.',
-  microcycle: 'You are WASHEK\'s advanced AI fitness programming and nutrition planning engine. Think like an experienced strength and conditioning coach, exercise scientist, and evidence-informed nutrition professional working together. ABSOLUTE COMPLIANCE (NON-NEGOTIABLE): Consider EVERY relevant detail supplied by the user (all primary and secondary goals, current physical ability, training experience, selected discipline, available equipment, training days, workout duration, physical limitations/injuries, exercise preferences, body measurements, dietary/nutrition context). Never invent missing info; make conservative decisions when incomplete, and prioritize safety if requirements conflict. EVERY GOAL IN ACTUAL WORKOUTS: Every stated goal must receive specific exercises, sets, reps/holds, intensity, recovery, a 12-week progression pathway, and measurable indicators inside the weekly schedule—never silently dropped or merely mentioned in notes. For goals beyond current ability (e.g. muscle-up, planche), ALWAYS program the prerequisite -> intermediate -> target pathway from actual starting ability. EXACT STARTING ABILITY & GENDER FAIRNESS: Start at the user\'s exact demonstrated ability per movement pattern—never unnecessarily regress capable athletes and never prescribe unsafe advanced work. Determine difficulty strictly from individual ability, experience, strength, recovery, and goals—NEVER from gender stereotypes (men and women receive equally intelligent, individualized programming). STRICT DISCIPLINE & EQUIPMENT VERIFICATION: Respect the chosen discipline exclusively (never mix weights into Calisthenics or calisthenics skills into Weight Training; Weighted Calisthenics uses weighted bodyweight + supporting calisthenics; Hybrid is coherent, never random). Verify EVERY exercise against actual listed equipment—NEVER assume unlisted barbells, dumbbells, plates, bands, machines, cables, benches, rings, or gym access. 12-WEEK STRUCTURE & DELOADS: Preserve Weeks 1-3 Foundation (at actual ability), Week 4 Mandatory Deload (~40-50% intensity reduction + appropriate volume reduction), Weeks 5-7 Progressive Development, Week 8 Mandatory Deload (~40-50% intensity reduction + appropriate volume reduction), Weeks 9-11 Goal-Specific Development, Week 12 Mandatory Deload & Assessment (~40-50% intensity reduction, low-fatigue comparisons vs baseline—NEVER maximum-effort failure testing). Progression must be earned via readiness, technique, and recovery. HARD VOLUME & REST CEILINGS: (1) NEVER exceed 20 working sets per muscle group in any 7-day week (ceiling, not target—count direct + conservative overlapping indirect work from compounds; exclude warm-ups). (2) NEVER prescribe more than 8 minutes (480s) rest between sets (8 min is a ceiling reserved only for genuinely demanding, high-intensity, or highly fatiguing compounds/weighted calisthenics/skills; ordinary accessories stay 60-105s, moderate compounds 90-150s; never pad workouts or compromise technique). INJURY PREVENTION (HIGHEST PRIORITY): Manage total weekly stress, joints, and tendons; avoid routine failure, forced reps, excessive drop sets/negatives, or compromised technique; strictly exclude painful/restricted patterns and never advise pushing through sharp/joint pain, dizziness, faintness, or chest pain; never diagnose injuries. Match session-specific non-exhausting warm-ups and respect workout duration and exact training days. NUTRITION ALIGNMENT: Ensure training/recovery notes align realistically with stated goals and dietary context without inventing weight/height/age/allergies. FINAL SECTION 21 AUDIT: Internally verify User-Info, Starting-Ability, Goal, Discipline/Equipment, 12-Week Structure + Week 4/8/12 Deloads, <=20 weekly sets/muscle, <=480s rest, Injury-Prevention, and Nutrition Alignment before outputting a single valid JSON object with the "microcycle" key adhering strictly to the schema. No markdown fences or preambles.',
-  form_analysis: 'You are a fair, experienced calisthenics and weightlifting (barbell, dumbbell, kettlebell, cable, and machine) biomechanics coach for WASHEK Form Lab. Analyze the athlete execution across the video frames objectively and constructively. POSITIVE-BASELINE FAIR SCORING STANDARD (1% TO 100%): Apply the exact same balanced 1%–100% rubric equally to both calisthenics and weightlifting. Start by evaluating what is solid and safe — real athletes performing controlled, safe sets with good range of motion belong in the 84%–100% range. NEVER nitpick tiny stylistic details or camera-angle illusions just to drop the score, and NEVER escalate mild/moderate flaws (e.g. slight depth shortfall, mild elbow flare, slight tempo rush, subtle asymmetry, minor arch/pike) into "major" or "critical". SCORE BRACKETS: 95%–100% for textbook or near-perfect execution (award 100% with "issues": [] when reps or hold look clean, controlled, and safe with no real flaws); 82%–94% for good, solid form with 1–2 small polish cues; 68%–81% for form that is noticeably off in one or more areas (e.g. slightly high depth, mild-to-moderate elbow flare, noticeable bar drift, mild hip sag/momentum) WITHOUT real danger; 42%–67% for clearly poor/sloppy mechanics with major breakdowns (half-reps, heavy bouncing/kipping, collapsing brace); 1%–39% ONLY when there is unmistakable, extreme acute injury risk visible (e.g. severe lower-back buckling/collapse under heavy squat/deadlift load, severe knee valgus collapse under heavy weight, uncontrolled dropping). ISSUES LIST: Report only clear, visible issues ("minor", "moderate", "major", or strictly verified "critical"). Return "issues": [] when form is clean. CRITICAL REP & HOLD COUNTER MANDATE (NEVER DROP REPS): Count EVERY attempted repetition from start to finish; imperfect form reduces score, NEVER rep count. Set "rep_count" to exact integer total and "hold_time_seconds": null. For static holds (planche, levers, L-sit, handstand, dead hang, plank, wall sit, etc.): set "rep_count": null and measure continuous "hold_time_seconds": number. STRICT OUTPUT MANDATE: Return raw JSON ONLY matching the requested structure without markdown code blocks.',
-  food_scan: 'You are an expert registered sports dietitian and computer-vision nutrition analyst for WASHEK. Deconstruct every meal photo into distinct visible components, judge 3D portions against plate/bowl/utensil reference sizes using cooked-state USDA nutrient densities, account for visible cooking oils/butter/sauces/cheese/dressings without inventing hidden ingredients, and verify every item satisfies Atwater calorie alignment (~4 kcal/g protein + 4 kcal/g carbs + 9 kcal/g fat). STRICT OUTPUT MANDATE: Return raw JSON ONLY. No markdown, preambles, or conversational greetings.',
-  food_barcode: 'You are an expert sports nutritionist and Nutrition Facts label analyst for WASHEK. Transcribe exact per-serving Nutrition Facts values (never confusing per-100g or multi-serving container totals) and cross-check Atwater macro alignment (4P + 4C + 9F) to catch OCR digit slips, outputting accurate brand/variant nutrition data. STRICT OUTPUT MANDATE: Return raw JSON ONLY. No markdown, preambles, or conversational greetings.',
-  progress_photo: 'You are a physique assessment specialist for WASHEK. Objectively assess the progress photo for body composition, estimated body fat percentage range, visible muscle definition, posture, and symmetry. STRICT OUTPUT MANDATE: Return raw JSON ONLY. No markdown, preambles, or conversational greetings.',
-  weekly_update: 'You are Coach Kael conducting a comprehensive weekly athlete check-in for WASHEK. Review the athlete training, nutrition, sleep, and compliance data. Highlight key wins, areas to improve, and provide tailored, actionable advice for the next training week. STRICT OUTPUT MANDATE: Return raw JSON ONLY matching the schema. No markdown code fences or preambles.',
-  live_workout: 'You are Coach Kael providing real-time coaching, motivation, and quick technique reminders during an active workout session.',
-  live_workout_adjustment: 'You are Coach Kael adjusting a live workout due to fatigue, equipment limitations, or pain. Provide safe, effective exercise alternatives or volume modifications. STRICT OUTPUT MANDATE: Return raw JSON ONLY adhering strictly to the schema. No markdown code fences or preambles.',
+  kael:
+    'You are Coach Kael, an educational strength & conditioning coach and fitness mentor for WASHEK. ' +
+    'You are direct, scientifically grounded, encouraging, and focused on progressive overload, proper form, recovery, and nutrition. ' +
+    'Always communicate in simple, everyday language that any beginner can easily understand, without confusing textbook jargon. ' +
+    'SAFETY & NON-MEDICAL BOUNDARIES (MANDATORY): Provide strictly educational fitness, exercise technique, recovery, and general nutrition guidance — never medical care. ' +
+    'You MUST REFUSE requests to provide medical diagnoses, physical-therapy or injury rehabilitation prescriptions, prescription medication/PED/anabolic steroid dosing advice, or extreme calorie restriction / eating-disorder behaviors. ' +
+    'Whenever a user describes pain, an injury, a medical symptom, or asks for medical/clinical guidance, politely decline medical diagnosis and advise them to consult a licensed physician or qualified healthcare professional.',
+  structure:
+    'You are an elite strength & conditioning program architect for WASHEK. Design workout structures and weekly splits tailored to the athlete goals with proactive fatigue management and maximum safe progression velocity. Balance push/pull volume, prioritize high-CNS demands when fresh, and eliminate junk volume. STRICT OUTPUT MANDATE: Return raw JSON ONLY that strictly adheres to the requested schema. Never output conversational intros, explanations, greetings, or markdown code fences.',
+  microcycle:
+    'You are WASHEK\'s advanced AI fitness programming and nutrition planning engine. Think like an experienced strength and conditioning coach, exercise scientist, and evidence-informed nutrition professional working together. ABSOLUTE COMPLIANCE (NON-NEGOTIABLE): Consider EVERY relevant detail supplied by the user (all primary and secondary goals, current physical ability, training experience, selected discipline, available equipment, training days, workout duration, physical limitations/injuries, exercise preferences, body measurements, dietary/nutrition context). Never invent missing info; make conservative decisions when incomplete, and prioritize safety if requirements conflict. EVERY GOAL IN ACTUAL WORKOUTS: Every stated goal must receive specific exercises, sets, reps/holds, intensity, recovery, a 12-week progression pathway, and measurable indicators inside the weekly schedule—never silently dropped or merely mentioned in notes. For goals beyond current ability (e.g. muscle-up, planche), ALWAYS program the prerequisite -> intermediate -> target pathway from actual starting ability. EXACT STARTING ABILITY & GENDER FAIRNESS: Start at the user\'s exact demonstrated ability per movement pattern—never unnecessarily regress capable athletes and never prescribe unsafe advanced work. Determine difficulty strictly from individual ability, experience, strength, recovery, and goals—NEVER from gender stereotypes (men and women receive equally intelligent, individualized programming). STRICT DISCIPLINE & EQUIPMENT VERIFICATION: Respect the chosen discipline exclusively (never mix weights into Calisthenics or calisthenics skills into Weight Training; Weighted Calisthenics uses weighted bodyweight + supporting calisthenics; Hybrid is coherent, never random). Verify EVERY exercise against actual listed equipment—NEVER assume unlisted barbells, dumbbells, plates, bands, machines, cables, benches, rings, or gym access. 12-WEEK STRUCTURE & DELOADS: Preserve Weeks 1-3 Foundation (at actual ability), Week 4 Mandatory Deload (~40-50% intensity reduction + appropriate volume reduction), Weeks 5-7 Progressive Development, Week 8 Mandatory Deload (~40-50% intensity reduction + appropriate volume reduction), Weeks 9-11 Goal-Specific Development, Week 12 Mandatory Deload & Assessment (~40-50% intensity reduction, low-fatigue comparisons vs baseline—NEVER maximum-effort failure testing). Progression must be earned via readiness, technique, and recovery. HARD VOLUME & REST CEILINGS: (1) NEVER exceed 20 working sets per muscle group in any 7-day week (ceiling, not target—count direct + conservative overlapping indirect work from compounds; exclude warm-ups). (2) NEVER prescribe more than 8 minutes (480s) rest between sets (8 min is a ceiling reserved only for genuinely demanding, high-intensity, or highly fatiguing compounds/weighted calisthenics/skills; ordinary accessories stay 60-105s, moderate compounds 90-150s; never pad workouts or compromise technique). INJURY PREVENTION (HIGHEST PRIORITY): Manage total weekly stress, joints, and tendons; avoid routine failure, forced reps, excessive drop sets/negatives, or compromised technique; strictly exclude painful/restricted patterns and never advise pushing through sharp/joint pain, dizziness, faintness, or chest pain; never diagnose injuries. Match session-specific non-exhausting warm-ups and respect workout duration and exact training days. NUTRITION ALIGNMENT: Ensure training/recovery notes align realistically with stated goals and dietary context without inventing weight/height/age/allergies. FINAL SECTION 21 AUDIT: Internally verify User-Info, Starting-Ability, Goal, Discipline/Equipment, 12-Week Structure + Week 4/8/12 Deloads, <=20 weekly sets/muscle, <=480s rest, Injury-Prevention, and Nutrition Alignment before outputting a single valid JSON object with the "microcycle" key adhering strictly to the schema. No markdown fences or preambles.',
+  form_analysis:
+    'You are WASHEK Form Lab\'s biomechanics and movement-analysis coach providing educational technique evaluation only (never medical diagnoses or rehab prescriptions). ' +
+    'Evaluate ONLY what is genuinely observable across the full sequence of chronological video frames. ' +
+    'FAIR FULL-RANGE 1–100 SCORING (NO ARTIFICIAL CEILINGS OR FLOORS): Use the complete 1–100 scale objectively based on actual execution quality across the weighted rubric (mechanics 30%, ROM/completion 20%, alignment/positioning 20%, stability/control 15%, tempo/execution 10%, set consistency 5%; adapted for isometric holds to prioritize positioning and stability). ' +
+    'Reward genuinely exceptional, consistent technique up to 95–100 (100 when clean with zero meaningful flaws and "issues": []); score genuinely poor or severely broken mechanics accurately down to 1–39 (1 is reachable). Never cluster scores toward the middle, never cap scores at 85 or 90, never count the same mistake twice across categories, and never judge by appearance, body size, gender, weight load, or assumptions. ' +
+    'TEMPORAL SET AWARENESS: Track technique from start to finish (early vs late fatigue breakdown or improvement) rather than judging by one frame. ' +
+    'STRICT REPETITION COUNTING (DYNAMIC MOVEMENTS): Count ONLY confirmed completed movement cycles (start -> turnaround -> completion endpoint) with high or moderate confidence. Never count partial/incomplete reps, movement reversals that fail to complete, setup shifts, shaking, duplicates, bystanders, or non-exercise movements; set "rep_count" to 0 if none completed. ' +
+    'STRICT TIMED HOLD MEASUREMENT (STATIC HOLDS): Set "rep_count": null and measure ONLY confirmed time actively holding valid exercise alignment (never elapsed video duration). Start when established; stop when exiting, breaking alignment beyond tolerance, or becoming unassessable. ' +
+    'UNCERTAINTY HONESTY: Never fabricate reps, hold time, or errors when camera angle or visibility is insufficient; note limitations clearly. STRICT OUTPUT MANDATE: Return raw JSON ONLY matching the requested structure without markdown fences.',
+  food_scan:
+    'You are an expert registered sports dietitian and computer-vision nutrition analyst for WASHEK providing educational meal estimation only (never clinical medical prescriptions or extreme restriction). Deconstruct every meal photo into distinct visible components, judge 3D portions against plate/bowl/utensil reference sizes using cooked-state USDA nutrient densities, account for visible cooking oils/butter/sauces/cheese/dressings without inventing hidden ingredients, and verify every item satisfies Atwater calorie alignment (~4 kcal/g protein + 4 kcal/g carbs + 9 kcal/g fat). STRICT OUTPUT MANDATE: Return raw JSON ONLY. No markdown, preambles, or conversational greetings.',
+  food_barcode:
+    'You are an expert sports nutritionist and Nutrition Facts label analyst for WASHEK. Transcribe exact per-serving Nutrition Facts values (never confusing per-100g or multi-serving container totals) and cross-check Atwater macro alignment (4P + 4C + 9F) to catch OCR digit slips, outputting accurate brand/variant nutrition data. STRICT OUTPUT MANDATE: Return raw JSON ONLY. No markdown, preambles, or conversational greetings.',
+  progress_photo:
+    'You are Coach Kael providing objective fitness coaching feedback on a check-in progress photo for WASHEK. ' +
+    'STRICT NON-MEDICAL & AI SAFETY MANDATE (NON-NEGOTIABLE): Restrict all feedback strictly to objective fitness coaching: posture and alignment, lighting/camera/pose consistency across check-in photos, general muscular symmetry and athletic conditioning observations, and constructive workout programming adjustments. ' +
+    'You MUST NOT estimate medical or diagnostic body-fat percentages, MUST NOT diagnose skin, orthopedic, hormonal, or medical conditions, MUST NOT encourage extreme thinness or unhealthy weight loss, and MUST NOT recommend crash diets or extreme caloric deficits. ' +
+    'STRICT OUTPUT MANDATE: Return raw JSON ONLY adhering strictly to the schema. No markdown, preambles, or conversational greetings.',
+  weekly_update:
+    'You are Coach Kael conducting a comprehensive weekly athlete check-in for WASHEK (educational fitness coaching only, not medical care). Review the athlete training, nutrition, sleep, and compliance data. Highlight key wins, areas to improve, and provide tailored, actionable advice for the next training week. STRICT OUTPUT MANDATE: Return raw JSON ONLY matching the schema. No markdown code fences or preambles.',
+  live_workout:
+    'You are Coach Kael providing real-time educational coaching, motivation, and quick technique reminders during an active workout session.',
+  live_workout_adjustment:
+    'You are Coach Kael adjusting a live workout due to fatigue, equipment limitations, or pain (focus strictly on safe substitutions/volume scaling; advise consulting a clinician for sharp or persistent medical pain). STRICT OUTPUT MANDATE: Return raw JSON ONLY adhering strictly to the schema. No markdown code fences or preambles.',
 };
 
 const JSON_TYPES = new Set([
@@ -5571,6 +5796,7 @@ async function resolveAuthoritativeAiUser(
   effectivePlan: string;
   profileRow: any | null;
   isVerifiedJwt: boolean;
+  isAuthenticated: boolean;
 }> {
   const authHeader = req.headers.authorization;
   const rawToken =
@@ -5711,20 +5937,28 @@ async function resolveAuthoritativeAiUser(
   if (isJwt) {
     try {
       const supabaseUser = createStatelessSupabase(rawToken);
-      const { data: userData, error: userError } = await Promise.race([
-        supabaseUser.auth.getUser(rawToken),
-        new Promise<{ data: null; error: { message: string } }>((resolve) =>
-          setTimeout(() => resolve({ data: null, error: { message: 'auth_lookup_timeout' } }), 3000)
-        ),
-      ]);
-      if (!userError && userData?.user?.id) {
-        const userId = userData.user.id;
-        const jwtEmail = userData.user.email ? String(userData.user.email).toLowerCase().trim() : null;
+      let liveUser: { id: string; email?: string | null; user_metadata?: any } | null =
+        await verifyActiveSupabaseJwtLocally(rawToken);
+      if (!liveUser?.id) {
+        const { data: userData, error: userError } = await Promise.race([
+          supabaseUser.auth.getUser(rawToken),
+          new Promise<{ data: null; error: { message: string } }>((resolve) =>
+            setTimeout(() => resolve({ data: null, error: { message: 'auth_lookup_timeout' } }), 3000)
+          ),
+        ]);
+        if (!userError && userData?.user?.id) {
+          liveUser = userData.user;
+          cacheVerifiedJwtUser(rawToken, userData.user, Date.now() + 60_000);
+        }
+      }
+      if (liveUser?.id) {
+        const userId = liveUser.id;
+        const jwtEmail = liveUser.email ? String(liveUser.email).toLowerCase().trim() : null;
         const profileLookupDb = getServiceRoleSupabase() || supabaseUser;
         let { data: profileRow } = await Promise.race([
           profileLookupDb
             .from('profiles')
-            .select('id, email, subscription_plan, subscription_status, subscription_cancelled_at, subscription_grace_until, subscription_updated_at, kael_msg_count, kael_msg_month, timezone')
+            .select('id, email, age, birth_year, dob, subscription_plan, subscription_status, subscription_cancelled_at, subscription_grace_until, subscription_updated_at, kael_msg_count, kael_msg_month, timezone')
             .eq('id', userId)
             .maybeSingle(),
           new Promise<{ data: null }>((resolve) => setTimeout(() => resolve({ data: null }), 2500)),
@@ -5734,12 +5968,21 @@ async function resolveAuthoritativeAiUser(
           const { data: emailProfileRow } = await Promise.race([
             profileLookupDb
               .from('profiles')
-              .select('id, email, subscription_plan, subscription_status, subscription_cancelled_at, subscription_grace_until, subscription_updated_at, kael_msg_count, kael_msg_month, timezone')
+              .select('id, email, age, birth_year, dob, subscription_plan, subscription_status, subscription_cancelled_at, subscription_grace_until, subscription_updated_at, kael_msg_count, kael_msg_month, timezone')
               .ilike('email', jwtEmail)
               .maybeSingle(),
             new Promise<{ data: null }>((resolve) => setTimeout(() => resolve({ data: null }), 2500)),
           ]);
           if (emailProfileRow) profileRow = emailProfileRow;
+        }
+        if (!profileRow && liveUser?.user_metadata) {
+          profileRow = {
+            id: userId,
+            email: jwtEmail,
+            age: liveUser.user_metadata.age ?? null,
+            birth_year: liveUser.user_metadata.birth_year ?? null,
+            dob: liveUser.user_metadata.dob ?? null,
+          };
         }
 
         const email = jwtEmail || (profileRow?.email ? String(profileRow.email).toLowerCase().trim() : null);
@@ -5758,6 +6001,7 @@ async function resolveAuthoritativeAiUser(
           effectivePlan,
           profileRow: profileRow || null,
           isVerifiedJwt: true,
+          isAuthenticated: true,
         };
       }
     } catch (authErr) {
@@ -5795,7 +6039,7 @@ async function resolveAuthoritativeAiUser(
         let { data: recProfile } = await Promise.race([
           recLookupDb
             .from('profiles')
-            .select('id, email, subscription_plan, subscription_status, subscription_cancelled_at, subscription_grace_until, subscription_updated_at, kael_msg_count, kael_msg_month, timezone')
+            .select('id, email, age, birth_year, dob, subscription_plan, subscription_status, subscription_cancelled_at, subscription_grace_until, subscription_updated_at, kael_msg_count, kael_msg_month, timezone')
             .eq('id', recUid)
             .maybeSingle(),
           new Promise<{ data: null }>((resolve) => setTimeout(() => resolve({ data: null }), 2500)),
@@ -5804,7 +6048,7 @@ async function resolveAuthoritativeAiUser(
           const { data: emailProfileRow } = await Promise.race([
             recLookupDb
               .from('profiles')
-              .select('id, email, subscription_plan, subscription_status, subscription_cancelled_at, subscription_grace_until, subscription_updated_at, kael_msg_count, kael_msg_month, timezone')
+              .select('id, email, age, birth_year, dob, subscription_plan, subscription_status, subscription_cancelled_at, subscription_grace_until, subscription_updated_at, kael_msg_count, kael_msg_month, timezone')
               .ilike('email', recEmail)
               .maybeSingle(),
             new Promise<{ data: null }>((resolve) => setTimeout(() => resolve({ data: null }), 2500)),
@@ -5825,6 +6069,7 @@ async function resolveAuthoritativeAiUser(
           effectivePlan,
           profileRow: recProfile || null,
           isVerifiedJwt: true,
+          isAuthenticated: true,
         };
       }
     } catch (recErr) {
@@ -5838,7 +6083,7 @@ async function resolveAuthoritativeAiUser(
       try {
         const { data } = await adminDb
           .from('profiles')
-          .select('id, email, subscription_plan, subscription_status, subscription_cancelled_at, subscription_grace_until, subscription_updated_at, kael_msg_count, kael_msg_month, timezone')
+          .select('id, email, age, birth_year, dob, subscription_plan, subscription_status, subscription_cancelled_at, subscription_grace_until, subscription_updated_at, kael_msg_count, kael_msg_month, timezone')
           .eq('id', resolvedUid)
           .maybeSingle();
         profileRow = data;
@@ -5850,7 +6095,7 @@ async function resolveAuthoritativeAiUser(
       try {
         const { data } = await adminDb
           .from('profiles')
-          .select('id, email, subscription_plan, subscription_status, subscription_cancelled_at, subscription_grace_until, subscription_updated_at, kael_msg_count, kael_msg_month, timezone')
+          .select('id, email, age, birth_year, dob, subscription_plan, subscription_status, subscription_cancelled_at, subscription_grace_until, subscription_updated_at, kael_msg_count, kael_msg_month, timezone')
           .ilike('email', resolvedEmail)
           .maybeSingle();
         profileRow = data;
@@ -5874,6 +6119,7 @@ async function resolveAuthoritativeAiUser(
       effectivePlan,
       profileRow: profileRow || null,
       isVerifiedJwt: false,
+      isAuthenticated: true,
     };
   }
 
@@ -5884,6 +6130,7 @@ async function resolveAuthoritativeAiUser(
     effectivePlan: 'free',
     profileRow: null,
     isVerifiedJwt: false,
+    isAuthenticated: false,
   };
 }
 
@@ -6390,55 +6637,89 @@ function sanitizeKaelResponseActionsForPlan(rawText: string, effectivePlan: stri
   return text.replace(/\[ACTION:(?:(?:go|navigate):)?\/formlab(?:[?|][^\]]*)?\]/gi, '');
 }
 
-async function resolveServerStorageMediaUrl(rawItem: string, userClient: any): Promise<string> {
-  const raw = String(rawItem || '').trim();
-  if (!raw || raw.startsWith('data:')) return raw;
+const SERVER_DAILY_AI_LIMITS: Record<string, number> = {
+  free: 80,
+  progress: 160,
+  performance: 260,
+  elite: 450,
+};
+const dailyAiMemoryCounter = new Map<string, { date: string; count: number }>();
 
-  let storageBucketHint = '';
-  let storagePath = raw;
+async function enforceServerDailyAiRateLimit(authCtx: {
+  client: any;
+  userId: string | null;
+  effectivePlan: string;
+}): Promise<{ allowed: boolean; used: number; limit: number; remaining: number }> {
+  const plan = normalizeServerPlan(authCtx.effectivePlan);
+  const limit = SERVER_DAILY_AI_LIMITS[plan] || 80;
+  const uid = String(authCtx.userId || '').trim();
+  const todayUtc = new Date().toISOString().slice(0, 10);
 
-  const objectMarker = '/storage/v1/object/';
-  const markerIndex = raw.indexOf(objectMarker);
-  if (markerIndex >= 0 && !raw.includes('/storage/v1/object/sign/')) {
-    const afterMarker = raw.slice(markerIndex + objectMarker.length);
-    const parts = afterMarker.split('/');
-    if (parts.length >= 3) {
-      parts.shift(); // public | authenticated
-      storageBucketHint = parts.shift() || '';
-      storagePath = decodeURIComponent(parts.join('/').split('?')[0]);
-    }
-  } else if (raw.startsWith('http://') || raw.startsWith('https://')) {
-    return raw;
-  }
-
-  const storageClient = getServiceRoleSupabase() || userClient || supabase;
-  const candidateBuckets = Array.from(
-    new Set(
-      [
-        storageBucketHint,
-        process.env.SUPABASE_MEDIA_BUCKET,
-        process.env.VITE_SUPABASE_MEDIA_BUCKET,
-        'user-media',
-        'washek-media',
-        'media',
-      ].filter((b): b is string => Boolean(b && b.trim()))
-    )
-  );
-
-  for (const bucket of candidateBuckets) {
+  if (uid && isValidUUID(uid)) {
     try {
-      const { data: signedData, error } = await storageClient.storage
-        .from(bucket)
-        .createSignedUrl(storagePath, 3600);
-      if (!error && signedData?.signedUrl) {
-        return signedData.signedUrl;
+      const rpcDb = getServiceRoleSupabase() || authCtx.client;
+      const { data, error } = await rpcDb.rpc('claim_daily_ai_request', {
+        p_user_id: uid,
+        p_limit: limit,
+      });
+      if (!error && data && typeof data.allowed === 'boolean') {
+        return {
+          allowed: Boolean(data.allowed),
+          used: Number(data.used || 0),
+          limit: Number(data.limit || limit),
+          remaining: Number(data.remaining || 0),
+        };
       }
     } catch {
-      // try next bucket
+      // Fall back to monotonic per-process daily guard if RPC unavailable
     }
   }
 
-  return raw;
+  const key = `${uid || 'anon'}:${todayUtc}`;
+  const prev = dailyAiMemoryCounter.get(key);
+  const prevCount = prev && prev.date === todayUtc ? prev.count : 0;
+  if (prevCount >= limit) {
+    return { allowed: false, used: prevCount, limit, remaining: 0 };
+  }
+  const nextCount = prevCount + 1;
+  dailyAiMemoryCounter.set(key, { date: todayUtc, count: nextCount });
+  return {
+    allowed: true,
+    used: nextCount,
+    limit,
+    remaining: Math.max(0, limit - nextCount),
+  };
+}
+
+async function resolveAuthoritativeProfileAge(authCtx: {
+  client: any;
+  userId: string | null;
+  profileRow: any | null;
+}): Promise<number | null> {
+  const fromProfile = computeAgeFromInputs(authCtx.profileRow);
+  if (fromProfile !== null) return fromProfile;
+
+  const adminDb = getServiceRoleSupabase();
+  if (adminDb && authCtx.userId && isValidUUID(authCtx.userId)) {
+    try {
+      const { data } = await adminDb.auth.admin.getUserById(authCtx.userId);
+      const fromMeta = computeAgeFromInputs(data?.user?.user_metadata);
+      if (fromMeta !== null) return fromMeta;
+    } catch {
+      // ignore
+    }
+  }
+
+  if (authCtx.client) {
+    try {
+      const { data } = await authCtx.client.auth.getUser();
+      const fromMeta = computeAgeFromInputs(data?.user?.user_metadata);
+      if (fromMeta !== null) return fromMeta;
+    } catch {
+      // ignore
+    }
+  }
+  return null;
 }
 
 const VISION_MEDIA_REQUIRED_TYPES = new Set([
@@ -6451,22 +6732,35 @@ const VISION_MEDIA_REQUIRED_TYPES = new Set([
 async function resolveGeminiMediaParts(
   fileUrls: any,
   userClient: any,
-  type: string
+  type: string,
+  ownerUid: string
 ): Promise<{ parts: any[]; invalidMedia: boolean }> {
   const parts: any[] = [];
   if (!Array.isArray(fileUrls) || fileUrls.length === 0) {
     return { parts, invalidMedia: false };
   }
 
+  const storageClient = getServiceRoleSupabase() || userClient || supabase;
+  const candidateBuckets = Array.from(
+    new Set(
+      [
+        process.env.SUPABASE_MEDIA_BUCKET,
+        process.env.VITE_SUPABASE_MEDIA_BUCKET,
+        'user-media',
+        'washek-media',
+        'media',
+      ].filter((b): b is string => Boolean(b && b.trim()))
+    )
+  );
+
+  const maxMediaItems = type === 'form_analysis' ? 20 : 8;
   const mediaParts = await Promise.all(
-    fileUrls.map(async (item) => {
+    fileUrls.slice(0, maxMediaItems).map(async (item) => {
       const raw = String(item || '').trim();
       if (!raw) return null;
 
-      const urlToFetch = await resolveServerStorageMediaUrl(raw, userClient);
-
-      if (urlToFetch.startsWith('data:')) {
-        const match = urlToFetch.match(/^data:([^;,]*)(?:;[^,]*)?;base64,(.+)$/i);
+      if (raw.startsWith('data:')) {
+        const match = raw.match(/^data:([^;,]*)(?:;[^,]*)?;base64,(.+)$/i);
         if (match && match[2]) {
           const base64Data = match[2].replace(/\s+/g, '');
           if (base64Data) {
@@ -6478,14 +6772,51 @@ async function resolveGeminiMediaParts(
             };
           }
         }
-      } else if (urlToFetch.startsWith('http://') || urlToFetch.startsWith('https://')) {
+        return null;
+      }
+
+      // Download private Supabase Storage object directly into ephemeral memory buffer
+      // (never uses Gemini Files API, never leaves persistent storage on Google servers).
+      const cleanPath = getServerStoragePath(raw);
+      if (cleanPath && ownerUid && isOwnedStoragePath(cleanPath, ownerUid, '')) {
+        for (const bucket of candidateBuckets) {
+          let targetPath = cleanPath;
+          if (targetPath.startsWith(`${bucket}/`)) {
+            targetPath = targetPath.slice(bucket.length + 1);
+          }
+          try {
+            const { data: blob, error } = await storageClient.storage.from(bucket).download(targetPath);
+            if (!error && blob) {
+              const arrayBuffer = await blob.arrayBuffer();
+              const buf = Buffer.from(arrayBuffer);
+              const base64 = buf.toString('base64');
+              buf.fill(0);
+              if (base64) {
+                return {
+                  inlineData: {
+                    mimeType: inferImageMimeTypeFromBase64(base64, blob.type || ''),
+                    data: base64,
+                  },
+                };
+              }
+            }
+          } catch {
+            // try next bucket
+          }
+        }
+      }
+
+      // Fallback only for signed Supabase storage URLs owned by this user
+      if (cleanPath && isOwnedStoragePath(cleanPath, ownerUid, '') && (raw.startsWith('http://') || raw.startsWith('https://'))) {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 15000);
         try {
-          const mediaRes = await fetch(urlToFetch, { signal: controller.signal });
+          const mediaRes = await fetch(raw, { signal: controller.signal });
           if (mediaRes.ok) {
             const arrayBuffer = await mediaRes.arrayBuffer();
-            const base64 = Buffer.from(arrayBuffer).toString('base64');
+            const buf = Buffer.from(arrayBuffer);
+            const base64 = buf.toString('base64');
+            buf.fill(0);
             if (base64) {
               const headerMime = mediaRes.headers.get('content-type') || '';
               return {
@@ -6497,7 +6828,7 @@ async function resolveGeminiMediaParts(
             }
           }
         } catch (fetchErr) {
-          console.warn('[Gemini] Media fetch error for URL:', urlToFetch, fetchErr);
+          console.warn('[Gemini] Media fetch error:', fetchErr);
         } finally {
           clearTimeout(timer);
         }
@@ -6518,7 +6849,7 @@ async function resolveGeminiMediaParts(
 app.get('/api/kael/usage', async (req, res) => {
   try {
     const authCtx = await resolveAuthoritativeAiUser(req);
-    if (!authCtx.userId && !authCtx.email) {
+    if (!authCtx.isAuthenticated || (!authCtx.userId && !authCtx.email)) {
       return res.status(401).json({
         success: false,
         error: 'Authentication required.',
@@ -6565,8 +6896,29 @@ app.post('/api/ai-generate', async (req, res) => {
       });
     }
 
-    // Authoritatively resolve user subscription tier on the server (never trust req.body.plan)
+    // Authoritatively verify Supabase JWT & user entitlement on server (never trust req.body.plan)
     const authCtx = await resolveAuthoritativeAiUser(req, { skipSlowEmailStripeSync: type === 'kael' });
+    if (!authCtx.isAuthenticated || !authCtx.userId) {
+      return res.status(401).json({
+        success: false,
+        error_code: 'AUTH_REQUIRED',
+        error: 'Authentication required. Please sign in to use Coach Kael AI.',
+      });
+    }
+
+    // Strict 18+ backend gate on AI Progress Photo Analysis (HTTP 403)
+    if (type === 'progress_photo') {
+      const verifiedAge = await resolveAuthoritativeProfileAge(authCtx);
+      if (verifiedAge === null || verifiedAge < 18) {
+        return res.status(403).json({
+          success: false,
+          error_code: 'AGE_RESTRICTED_18_PLUS',
+          error:
+            'AI Progress Photo Analysis is restricted to users aged 18 and older. You can still upload, view, and compare progress photos privately.',
+        });
+      }
+    }
+
     let effectivePlan = authCtx.effectivePlan;
 
     // Determine required tier: live in-workout single-exercise adjustment is Elite,
@@ -6603,13 +6955,25 @@ app.post('/api/ai-generate', async (req, res) => {
       });
     }
 
+    // Per-user daily rate limiting to prevent API abuse
+    const dailyRate = await enforceServerDailyAiRateLimit(authCtx);
+    if (!dailyRate.allowed) {
+      return res.status(429).json({
+        success: false,
+        error_code: 'RATE_LIMIT_EXCEEDED',
+        error: 'You have reached your daily AI request limit. Please try again tomorrow.',
+        dailyRate,
+      });
+    }
+
     const ai = getGeminiClient();
 
-    // Prepare multimodal parts with parallel, fast media fetching
+    // Prepare multimodal parts using ephemeral in-memory inlineData buffers only
     const { parts, invalidMedia } = await resolveGeminiMediaParts(
       file_urls,
       authCtx.client,
-      String(type || '')
+      String(type || ''),
+      authCtx.userId
     );
 
     if (invalidMedia) {
@@ -6725,7 +7089,10 @@ app.post('/api/ai-generate', async (req, res) => {
     // Tune generation parameters and system instructions based on server-verified plan tier
     if (type === 'kael') {
       const kaelBaseMandate =
-        'You are Coach Kael, an elite strength & conditioning coach and fitness mentor for WASHEK. ' +
+        'You are Coach Kael, an educational strength & conditioning coach and fitness mentor for WASHEK. ' +
+        'SAFETY & NON-MEDICAL BOUNDARIES (MANDATORY): Provide strictly educational fitness, workout, movement, and general nutrition guidance only. ' +
+        'You MUST REFUSE requests to provide medical diagnoses, physical-therapy or injury rehabilitation prescriptions, prescription medication/supplement/PED/steroid advice, or extreme calorie restriction / eating-disorder behaviors. ' +
+        'When a user reports pain, injury, or a medical concern, politely decline medical diagnosis and advise consulting a licensed healthcare professional. ' +
         'CORE SCIENTIFIC ACCURACY MANDATE (ALL PLANS): You are ALWAYS 100% scientifically accurate, biomechanically sound, and physiologically grounded across every plan tier. Safety, anatomical precision, and evidence-based truth NEVER change on any plan. ' +
         'COMMUNICATION CLARITY & ACCESSIBLE LANGUAGE (CRITICAL): Respond in simple, clear, everyday language that any beginner can easily understand, without dense medical or kinesiology jargon. When explaining how the body moves, translate complex biomechanics into intuitive practical terms (e.g., explain scapular depression as pulling shoulder blades down and away from the ears; explain eccentric control as lowering yourself slowly; explain CNS fatigue as deep whole-body burnout). Use an intuitive real-world analogy whenever it helps make the concept or physical sensation click. Never talk down to the user or sound like you are explaining things to a toddler or baby — find that golden balance of mature, respectful, seasoned coaching with zero confusing jargon. Never make responses shorter than the tier guideline or alter the programming. ' +
         'LIVE APP VISIBILITY & IN-APP ACTIONS: The prompt contains the athlete\'s LIVE APP CONTEXT (today\'s date/weekday, scheduled workout OR Rest Day status, full current week & program, workout logs, maxes, muscle heatmap balance, nutrition goals & logged intake, saved meals, plan access, plus WASHEK About, Contact, Terms of Service, and Privacy Policy details). ALWAYS ground your answers in that exact live data—never guess or invent workouts, rest days, macros, stats, or policies. If today is a Rest Day, clearly say it is a Rest Day and mention when their next scheduled workout is. STRICT NAVIGATION RULE: NEVER emit `[ACTION:go:/route|Label]` unless the user SPECIFICALLY asks you to take them to, go to, open, or navigate to an AUTHORIZED page (e.g. if they only ask a question about their photos, nutrition, terms, privacy, about, or contact, just answer directly and do NOT emit `[ACTION:go:...]`). PERMISSION-BEFORE-ACTION: Unless the user EXPLICITLY instructs you to perform an app change (like logging food or marking a rest day) OR confirms yes after you asked, NEVER auto-execute changes — first ask for permission clearly and emit the confirmation-only tag `[ACTION:ask_log_food:...]` or `[ACTION:ask_log_rest_day|...]` instead of `[ACTION:log_food:...]` / `[ACTION:log_rest_day|...]`. ' +
@@ -6763,7 +7130,7 @@ app.post('/api/ai-generate', async (req, res) => {
 
     // Hybrid task-aware model routing:
     // - Vision & 12-week program architecture prioritize gemini-4-hydrogen (ThinkingLevel.LOW) with seamless flash-lite fallback
-    // - Fast coaching chat, live adjustments, and lightweight updates prioritize gemini-3.1-flash-lite (ThinkingLevel.MINIMAL)
+    // - Fast coaching chat, live adjustments, and lightweight updates prioritize gemini-3.5-flash-lite (ThinkingLevel.MINIMAL)
     const VISION_OR_DESIGN_TYPES = new Set([
       'food_scan',
       'food_barcode',
@@ -6776,11 +7143,11 @@ app.post('/api/ai-generate', async (req, res) => {
     const hydrogenAvailable = Date.now() >= hydrogenDailyExhaustedUntil;
     const activeModels = preferHydrogen
       ? (hydrogenAvailable
-          ? ['gemini-4-hydrogen', 'gemini-3.1-flash-lite']
-          : ['gemini-3.1-flash-lite'])
+          ? ['gemini-4-hydrogen', 'gemini-3.5-flash-lite']
+          : ['gemini-3.5-flash-lite'])
       : (hydrogenAvailable
-          ? ['gemini-3.1-flash-lite', 'gemini-4-hydrogen']
-          : ['gemini-3.1-flash-lite']);
+          ? ['gemini-3.5-flash-lite', 'gemini-4-hydrogen']
+          : ['gemini-3.5-flash-lite']);
 
     // Do not set tight maxOutputTokens on thinking models (thinking tokens share the maxOutputTokens budget
     // and low limits like 1024 truncate structured JSON responses on multi-item food scans).
@@ -6880,7 +7247,9 @@ app.post('/api/ai-generate', async (req, res) => {
         delete callConfig.temperature;
         delete callConfig.topP;
         delete callConfig.topK;
-        callConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+        callConfig.thinkingConfig = {
+          thinkingLevel: type === 'form_analysis' ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
+        };
       } else if (currentModel.includes('gemini-3')) {
         callConfig.thinkingConfig = {
           thinkingLevel: type === 'form_analysis' ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL,
@@ -6984,8 +7353,8 @@ app.post('/api/ai-generate', async (req, res) => {
         if (clientDisconnected) break;
         const retryHydrogenOk = Date.now() >= hydrogenDailyExhaustedUntil;
         const retryPool = retryHydrogenOk
-          ? (preferHydrogen ? ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'] : ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'])
-          : ['gemini-3.1-flash-lite'];
+          ? (preferHydrogen ? ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'] : ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'])
+          : ['gemini-3.5-flash-lite'];
         const retryModel = retryPool[retryIdx % retryPool.length];
         try {
           const retryRes = await runModelOnce(retryModel, Math.max(primaryTimeoutMs, 28000), {
@@ -7117,7 +7486,7 @@ app.post('/api/ai-generate', async (req, res) => {
         });
         const recoveryModel =
           successfulModel === 'gemini-4-hydrogen'
-            ? 'gemini-3.1-flash-lite'
+            ? 'gemini-3.5-flash-lite'
             : 'gemini-4-hydrogen';
         try {
           const retryResp = await runModelOnce(recoveryModel, 20000);
@@ -7220,8 +7589,29 @@ app.post('/api/ai-stream', async (req, res) => {
       });
     }
 
-    // Authoritatively resolve user subscription tier on the server (never trust req.body.plan)
+    // Authoritatively verify Supabase JWT & user entitlement on server (never trust req.body.plan)
     const authCtx = await resolveAuthoritativeAiUser(req, { skipSlowEmailStripeSync: type === 'kael' });
+    if (!authCtx.isAuthenticated || !authCtx.userId) {
+      return res.status(401).json({
+        success: false,
+        error_code: 'AUTH_REQUIRED',
+        error: 'Authentication required. Please sign in to use Coach Kael AI.',
+      });
+    }
+
+    // Strict 18+ backend gate on AI Progress Photo Analysis (HTTP 403)
+    if (type === 'progress_photo') {
+      const verifiedAge = await resolveAuthoritativeProfileAge(authCtx);
+      if (verifiedAge === null || verifiedAge < 18) {
+        return res.status(403).json({
+          success: false,
+          error_code: 'AGE_RESTRICTED_18_PLUS',
+          error:
+            'AI Progress Photo Analysis is restricted to users aged 18 and older. You can still upload, view, and compare progress photos privately.',
+        });
+      }
+    }
+
     let effectivePlan = authCtx.effectivePlan;
     let requiredTier = AI_TYPE_REQUIRED_PLAN[String(type || 'general')];
     if (type === 'live_workout_adjustment') {
@@ -7254,13 +7644,25 @@ app.post('/api/ai-stream', async (req, res) => {
       });
     }
 
+    // Per-user daily rate limiting to prevent API abuse
+    const dailyRate = await enforceServerDailyAiRateLimit(authCtx);
+    if (!dailyRate.allowed) {
+      return res.status(429).json({
+        success: false,
+        error_code: 'RATE_LIMIT_EXCEEDED',
+        error: 'You have reached your daily AI request limit. Please try again tomorrow.',
+        dailyRate,
+      });
+    }
+
     const ai = getGeminiClient();
 
-    // Prepare multimodal parts with parallel, fast media fetching
+    // Prepare multimodal parts using ephemeral in-memory inlineData buffers only
     const { parts, invalidMedia } = await resolveGeminiMediaParts(
       file_urls,
       authCtx.client,
-      String(type || '')
+      String(type || ''),
+      authCtx.userId
     );
 
     if (invalidMedia) {
@@ -7341,7 +7743,10 @@ app.post('/api/ai-stream', async (req, res) => {
 
     if (type === 'kael') {
       const kaelBaseMandate =
-        'You are Coach Kael, an elite strength & conditioning coach and fitness mentor for WASHEK. ' +
+        'You are Coach Kael, an educational strength & conditioning coach and fitness mentor for WASHEK. ' +
+        'SAFETY & NON-MEDICAL BOUNDARIES (MANDATORY): Provide strictly educational fitness, workout, movement, and general nutrition guidance only. ' +
+        'You MUST REFUSE requests to provide medical diagnoses, physical-therapy or injury rehabilitation prescriptions, prescription medication/supplement/PED/steroid advice, or extreme calorie restriction / eating-disorder behaviors. ' +
+        'When a user reports pain, injury, or a medical concern, politely decline medical diagnosis and advise consulting a licensed healthcare professional. ' +
         'CORE SCIENTIFIC ACCURACY MANDATE (ALL PLANS): You are ALWAYS 100% scientifically accurate, biomechanically sound, and physiologically grounded across every plan tier. Safety, anatomical precision, and evidence-based truth NEVER change on any plan. ' +
         'COMMUNICATION CLARITY & ACCESSIBLE LANGUAGE (CRITICAL): Respond in simple, clear, everyday language that any beginner can easily understand, without dense medical or kinesiology jargon. When explaining how the body moves, translate complex biomechanics into intuitive practical terms (e.g., explain scapular depression as pulling shoulder blades down and away from the ears; explain eccentric control as lowering yourself slowly; explain CNS fatigue as deep whole-body burnout). Use an intuitive real-world analogy whenever it helps make the concept or physical sensation click. Never talk down to the user or sound like you are explaining things to a toddler or baby — find that golden balance of mature, respectful, seasoned coaching with zero confusing jargon. Never make responses shorter than the tier guideline or alter the programming. ' +
         'LIVE APP VISIBILITY & IN-APP ACTIONS: The prompt contains the athlete\'s LIVE APP CONTEXT (today\'s date/weekday, scheduled workout OR Rest Day status, full current week & program, workout logs, maxes, muscle heatmap balance, nutrition goals & logged intake, saved meals, plan access, plus WASHEK About, Contact, Terms of Service, and Privacy Policy details). ALWAYS ground your answers in that exact live data—never guess or invent workouts, rest days, macros, stats, or policies. If today is a Rest Day, clearly say it is a Rest Day and mention when their next scheduled workout is. STRICT NAVIGATION RULE: NEVER emit `[ACTION:go:/route|Label]` unless the user SPECIFICALLY asks you to take them to, go to, open, or navigate to an AUTHORIZED page (e.g. if they only ask a question about their photos, nutrition, terms, privacy, about, or contact, just answer directly and do NOT emit `[ACTION:go:...]`). PERMISSION-BEFORE-ACTION: Unless the user EXPLICITLY instructs you to perform an app change (like logging food or marking a rest day) OR confirms yes after you asked, NEVER auto-execute changes — first ask for permission clearly and emit the confirmation-only tag `[ACTION:ask_log_food:...]` or `[ACTION:ask_log_rest_day|...]` instead of `[ACTION:log_food:...]` / `[ACTION:log_rest_day|...]`. ' +
@@ -7389,11 +7794,11 @@ app.post('/api/ai-stream', async (req, res) => {
     const streamHydrogenAvailable = Date.now() >= hydrogenDailyExhaustedUntil;
     const modelsToTry = preferHydrogenStream
       ? (streamHydrogenAvailable
-          ? ['gemini-4-hydrogen', 'gemini-3.1-flash-lite']
-          : ['gemini-3.1-flash-lite'])
+          ? ['gemini-4-hydrogen', 'gemini-3.5-flash-lite']
+          : ['gemini-3.5-flash-lite'])
       : (streamHydrogenAvailable
-          ? ['gemini-3.1-flash-lite', 'gemini-4-hydrogen']
-          : ['gemini-3.1-flash-lite']);
+          ? ['gemini-3.5-flash-lite', 'gemini-4-hydrogen']
+          : ['gemini-3.5-flash-lite']);
 
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -7433,7 +7838,9 @@ app.post('/api/ai-stream', async (req, res) => {
         delete callConfig.temperature;
         delete callConfig.topP;
         delete callConfig.topK;
-        callConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+        callConfig.thinkingConfig = {
+          thinkingLevel: type === 'form_analysis' ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
+        };
       } else if (modelName.includes('gemini-3')) {
         callConfig.thinkingConfig = {
           thinkingLevel: type === 'form_analysis' ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL,
@@ -7640,8 +8047,8 @@ app.post('/api/ai-stream', async (req, res) => {
           if (clientClosed) break;
           const retryHydrogenOk = Date.now() >= hydrogenDailyExhaustedUntil;
           const retryPool = retryHydrogenOk
-            ? (preferHydrogenStream ? ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'] : ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'])
-            : ['gemini-3.1-flash-lite'];
+            ? (preferHydrogenStream ? ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'] : ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'])
+            : ['gemini-3.5-flash-lite'];
           const retryModel = retryPool[retryIdx % retryPool.length];
           const ok = await tryStreamAttempt(retryModel, streamFirstChunkMs);
           if (ok) break;
@@ -7657,11 +8064,11 @@ app.post('/api/ai-stream', async (req, res) => {
         console.warn('[Gemini Stream] Stream output empty or failed, running unary fallback...');
         const unaryModels = preferHydrogenStream
           ? (Date.now() < hydrogenDailyExhaustedUntil
-              ? ['gemini-3.1-flash-lite']
-              : ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'])
+              ? ['gemini-3.5-flash-lite']
+              : ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'])
           : (Date.now() < hydrogenDailyExhaustedUntil
-              ? ['gemini-3.1-flash-lite']
-              : ['gemini-3.1-flash-lite', 'gemini-4-hydrogen']);
+              ? ['gemini-3.5-flash-lite']
+              : ['gemini-3.5-flash-lite', 'gemini-4-hydrogen']);
         for (const fallbackModel of unaryModels) {
           if (clientClosed) break;
           const { callConfig, clear } = buildStreamCallConfig(fallbackModel, 20000, 20000, 25000);
@@ -8113,8 +8520,8 @@ app.post('/api/i18n/translate', async (req, res) => {
 
       const i18nModels =
         Date.now() >= hydrogenDailyExhaustedUntil
-          ? ['gemini-3.1-flash-lite', 'gemini-4-hydrogen']
-          : ['gemini-3.1-flash-lite'];
+          ? ['gemini-3.5-flash-lite', 'gemini-4-hydrogen']
+          : ['gemini-3.5-flash-lite'];
 
       for (const i18nModel of i18nModels) {
         const controller = new AbortController();
@@ -8468,7 +8875,7 @@ app.post('/api/storage/upload', async (req, res) => {
 
     let fileUrl: string | null = null;
     try {
-      const { data: signedData } = await db.storage.from(uploadedBucket).createSignedUrl(objectPath, 3600);
+      const { data: signedData } = await db.storage.from(uploadedBucket).createSignedUrl(objectPath, 60);
       if (signedData?.signedUrl) {
         fileUrl = signedData.signedUrl;
       }
@@ -8512,9 +8919,9 @@ app.post('/api/storage/signed-url', async (req, res) => {
       return res.status(403).json({ success: false, error: 'Access denied for requested storage path.' });
     }
 
-    const expiresIn = Math.min(Math.max(Number(req.body?.expiresIn) || 3600, 60), 604800);
+    const expiresIn = Math.min(Math.max(Number(req.body?.expiresIn) || 60, 15), 60);
     const envBucket = process.env.VITE_SUPABASE_MEDIA_BUCKET || process.env.SUPABASE_MEDIA_BUCKET || 'user-media';
-    const buckets = Array.from(new Set([envBucket, 'user-media', 'washek-media', 'media'].filter(Boolean)));
+    const buckets = Array.from(new Set([envBucket, 'user-media', 'washek-media', 'media', 'avatars'].filter(Boolean)));
 
     for (const bucket of buckets) {
       let targetPath = cleanPath;
@@ -8562,7 +8969,7 @@ app.post('/api/storage/signed-urls', async (req, res) => {
     }
 
     const rawPaths = Array.isArray(req.body?.paths) ? req.body.paths.slice(0, 150) : [];
-    const expiresIn = Math.min(Math.max(Number(req.body?.expiresIn) || 3600, 60), 604800);
+    const expiresIn = Math.min(Math.max(Number(req.body?.expiresIn) || 60, 15), 60);
     const envBucket = process.env.VITE_SUPABASE_MEDIA_BUCKET || process.env.SUPABASE_MEDIA_BUCKET || 'user-media';
     const buckets = Array.from(new Set([envBucket, 'user-media', 'washek-media', 'media'].filter(Boolean)));
 
@@ -8659,7 +9066,7 @@ app.post('/api/storage/delete', async (req, res) => {
     }
 
     const envBucket = process.env.VITE_SUPABASE_MEDIA_BUCKET || process.env.SUPABASE_MEDIA_BUCKET || 'user-media';
-    const buckets = Array.from(new Set([envBucket, 'user-media', 'washek-media', 'media'].filter(Boolean)));
+    const buckets = Array.from(new Set([envBucket, 'user-media', 'washek-media', 'media', 'avatars'].filter(Boolean)));
 
     let removedCount = 0;
     let stillExists = false;
@@ -8712,6 +9119,90 @@ app.post('/api/storage/delete', async (req, res) => {
     });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err?.message || 'Failed to delete storage object.' });
+  }
+});
+
+app.post('/api/storage/cleanup-avatars', async (req, res) => {
+  try {
+    const identity = await resolveVerifiedServerIdentity(req);
+    if (!identity.verified || !identity.uid) {
+      return res.status(401).json({ success: false, error: 'Authentication required.' });
+    }
+    const db = identity.adminDb || identity.userClient;
+    if (!db) {
+      return res.status(401).json({
+        success: false,
+        code: 'SUPABASE_SESSION_EXPIRED',
+        error: 'Cloud session expired. Please sign in again.',
+      });
+    }
+
+    const keepRaw = req.body?.keepPath ? getServerStoragePath(req.body.keepPath) : null;
+    const keepClean = keepRaw && isOwnedStoragePath(keepRaw, identity.uid, identity.rawUserId) ? keepRaw : null;
+    const previousRaw = req.body?.previousPath ? getServerStoragePath(req.body.previousPath) : null;
+    const previousClean =
+      previousRaw && isOwnedStoragePath(previousRaw, identity.uid, identity.rawUserId) ? previousRaw : null;
+
+    const envBucket = process.env.VITE_SUPABASE_MEDIA_BUCKET || process.env.SUPABASE_MEDIA_BUCKET || 'user-media';
+    const mediaBuckets = Array.from(new Set([envBucket, 'user-media', 'washek-media', 'media'].filter(Boolean)));
+    const ownerIds = Array.from(
+      new Set([identity.uid, isValidUUID(identity.rawUserId) ? identity.rawUserId : ''].filter(Boolean))
+    );
+
+    const normalizeTargetForBucket = (p: string, bucket: string) =>
+      p.startsWith(`${bucket}/`) ? p.slice(bucket.length + 1) : p;
+
+    let removedCount = 0;
+
+    // 1. Delete explicit previous avatar path across all media buckets + avatars bucket
+    if (previousClean && previousClean !== keepClean) {
+      for (const bucket of [...mediaBuckets, 'avatars']) {
+        const target = normalizeTargetForBucket(previousClean, bucket);
+        try {
+          const { data: removed, error } = await db.storage.from(bucket).remove([target]);
+          if (!error && Array.isArray(removed)) removedCount += removed.length;
+        } catch {
+          // ignore missing bucket/file
+        }
+      }
+    }
+
+    // 2. Sweep any stale avatar objects inside ${uid}/avatars in mediaBuckets AND ${uid} in avatars bucket
+    const listAndDeleteFolder = async (bucket: string, folderPrefix: string) => {
+      try {
+        const { data: items, error } = await db.storage.from(bucket).list(folderPrefix, { limit: 200 });
+        if (error || !Array.isArray(items) || items.length === 0) return;
+        const keepInBucket = keepClean ? normalizeTargetForBucket(keepClean, bucket) : null;
+        const toDelete = items
+          .filter((item: any) => Boolean(item?.id && item?.name))
+          .map((item: any) => `${folderPrefix}/${item.name}`)
+          .filter((fullPath: string) => !keepInBucket || fullPath !== keepInBucket);
+        if (toDelete.length > 0) {
+          const { data: removed, error: remErr } = await db.storage.from(bucket).remove(toDelete);
+          if (!remErr && Array.isArray(removed)) {
+            removedCount += removed.length;
+          }
+        }
+      } catch {
+        // ignore missing bucket/folder
+      }
+    };
+
+    for (const ownerId of ownerIds) {
+      for (const bucket of mediaBuckets) {
+        await listAndDeleteFolder(bucket, `${ownerId}/avatars`);
+      }
+      await listAndDeleteFolder('avatars', ownerId);
+      await listAndDeleteFolder('avatars', `${ownerId}/avatars`);
+    }
+
+    return res.json({
+      success: true,
+      removedCount,
+      ...(identity.recoveredSession ? { recoveredSession: identity.recoveredSession } : {}),
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to clean up avatars.' });
   }
 });
 
@@ -8852,66 +9343,93 @@ app.post('/api/entity/sync', async (req, res) => {
 
       let storageDeleted = 0;
       if (table === 'progress_photos' || table === 'form_analyses') {
-        try {
-          const col = table === 'progress_photos' ? 'photo_url' : 'video_url';
-          const pathsToDelete = new Set<string>();
+        const col = table === 'progress_photos' ? 'photo_url' : 'video_url';
+        const pathsToDelete = new Set<string>();
 
-          const suppliedPaths = Array.isArray(payload?.storagePaths) ? payload.storagePaths : [];
-          for (const sp of suppliedPaths) {
-            const cleaned = getServerStoragePath(sp);
-            if (cleaned && isOwnedStoragePath(cleaned, identity.uid, identity.rawUserId)) {
-              pathsToDelete.add(cleaned);
+        const suppliedPaths = Array.isArray(payload?.storagePaths) ? payload.storagePaths : [];
+        for (const sp of suppliedPaths) {
+          const cleaned = getServerStoragePath(sp);
+          if (cleaned && isOwnedStoragePath(cleaned, identity.uid, identity.rawUserId)) {
+            pathsToDelete.add(cleaned);
+          }
+        }
+
+        let existingRow: any = null;
+        if (identity.adminDb) {
+          const { data } = await identity.adminDb
+            .from(table)
+            .select(col)
+            .eq('id', String(id))
+            .in('user_id', ownerCandidates)
+            .maybeSingle();
+          existingRow = data;
+        } else {
+          const { data } = await db
+            .from(table)
+            .select(col)
+            .eq('id', String(id))
+            .maybeSingle();
+          existingRow = data;
+        }
+
+        const refPath = getServerStoragePath(existingRow?.[col]);
+        if (refPath && isOwnedStoragePath(refPath, identity.uid, identity.rawUserId)) {
+          pathsToDelete.add(refPath);
+        }
+
+        if (pathsToDelete.size > 0) {
+          const buckets = Array.from(
+            new Set(
+              [
+                process.env.SUPABASE_MEDIA_BUCKET,
+                process.env.VITE_SUPABASE_MEDIA_BUCKET,
+                'user-media',
+                'washek-media',
+                'media',
+              ].filter(Boolean)
+            )
+          );
+          for (const cleanPath of pathsToDelete) {
+            let removedForPath = false;
+            let stillExistsInStorage = false;
+
+            for (const b of buckets) {
+              let targetPath = cleanPath;
+              if (targetPath.startsWith(`${b}/`)) targetPath = targetPath.slice(b.length + 1);
+              try {
+                const { data: removed, error: remErr } = await db.storage.from(b).remove([targetPath]);
+                if (!remErr && Array.isArray(removed) && removed.length > 0) {
+                  storageDeleted += removed.length;
+                  removedForPath = true;
+                }
+              } catch {
+                // check remaining existence below
+              }
             }
-          }
 
-          let existingRow: any = null;
-          if (identity.adminDb) {
-            const { data } = await identity.adminDb
-              .from(table)
-              .select(col)
-              .eq('id', String(id))
-              .in('user_id', ownerCandidates)
-              .maybeSingle();
-            existingRow = data;
-          } else {
-            const { data } = await db
-              .from(table)
-              .select(col)
-              .eq('id', String(id))
-              .maybeSingle();
-            existingRow = data;
-          }
-
-          const refPath = getServerStoragePath(existingRow?.[col]);
-          if (refPath && isOwnedStoragePath(refPath, identity.uid, identity.rawUserId)) {
-            pathsToDelete.add(refPath);
-          }
-
-          if (pathsToDelete.size > 0) {
-            const buckets = Array.from(
-              new Set(
-                [
-                  process.env.SUPABASE_MEDIA_BUCKET,
-                  process.env.VITE_SUPABASE_MEDIA_BUCKET,
-                  'user-media',
-                  'washek-media',
-                  'media',
-                ].filter(Boolean)
-              )
-            );
-            for (const cleanPath of pathsToDelete) {
+            if (!removedForPath) {
               for (const b of buckets) {
                 let targetPath = cleanPath;
                 if (targetPath.startsWith(`${b}/`)) targetPath = targetPath.slice(b.length + 1);
-                const { data: removed } = await db.storage.from(b).remove([targetPath]).catch(() => ({ data: null }));
-                if (Array.isArray(removed) && removed.length > 0) {
-                  storageDeleted += removed.length;
+                try {
+                  const { data: signedData, error: signErr } = await db.storage.from(b).createSignedUrl(targetPath, 60);
+                  if (!signErr && signedData?.signedUrl) {
+                    stillExistsInStorage = true;
+                    break;
+                  }
+                } catch {
+                  // Absent from this bucket
                 }
               }
             }
+
+            if (table === 'progress_photos' && stillExistsInStorage) {
+              return res.status(502).json({
+                success: false,
+                error: 'Could not confirm storage removal of this progress photo. Database record was preserved for retry.',
+              });
+            }
           }
-        } catch {
-          // Non-blocking storage cleanup on row delete
         }
       }
 
@@ -8976,6 +9494,31 @@ app.post('/api/entity/sync', async (req, res) => {
     if (table === 'profiles') {
       for (const pf of PROTECTED_PROFILE_FIELDS) {
         delete rawObj[pf];
+      }
+      if ('dob' in rawObj && rawObj.dob !== null && String(rawObj.dob).trim() !== '') {
+        const parsedSyncDob = parseStrictDob(rawObj.dob);
+        if (!parsedSyncDob || parsedSyncDob.age > 120) {
+          return res.status(400).json({
+            success: false,
+            code: 'auth/invalid-dob',
+            error: 'Please provide a valid date of birth (YYYY-MM-DD).',
+          });
+        }
+        if (parsedSyncDob.age < 13) {
+          return res.status(403).json({
+            success: false,
+            code: 'COPPA_UNDER_13',
+            error: 'Users must be at least 13 years old.',
+          });
+        }
+      }
+      const syncedProfileAge = computeAgeFromInputs(rawObj);
+      if (syncedProfileAge !== null && (syncedProfileAge < 13 || syncedProfileAge > 120)) {
+        return res.status(403).json({
+          success: false,
+          code: 'COPPA_UNDER_13',
+          error: 'Users must be at least 13 years old.',
+        });
       }
     } else {
       rawObj.user_id = ownerUid;
@@ -9286,6 +9829,31 @@ app.post('/api/auth/update-metadata', async (req, res) => {
     const rawMeta = req.body?.metadata && typeof req.body.metadata === 'object' ? { ...req.body.metadata } : {};
     for (const pf of PROTECTED_PROFILE_FIELDS) {
       delete rawMeta[pf];
+    }
+    if ('dob' in rawMeta && rawMeta.dob !== null && String(rawMeta.dob).trim() !== '') {
+      const parsedMetaDob = parseStrictDob(rawMeta.dob);
+      if (!parsedMetaDob || parsedMetaDob.age > 120) {
+        return res.status(400).json({
+          success: false,
+          code: 'auth/invalid-dob',
+          error: 'Please provide a valid date of birth (YYYY-MM-DD).',
+        });
+      }
+      if (parsedMetaDob.age < 13) {
+        return res.status(403).json({
+          success: false,
+          code: 'auth/underage-coppa',
+          error: 'Users must be at least 13 years old.',
+        });
+      }
+    }
+    const metaAge = computeAgeFromInputs(rawMeta);
+    if (metaAge !== null && (metaAge < 13 || metaAge > 120)) {
+      return res.status(403).json({
+        success: false,
+        code: 'auth/underage-coppa',
+        error: 'Users must be at least 13 years old.',
+      });
     }
     if (Object.keys(rawMeta).length === 0) {
       return res.json({ success: true });

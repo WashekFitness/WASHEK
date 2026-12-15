@@ -91,7 +91,7 @@ export default function Terms() {
             and expressly authorize {LEGAL_CONFIG.entityName} to collect, store in the cloud, cache locally on your device for offline use, and transmit to our named infrastructure, payment, nutrition-lookup, and AI providers (including Supabase, Stripe, Google Gemini, OpenFoodFacts, and email/hosting providers) the profile details, health/injury notes, workout logs, meal logs/photos, barcodes, Form Lab clips, progress photos, and Coach Kael conversations you submit, strictly for the purposes disclosed in the Privacy Policy.
           </p>
           <p className="text-xs">
-            <strong>Minimum Age (COPPA):</strong> You must be at least {LEGAL_CONFIG.minimumAge} years old to create an account or use {LEGAL_CONFIG.brandName}. If you are between {LEGAL_CONFIG.minimumAge} and {LEGAL_CONFIG.adultAge - 1} years old (or below the age of majority in your jurisdiction), you represent and warrant that your parent or legal guardian has reviewed these Terms and the Privacy Policy, agreed to them on your behalf, and consented to both your physical training use and the data processing described herein.
+            <strong>Minimum Age (COPPA) &amp; Feature Age Restrictions:</strong> You must be at least {LEGAL_CONFIG.minimumAge} years old to create an account or use {LEGAL_CONFIG.brandName}. If you are between {LEGAL_CONFIG.minimumAge} and {LEGAL_CONFIG.adultAge - 1} years old (or below the age of majority in your jurisdiction), you represent and warrant that your parent or legal guardian has reviewed these Terms and the Privacy Policy, agreed to them on your behalf, and consented to both your physical training use and the data processing described herein. AI Progress Photo Analysis is strictly restricted to users 18 years of age and older, while minor athletes (13–17) maintain manual photo storage and safe minimum nutrition floors.
           </p>
         </CardContent>
       </Card>
@@ -144,14 +144,14 @@ export default function Terms() {
         </CardHeader>
         <CardContent className="text-sm text-muted-foreground space-y-2.5 leading-relaxed">
           <p>
-            Coach Kael, adaptive 12-week programming, Form Lab video reviews, progress photo analysis, UI translations, and food/barcode scanners rely on probabilistic AI models and external nutritional databases.
+            Coach Kael, adaptive 12-week programming, Form Lab video reviews, progress photo feedback, UI translations, and food/barcode scanners rely on probabilistic AI models and external nutritional databases for educational fitness guidance only.
           </p>
           <ul className="space-y-1.5 list-disc list-inside text-xs">
             <li>
               <strong>Verification &amp; Equipment Safety:</strong> AI-generated sets, reps, exercises, substitutions, and loads are informational suggestions only. You must verify safe collar/rack/bar setup, spotters, and appropriate load selection before performing any movement.
             </li>
             <li>
-              <strong>Body Composition, Biometric &amp; Form Metrics:</strong> Body-fat percentage estimates, posture/alignment scores, rep counts, and hold durations generated from Progress Photos or Form Lab clips are algorithmic approximations, not clinical, medical, diagnostic, or certified biometric measurements.
+              <strong>Visual Fitness Coaching &amp; Form Metrics:</strong> Posture cues, symmetry observations, alignment scores, rep counts, and hold durations generated from Progress Photos or Form Lab clips are algorithmic fitness observations—not medical diagnoses, body-fat lab measurements, or healthcare advice. Photos submitted for AI feedback are processed transiently via Google&apos;s Gemini Paid API without persistent storage on Google servers and without AI model training.
             </li>
             <li>
               <strong>Food Scans, Barcodes &amp; Allergens:</strong> Calorie and macro outputs from meal photos or barcode lookups (including OpenFoodFacts queries) are estimates and may contain omissions or database inaccuracies. Always inspect physical packaging and ingredient labels for allergens, intolerances, or medical dietary requirements.

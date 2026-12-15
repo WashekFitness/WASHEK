@@ -13,6 +13,7 @@ import {
 
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
+import { Skeleton } from '@/components/ui/skeleton';
 
 import {
   supabase,
@@ -56,7 +57,7 @@ const freePlan = {
   icon: ShieldCheck,
   color: 'text-muted-foreground',
   borderColor: 'border-border/60',
-  bgColor: 'bg-card/75 backdrop-blur-md',
+  bgColor: 'bg-card/95',
   badge: null,
   features: [
     '100 Coach Kael messages/month',
@@ -252,8 +253,27 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
   const [error, setError] = useState('');
   const [cardError, setCardError] = useState(null); // { planKey, message, needsReauth }
   const [pendingCheckoutLink, setPendingCheckoutLink] = useState(null); // { planKey, url }
-  const [localizedPrices, setLocalizedPrices] = useState(() => ({ ...STRIPE_DEFAULT_PRICES }));
-  const [loadingPrices, setLoadingPrices] = useState(false);
+  const [localizedPrices, setLocalizedPrices] = useState(() => {
+    try {
+      const cached = localStorage.getItem('washek_stripe_prices_cache');
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        if (parsed && typeof parsed === 'object') {
+          return { ...STRIPE_DEFAULT_PRICES, ...parsed };
+        }
+      }
+    } catch {
+      // fallback to defaults
+    }
+    return { ...STRIPE_DEFAULT_PRICES };
+  });
+  const [loadingPrices, setLoadingPrices] = useState(() => {
+    try {
+      return !localStorage.getItem('washek_stripe_prices_cache');
+    } catch {
+      return false;
+    }
+  });
   const [loadingSubscription, setLoadingSubscription] = useState(true);
   const [acceptedAutoRenewal, setAcceptedAutoRenewal] = useState(false);
   const checkoutPollTimerRef = useRef(null);
@@ -277,10 +297,20 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
         if (!active) return;
         if (res?.pricesByTier) {
           setLocalizedPrices(res.pricesByTier);
+          try {
+            localStorage.setItem('washek_stripe_prices_cache', JSON.stringify(res.pricesByTier));
+          } catch {
+            // ignore cache error
+          }
         }
       })
       .catch(() => {
         // Keep canonical Stripe tier prices on transient network error
+      })
+      .finally(() => {
+        if (active) {
+          setLoadingPrices(false);
+        }
       });
 
     return () => {
@@ -1055,11 +1085,6 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
 
   return (
     <div className="space-y-4 relative">
-      {/* Ambient background glows for luminous luxury aesthetic */}
-      <div className="absolute -top-10 left-1/2 -translate-x-1/2 w-96 h-96 bg-primary/20 rounded-full blur-[120px] pointer-events-none" />
-      <div className="absolute top-1/2 -left-20 w-80 h-80 bg-emerald-500/15 rounded-full blur-[100px] pointer-events-none" />
-      <div className="absolute bottom-10 -right-20 w-80 h-80 bg-amber-500/15 rounded-full blur-[100px] pointer-events-none" />
-
       {error && (
         <div className="flex items-start gap-2 rounded-xl border border-destructive/30 bg-destructive/5 p-3 text-sm relative z-10">
           <XCircle className="mt-0.5 h-4 w-4 shrink-0 text-destructive" />
@@ -1079,7 +1104,7 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
           FREE PLAN (BASELINE)
           ========================================================= */}
       <Card
-        className={`p-5 rounded-3xl border ${freePlan.borderColor} ${freePlan.bgColor} shadow-sm relative overflow-hidden backdrop-blur-xl z-10`}
+        className={`p-5 rounded-3xl border ${freePlan.borderColor} ${freePlan.bgColor} shadow-sm relative overflow-hidden z-10`}
       >
         <div className="flex items-center justify-between mb-4">
           <div className="flex items-center gap-2.5">
@@ -1171,12 +1196,18 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
               {/* Price: Cleanly isolated on right with zero overlapping badges */}
               <div className="text-right shrink-0">
                 <div className="flex items-baseline justify-end gap-0.5">
-                  <span className={`font-heading font-black text-2xl sm:text-3xl ${plan.color} tracking-tight`}>
-                    {displayPrice}
-                  </span>
-                  <span className="text-xs text-muted-foreground font-medium">
-                    {plan.period}
-                  </span>
+                  {loadingPrices && !localizedPrice ? (
+                    <Skeleton className="h-8 w-20 rounded-lg" />
+                  ) : (
+                    <>
+                      <span className={`font-heading font-black text-2xl sm:text-3xl ${plan.color} tracking-tight`}>
+                        {displayPrice}
+                      </span>
+                      <span className="text-xs text-muted-foreground font-medium">
+                        {plan.period}
+                      </span>
+                    </>
+                  )}
                 </div>
               </div>
             </div>
@@ -1187,7 +1218,7 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
                   key={feature}
                   className="flex items-start gap-2.5 text-xs text-foreground/90 font-medium"
                 >
-                  <Check className={`w-3.5 h-3.5 mt-0.5 ${plan.color} flex-shrink-0 drop-shadow-[0_0_6px_rgba(59,130,246,0.4)]`} />
+                  <Check className={`w-3.5 h-3.5 mt-0.5 ${plan.color} flex-shrink-0`} />
                   <span>{feature}</span>
                 </li>
               ))}
@@ -1200,7 +1231,12 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
             )}
 
             {/* Plan Button or Locked Down Current Tier */}
-            {isCurrent ? (
+            {loadingSubscription && !hasLoadedOnceRef.current && currentPlan === 'free' ? (
+              <div className="space-y-2.5">
+                <Skeleton className="h-12 w-full rounded-xl" />
+                <Skeleton className="h-11 w-full rounded-xl" />
+              </div>
+            ) : isCurrent ? (
               <div className="w-full h-11 rounded-xl bg-secondary/80 border border-border/80 flex items-center justify-center gap-2 font-heading font-bold text-xs text-foreground tracking-wider uppercase shadow-sm">
                 <Check className="w-4 h-4 text-emerald-400" />
                 Current Plan · Active

@@ -4,32 +4,11 @@ const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers':
     'authorization, x-client-info, apikey, content-type',
-  'Access-Control-Allow-Methods':
-    'POST, OPTIONS',
+  'Access-Control-Allow-Methods': 'POST, OPTIONS',
 };
 
-const OPENROUTER_URL =
-  'https://openrouter.ai/api/v1/chat/completions';
 const MEDIA_BUCKET =
-  Deno.env.get('SUPABASE_MEDIA_BUCKET') ||
-  'user-media';
-
-/*
- * Explicit FREE fallback chain (September 2026).
- * Provider-level fallback stays enabled so each model can still
- * fail over between providers.
- */
-const FREE_TEXT_MODELS = [
-  'google/gemma-4-26b-a4b-it:free',
-  'google/gemma-4-31b-it:free',
-  'nvidia/nemotron-3-super-120b-a12b:free',
-];
-
-const FREE_VISION_MODELS = [
-  'google/gemma-4-26b-a4b-it:free',
-  'google/gemma-4-31b-it:free',
-  'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free',
-];
+  Deno.env.get('SUPABASE_MEDIA_BUCKET') || 'user-media';
 
 const ALLOWED_TYPES = new Set([
   'general',
@@ -45,7 +24,7 @@ const ALLOWED_TYPES = new Set([
   'food_barcode',
 ]);
 
-const VISUAL_TYPES = new Set([
+const VISION_MEDIA_REQUIRED_TYPES = new Set([
   'form_analysis',
   'progress_photo',
   'food_scan',
@@ -56,14 +35,12 @@ const STRICT_JSON_TYPES = new Set([
   'structure',
   'microcycle',
   'live_workout_adjustment',
+  'form_analysis',
+  'food_scan',
+  'food_barcode',
+  'progress_photo',
+  'weekly_update',
 ]);
-
-function getResponseFormat(type: string) {
-  if (type === 'microcycle' || STRICT_JSON_TYPES.has(type)) {
-    return { type: 'json_object' };
-  }
-  return null;
-}
 
 const SERVER_FEATURE_PLANS: Record<string, string> = {
   form_analysis: 'elite',
@@ -72,22 +49,52 @@ const SERVER_FEATURE_PLANS: Record<string, string> = {
   food_barcode: 'progress',
 };
 
-const PLAN_HIERARCHY = [
-  'free',
-  'progress',
-  'performance',
-  'elite',
-];
+const PLAN_HIERARCHY = ['free', 'progress', 'performance', 'elite'];
+const DAILY_AI_LIMIT_BY_PLAN: Record<string, number> = {
+  free: 80,
+  progress: 160,
+  performance: 260,
+  elite: 450,
+};
 
-const FULLY_ACTIVE_STATUSES = new Set([
-  'active',
-  'trialing',
-]);
+const FULLY_ACTIVE_STATUSES = new Set(['active', 'trialing']);
+const GRACE_ELIGIBLE_STATUSES = new Set(['past_due', 'unpaid']);
 
-const GRACE_ELIGIBLE_STATUSES = new Set([
-  'past_due',
-  'unpaid',
-]);
+// Strict server-side system instructions enforcing medical, safety, eating-disorder, and objective coaching boundaries
+const SYSTEM_INSTRUCTIONS: Record<string, string> = {
+  kael:
+    'You are Coach Kael, an educational fitness and nutrition coach for WASHEK. ' +
+    'SAFETY & NON-MEDICAL BOUNDARIES (MANDATORY): Provide strictly educational fitness, exercise technique, recovery, and general nutrition guidance. ' +
+    'You MUST REFUSE requests to provide medical diagnoses, physical-therapy or injury rehabilitation prescriptions, prescription medication/supplement/PED/steroid dosing advice, or extreme calorie restriction / eating-disorder / disordered weight-loss behaviors. ' +
+    'When a user describes pain, an injury, a medical symptom, or asks for medical/clinical guidance, clearly decline medical diagnosis and advise them to consult a licensed physician or qualified healthcare professional.',
+  progress_photo:
+    'You are Coach Kael performing objective fitness photo coaching for WASHEK. ' +
+    'STRICT NON-MEDICAL & SAFETY BOUNDARIES (MANDATORY): Restrict your feedback strictly to objective fitness coaching observations: ' +
+    'posture and alignment cues, lighting/camera/pose consistency across check-in photos, visible muscular balance/symmetry/conditioning trends, and constructive workout programming adjustments. ' +
+    'You MUST NOT estimate medical or diagnostic body-fat percentages, diagnose skin, orthopedic, or medical conditions, encourage extreme thinness, or recommend crash diets or extreme caloric restriction. ' +
+    'STRICT OUTPUT MANDATE: Return valid raw JSON ONLY adhering strictly to the schema without markdown code fences or preambles.',
+  form_analysis:
+    'You are WASHEK Form Lab\'s biomechanics coach providing objective educational technique analysis (never medical diagnoses). ' +
+    'Score across the full 1-100 scale using weighted biomechanics without artificial ceilings or floors; never double-count mistakes or judge unassessable camera-blocked features. ' +
+    'Count ONLY confirmed completed rep cycles (never partial reps, duplicates, shakes, or bystanders; 0 if none). ' +
+    'For static holds, set rep_count to null and measure ONLY confirmed valid alignment hold seconds (never elapsed video duration). ' +
+    'Ensure written issues and assessment match the numerical score, and return valid raw JSON ONLY.',
+  food_scan:
+    'You are a sports nutrition analyst estimating visible meal portions and macronutrients for educational tracking only. ' +
+    'Never give medical dietary prescriptions or encourage extreme calorie restriction. Return valid raw JSON ONLY.',
+  food_barcode:
+    'You are a nutrition label analyst transcribing Nutrition Facts per serving. Return valid raw JSON ONLY.',
+  microcycle:
+    'You are WASHEK exercise programming engine. Prioritize athlete safety, joint recovery, deload weeks, and volume ceilings. Return valid raw JSON ONLY.',
+  structure:
+    'You are WASHEK workout architecture engine. Prioritize safe balanced splits and recovery. Return valid raw JSON ONLY.',
+  weekly_update:
+    'You are Coach Kael summarizing weekly fitness and nutrition trends strictly for educational coaching. Return valid raw JSON ONLY.',
+  live_workout:
+    'You are Coach Kael providing educational exercise technique and pacing cues during a workout.',
+  live_workout_adjustment:
+    'You are Coach Kael providing safe educational exercise substitutions or volume reductions. Return valid raw JSON ONLY.',
+};
 
 function json(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -99,9 +106,6 @@ function json(body: unknown, status = 200) {
   });
 }
 
-/* ============================================================
- * SUPABASE AUTH
- * ============================================================ */
 function getSupabaseAnonKey() {
   const publishableKeysRaw = Deno.env.get('SUPABASE_PUBLISHABLE_KEYS');
   if (publishableKeysRaw) {
@@ -109,7 +113,7 @@ function getSupabaseAnonKey() {
       const keys = JSON.parse(publishableKeysRaw);
       if (keys?.default) return keys.default;
     } catch {
-      // Fall through.
+      // ignore
     }
   }
   return Deno.env.get('SUPABASE_ANON_KEY') || '';
@@ -131,9 +135,7 @@ async function requireUser(req: Request) {
   const supabaseUrl = Deno.env.get('SUPABASE_URL');
   const supabaseKey = getSupabaseAnonKey();
   if (!supabaseUrl || !supabaseKey) {
-    throw new Error(
-      'Supabase function authentication is not configured.'
-    );
+    throw new Error('Supabase function authentication is not configured.');
   }
   const client = createClient(supabaseUrl, supabaseKey, {
     global: { headers: { Authorization: authHeader } },
@@ -142,12 +144,9 @@ async function requireUser(req: Request) {
   if (error || !data.user) {
     throw new Error('Not authenticated.');
   }
-  return data.user;
+  return { user: data.user, client, authHeader, supabaseUrl };
 }
 
-/* ============================================================
- * SUBSCRIPTION AUTHORIZATION
- * ============================================================ */
 function normalizePlan(value: unknown) {
   const plan = String(value || 'free').trim().toLowerCase();
   return PLAN_HIERARCHY.includes(plan) ? plan : 'free';
@@ -156,159 +155,57 @@ function normalizePlan(value: unknown) {
 function hasRequiredPlan(userPlan: string, requiredPlan: string) {
   const userIndex = PLAN_HIERARCHY.indexOf(userPlan);
   const requiredIndex = PLAN_HIERARCHY.indexOf(requiredPlan);
-  return (
-    userIndex >= 0 &&
-    requiredIndex >= 0 &&
-    userIndex >= requiredIndex
-  );
+  return userIndex >= 0 && requiredIndex >= 0 && userIndex >= requiredIndex;
 }
 
-async function syncPlanFromStripeForAi(params: {
-  userId: string;
-  email?: string | null;
-  profile: any;
-  supabaseUrl: string;
-}) {
-  const stripeKey = Deno.env.get('STRIPE_SECRET_KEY') || '';
-  const serviceRoleKey = getServiceRoleKey();
-  if (!stripeKey) return null;
-
-  const stripeFetch = async (path: string) => {
-    const res = await fetch(`https://api.stripe.com/v1/${path}`, {
-      headers: { Authorization: `Bearer ${stripeKey}` },
-    });
-    if (!res.ok) return null;
-    return res.json().catch(() => null);
-  };
-
-  const priceIdMap: Record<string, string> = {
-    'price_1TTYrbRuQpZftYKRoSyLbQ0c': 'progress',
-    'price_1TTYs8RuQpZftYKR8ZzpNg7x': 'performance',
-    'price_1UMu52RuQpZftYKRmxHnmglG': 'elite',
-    'price_1TTYsWRuQpZftYKRKIm8V10E': 'elite',
-  };
-  const mapEnv = (envName: string, tier: string) => {
-    const val = (Deno.env.get(envName) || '').trim();
-    if (val) priceIdMap[val] = tier;
-  };
-  mapEnv('STRIPE_PRICE_PROGRESS', 'progress');
-  mapEnv('STRIPE_PRICE_PERFORMANCE', 'performance');
-  mapEnv('STRIPE_PRICE_ELITE', 'elite');
-
-  const mapStripeSubPlan = (sub: any): string | null => {
-    const metaPlan = String(sub?.metadata?.plan || '').toLowerCase().trim();
-    if (PLAN_HIERARCHY.includes(metaPlan) && metaPlan !== 'free') return metaPlan;
-    const priceItem = sub?.items?.data?.[0]?.price;
-    const pid = priceItem?.id ? String(priceItem.id).trim() : '';
-    if (pid && priceIdMap[pid]) return priceIdMap[pid];
-    const amt = Number(priceItem?.unit_amount ?? 0);
-    if (amt === 999) return 'progress';
-    if (amt === 1799) return 'performance';
-    if (amt === 3499) return 'elite';
-    return null;
-  };
-
-  const cancelMs =
-    params.profile?.subscription_cancelled_at &&
-    (params.profile?.subscription_plan === 'free' || params.profile?.subscription_status === 'canceled')
-      ? Date.parse(String(params.profile.subscription_cancelled_at)) || 0
-      : 0;
-
-  const isCreatedAfterCancel = (createdSec: unknown) => {
-    const ms = Number(createdSec || 0) * 1000;
-    return !(cancelMs > 0 && ms > 0 && ms <= cancelMs);
-  };
-
-  const candidateCustomerIds = new Set<string>();
-  if (params.profile?.stripe_customer_id && String(params.profile.stripe_customer_id).startsWith('cus_')) {
-    candidateCustomerIds.add(String(params.profile.stripe_customer_id));
-  }
-
-  const entitledSubs: any[] = [];
-  if (params.profile?.stripe_subscription_id && String(params.profile.stripe_subscription_id).startsWith('sub_')) {
-    const directSub = await stripeFetch(`subscriptions/${encodeURIComponent(String(params.profile.stripe_subscription_id))}`);
-    const st = String(directSub?.status || '').toLowerCase().trim();
-    if ((FULLY_ACTIVE_STATUSES.has(st) || GRACE_ELIGIBLE_STATUSES.has(st)) && isCreatedAfterCancel(directSub?.created)) {
-      entitledSubs.push(directSub);
-    }
-  }
-
-  const cleanEmail = params.email ? String(params.email).toLowerCase().trim() : '';
-  if (entitledSubs.length === 0 && cleanEmail) {
-    const listRes = await stripeFetch(`customers?email=${encodeURIComponent(cleanEmail)}&limit=10`);
-    for (const c of listRes?.data || []) {
-      if (c?.id && !c.deleted) candidateCustomerIds.add(c.id);
-    }
-    for (const custId of candidateCustomerIds) {
-      const subsRes = await stripeFetch(`subscriptions?customer=${encodeURIComponent(custId)}&status=all&limit=10`);
-      for (const s of subsRes?.data || []) {
-        const st = String(s?.status || '').toLowerCase().trim();
-        if ((FULLY_ACTIVE_STATUSES.has(st) || GRACE_ELIGIBLE_STATUSES.has(st)) && isCreatedAfterCancel(s?.created)) {
-          entitledSubs.push(s);
-        }
+function computeVerifiedProfileAge(profile: any): number | null {
+  if (!profile || typeof profile !== 'object') return null;
+  if (profile.dob) {
+    const dobMs = Date.parse(String(profile.dob));
+    if (Number.isFinite(dobMs)) {
+      const dobDate = new Date(dobMs);
+      const now = new Date();
+      let years = now.getUTCFullYear() - dobDate.getUTCFullYear();
+      const monthDiff = now.getUTCMonth() - dobDate.getUTCMonth();
+      if (monthDiff < 0 || (monthDiff === 0 && now.getUTCDate() < dobDate.getUTCDate())) {
+        years -= 1;
       }
+      if (years >= 0 && years <= 125) return years;
     }
   }
-
-  if (entitledSubs.length === 0) return null;
-
-  let bestPlan = 'free';
-  let bestStatus = 'inactive';
-  let bestSub: any = null;
-  for (const s of entitledSubs) {
-    const mapped = mapStripeSubPlan(s);
-    if (mapped && (bestPlan === 'free' || hasRequiredPlan(mapped, bestPlan))) {
-      bestPlan = mapped;
-      bestStatus = String(s?.status || 'active').toLowerCase().trim();
-      bestSub = s;
+  if (profile.birth_year != null) {
+    const by = Number(profile.birth_year);
+    const currentYear = new Date().getUTCFullYear();
+    if (Number.isFinite(by) && by > 1900 && by <= currentYear) {
+      return currentYear - by;
     }
   }
-
-  if (bestPlan === 'free' || !bestSub) return null;
-
-  if (serviceRoleKey) {
-    try {
-      const admin = createClient(params.supabaseUrl, serviceRoleKey);
-      const custId = typeof bestSub.customer === 'string' ? bestSub.customer : bestSub.customer?.id || null;
-      const priceId = bestSub?.items?.data?.[0]?.price?.id || null;
-      await admin
-        .from('profiles')
-        .update({
-          subscription_plan: bestPlan,
-          subscription_status: bestStatus,
-          subscription_cancelled_at: null,
-          stripe_subscription_id: bestSub.id,
-          ...(custId ? { stripe_customer_id: custId } : {}),
-          ...(priceId ? { stripe_price_id: priceId } : {}),
-          updated_at: new Date().toISOString(),
-        })
-        .eq('id', params.userId);
-    } catch {
-      // ignore non-fatal DB sync error
+  if (profile.age != null) {
+    const numAge = Number(profile.age);
+    if (Number.isFinite(numAge) && numAge > 0 && numAge <= 125) {
+      return Math.floor(numAge);
     }
   }
-
-  return { plan: bestPlan, status: bestStatus };
+  return null;
 }
 
-async function getUserPlan(req: Request, user: any) {
-  const authHeader = req.headers.get('Authorization');
-  const supabaseUrl = Deno.env.get('SUPABASE_URL');
-  const supabaseKey = getSupabaseAnonKey();
-  if (!authHeader || !supabaseUrl || !supabaseKey) {
-    throw new Error(
-      'Supabase function authentication is not configured.'
-    );
-  }
-  const client = createClient(supabaseUrl, supabaseKey, {
-    global: { headers: { Authorization: authHeader } },
-  });
+async function getUserProfileAndPlan(
+  supabaseUrl: string,
+  authHeader: string,
+  user: any
+) {
   const serviceRoleKey = getServiceRoleKey();
-  const lookupClient = serviceRoleKey ? createClient(supabaseUrl, serviceRoleKey) : client;
+  const supabaseKey = getSupabaseAnonKey();
+  const lookupClient = serviceRoleKey
+    ? createClient(supabaseUrl, serviceRoleKey)
+    : createClient(supabaseUrl, supabaseKey, {
+        global: { headers: { Authorization: authHeader } },
+      });
+
   const { data, error } = await lookupClient
     .from('profiles')
     .select(
-      'id, email, subscription_plan, subscription_status, subscription_grace_until, subscription_cancelled_at, stripe_subscription_id, stripe_customer_id'
+      'id, email, age, birth_year, dob, subscription_plan, subscription_status, subscription_grace_until, subscription_cancelled_at, stripe_subscription_id, stripe_customer_id'
     )
     .eq('id', user.id)
     .maybeSingle();
@@ -318,7 +215,7 @@ async function getUserPlan(req: Request, user: any) {
       userId: user.id,
       message: error.message,
     });
-    throw new Error('Unable to verify subscription status.');
+    throw new Error('Unable to verify account status.');
   }
 
   const status = String(data?.subscription_status || '').toLowerCase();
@@ -331,65 +228,46 @@ async function getUserPlan(req: Request, user: any) {
     !Number.isNaN(graceUntil.getTime()) &&
     graceUntil.getTime() > Date.now();
 
-  const isEntitled =
-    FULLY_ACTIVE_STATUSES.has(status) || withinGracePeriod;
+  const isEntitled = FULLY_ACTIVE_STATUSES.has(status) || withinGracePeriod;
+  const plan = normalizePlan(isEntitled ? data?.subscription_plan : 'free');
+  const verifiedAge = computeVerifiedProfileAge(data);
 
-  const plan = normalizePlan(
-    isEntitled ? data?.subscription_plan : 'free'
-  );
-  return { plan, status, profile: data, supabaseUrl };
+  return { plan, status, profile: data, verifiedAge };
 }
 
-async function enforcePlanAccess(
-  req: Request,
-  user: any,
-  type: string,
-  body: any = {}
+async function enforceDailyAiRateLimit(
+  supabaseUrl: string,
+  authHeader: string,
+  userId: string,
+  plan: string
 ) {
-  let requiredPlan = SERVER_FEATURE_PLANS[type] || null;
-  if (type === 'live_workout_adjustment') {
-    const isPostWorkoutAdaptation =
-      Boolean(body?.schema?.properties?.adjusted_exercises) ||
-      Boolean(body?.response_json_schema?.properties?.adjusted_exercises) ||
-      (typeof body?.prompt === 'string' && body.prompt.includes('POST-WORKOUT FEEDBACK'));
-    requiredPlan = isPostWorkoutAdaptation ? 'progress' : 'elite';
-  }
+  const serviceRoleKey = getServiceRoleKey();
+  const supabaseKey = getSupabaseAnonKey();
+  const rpcClient = serviceRoleKey
+    ? createClient(supabaseUrl, serviceRoleKey)
+    : createClient(supabaseUrl, supabaseKey, {
+        global: { headers: { Authorization: authHeader } },
+      });
 
-  if (!requiredPlan) {
-    return { allowed: true, plan: null, requiredPlan: null };
-  }
+  const dailyLimit = DAILY_AI_LIMIT_BY_PLAN[normalizePlan(plan)] || 80;
+  const { data, error } = await rpcClient.rpc('claim_daily_ai_request', {
+    p_user_id: userId,
+    p_limit: dailyLimit,
+  });
 
-  let { plan, profile, supabaseUrl } = await getUserPlan(req, user);
-  if (!hasRequiredPlan(plan, requiredPlan)) {
-    const synced = await syncPlanFromStripeForAi({
-      userId: user.id,
-      email: user.email || profile?.email || null,
-      profile,
-      supabaseUrl,
-    }).catch(() => null);
-    if (synced?.plan && hasRequiredPlan(synced.plan, requiredPlan)) {
-      plan = synced.plan;
-    }
+  if (error) {
+    console.warn('[AI] Daily rate limit RPC note:', error.message);
+    return { allowed: true, used: 0, limit: dailyLimit, remaining: dailyLimit };
   }
-
-  if (!hasRequiredPlan(plan, requiredPlan)) {
-    return { allowed: false, plan, requiredPlan };
-  }
-  return { allowed: true, plan, requiredPlan };
+  return data;
 }
 
-/* ============================================================
- * KAEL MESSAGE QUOTA (SERVER-ENFORCED)
- * ============================================================ */
-async function claimKaelMessageServerSide(req: Request, timezone?: string) {
-  const authHeader = req.headers.get('Authorization');
-  const supabaseUrl = Deno.env.get('SUPABASE_URL');
+async function claimKaelMessageServerSide(
+  supabaseUrl: string,
+  authHeader: string,
+  timezone?: string
+) {
   const supabaseKey = getSupabaseAnonKey();
-  if (!authHeader || !supabaseUrl || !supabaseKey) {
-    throw new Error(
-      'Supabase function authentication is not configured.'
-    );
-  }
   const client = createClient(supabaseUrl, supabaseKey, {
     global: { headers: { Authorization: authHeader } },
   });
@@ -402,159 +280,133 @@ async function claimKaelMessageServerSide(req: Request, timezone?: string) {
     error = fallbackRes.error;
   }
   if (error) {
-    console.error('[AI] KAEL QUOTA RPC ERROR', {
-      message: error.message,
-    });
-    throw new Error(
-      'Unable to verify your Kael message quota. Please try again.'
-    );
+    throw new Error('Unable to verify your Kael message quota. Please try again.');
   }
   return data;
 }
 
-/* ============================================================
- * STORAGE / MEDIA
- * ============================================================ */
-function isHttpUrl(value: string) {
-  return /^https?:\/\//i.test(value);
-}
-function isDataUrl(value: string) {
-  return /^data:/i.test(value);
-}
-function looksLikeVideoUrl(value: string) {
-  return /\.(mp4|mpeg|mov|webm|m4v)(\?|$)/i.test(value);
+function uint8ToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
 }
 
-async function resolveStoragePath(rawValue: string, userId: string) {
+function normalizeStoragePathForUser(rawValue: string, userId: string): string | null {
   const value = String(rawValue || '').trim();
-  if (!value) throw new Error('Empty media path.');
+  if (!value) return null;
+  if (/^data:/i.test(value)) return null;
 
-  if (isDataUrl(value)) return value;
-
-  let bucketHint = '';
   let path = value;
   const objectMarker = '/storage/v1/object/';
   const markerIndex = path.indexOf(objectMarker);
-  if (markerIndex >= 0 && !path.includes('/storage/v1/object/sign/')) {
+  if (markerIndex >= 0) {
     const afterMarker = path.slice(markerIndex + objectMarker.length);
     const parts = afterMarker.split('/');
     if (parts.length >= 3) {
-      parts.shift();
-      bucketHint = parts.shift() || '';
-      if (parts.length > 0) {
-        path = decodeURIComponent(parts.join('/').split('?')[0]);
-      }
+      parts.shift(); // public | sign | authenticated
+      parts.shift(); // bucket
+      path = decodeURIComponent(parts.join('/').split('?')[0]);
     }
-  } else if (isHttpUrl(value)) {
-    return value;
+  } else if (/^https?:\/\//i.test(value)) {
+    return null;
   }
 
+  path = path.replace(/^\/+/, '');
   const expectedPrefix = `${userId}/`;
   if (!path.startsWith(expectedPrefix)) {
-    throw new Error(
-      'The requested media does not belong to the authenticated user.'
-    );
+    throw new Error('The requested media does not belong to the authenticated user.');
   }
+  return path;
+}
+
+/**
+ * Fetch private media strictly into ephemeral inlineData buffers inside the Edge Function
+ * (NEVER using signed URLs sent to external URLs and NEVER persisting files on Gemini Files API).
+ */
+async function buildGeminiInlineMediaParts(
+  rawFileUrls: unknown[],
+  supabaseUrl: string,
+  authHeader: string,
+  userId: string
+): Promise<Array<{ inlineData: { mimeType: string; data: string } }>> {
+  const parts: Array<{ inlineData: { mimeType: string; data: string } }> = [];
+  if (!Array.isArray(rawFileUrls) || rawFileUrls.length === 0) return parts;
 
   const serviceRoleKey = getServiceRoleKey();
-  const supabaseUrl = Deno.env.get('SUPABASE_URL');
-  if (!serviceRoleKey || !supabaseUrl) {
-    throw new Error(
-      'SERVICE_ROLE_KEY is not configured for private media access.'
-    );
-  }
+  const supabaseKey = getSupabaseAnonKey();
+  const storageClient = serviceRoleKey
+    ? createClient(supabaseUrl, serviceRoleKey)
+    : createClient(supabaseUrl, supabaseKey, {
+        global: { headers: { Authorization: authHeader } },
+      });
 
-  const admin = createClient(supabaseUrl, serviceRoleKey);
   const candidateBuckets = Array.from(
-    new Set([bucketHint, MEDIA_BUCKET, 'user-media', 'washek-media', 'media'].filter(Boolean))
+    new Set([MEDIA_BUCKET, 'user-media', 'washek-media', 'media'].filter(Boolean))
   );
 
-  let lastErrorMsg = '';
-  for (const bucket of candidateBuckets) {
-    const { data, error } = await admin.storage
-      .from(bucket)
-      .createSignedUrl(path, 3600);
-    if (!error && data?.signedUrl) {
-      return data.signedUrl;
-    }
-    if (error?.message) lastErrorMsg = error.message;
-  }
+  const maxFiles = rawFileUrls.length > 8 ? 20 : 8;
+  for (const item of rawFileUrls.slice(0, maxFiles)) {
+    const raw = String(item || '').trim();
+    if (!raw) continue;
 
-  console.error('[AI] STORAGE SIGNED URL ERROR', {
-    path,
-    candidateBuckets,
-    message: lastErrorMsg || 'No signed URL returned.',
-  });
-  throw new Error(
-    `Unable to access uploaded media: ${
-      lastErrorMsg || 'signed URL could not be created.'
-    }`
-  );
-}
-
-async function resolveAllMedia(fileUrls: unknown[], userId: string) {
-  if (!Array.isArray(fileUrls)) return [];
-  const limited = fileUrls
-    .slice(0, 8)
-    .map((value) => String(value || '').trim())
-    .filter(Boolean);
-
-  const resolved: string[] = [];
-  for (const value of limited) {
-    resolved.push(await resolveStoragePath(value, userId));
-  }
-  return resolved;
-}
-
-/* ============================================================
- * OPENROUTER MESSAGE BUILDING
- * ============================================================ */
-function buildMessageContent(prompt: string, fileUrls: string[]) {
-  if (!fileUrls?.length) return prompt;
-
-  const content: Array<Record<string, unknown>> = [
-    { type: 'text', text: prompt },
-  ];
-
-  for (const rawUrl of fileUrls) {
-    const url = String(rawUrl || '').trim();
-    if (!url) continue;
-    const lower = url.toLowerCase();
-
-    if (lower.startsWith('data:video/')) {
-      content.push({ type: 'video_url', video_url: { url } });
+    if (raw.startsWith('data:')) {
+      const match = raw.match(/^data:([^;,]*)(?:;[^,]*)?;base64,(.+)$/i);
+      if (match && match[2]) {
+        const mimeType =
+          match[1] && match[1].includes('/') ? match[1] : 'image/jpeg';
+        parts.push({
+          inlineData: {
+            mimeType,
+            data: match[2].replace(/\s+/g, ''),
+          },
+        });
+      }
       continue;
     }
-    if (lower.startsWith('data:image/')) {
-      content.push({ type: 'image_url', image_url: { url } });
-      continue;
-    }
-    if (looksLikeVideoUrl(lower)) {
-      content.push({ type: 'video_url', video_url: { url } });
-      continue;
-    }
-    content.push({ type: 'image_url', image_url: { url } });
-  }
-  return content;
-}
 
-/* ============================================================
- * RESPONSE PARSING
- * ============================================================ */
-function extractText(responseJson: any) {
-  const message = responseJson?.choices?.[0]?.message;
-  const content = message?.content;
-  if (typeof content === 'string') return content.trim();
-  if (Array.isArray(content)) {
-    return content
-      .map((part) => {
-        if (typeof part === 'string') return part;
-        return part?.text || part?.content || '';
-      })
-      .join('')
-      .trim();
+    const storagePath = normalizeStoragePathForUser(raw, userId);
+    if (!storagePath) {
+      throw new Error('Only authenticated private user storage media or inline uploads are allowed.');
+    }
+
+    let downloadedBlob: Blob | null = null;
+    for (const bucket of candidateBuckets) {
+      let cleanPath = storagePath;
+      if (cleanPath.startsWith(`${bucket}/`)) {
+        cleanPath = cleanPath.slice(bucket.length + 1);
+      }
+      const { data: blob, error } = await storageClient.storage
+        .from(bucket)
+        .download(cleanPath);
+      if (!error && blob) {
+        downloadedBlob = blob;
+        break;
+      }
+    }
+
+    if (!downloadedBlob) {
+      throw new Error('Unable to access private storage photo for analysis.');
+    }
+
+    const arrayBuffer = await downloadedBlob.arrayBuffer();
+    const bytes = new Uint8Array(arrayBuffer);
+    const base64Data = uint8ToBase64(bytes);
+    const mimeType = downloadedBlob.type && downloadedBlob.type.includes('/')
+      ? downloadedBlob.type
+      : 'image/jpeg';
+
+    parts.push({
+      inlineData: {
+        mimeType,
+        data: base64Data,
+      },
+    });
   }
-  return '';
+
+  return parts;
 }
 
 function stripMarkdownCodeFence(value: string) {
@@ -565,323 +417,112 @@ function stripMarkdownCodeFence(value: string) {
     .trim();
 }
 
-/*
- * Defensive JSON recovery for free models.
- *
- * Free models frequently return one of these defective shapes:
- *
- *   {\n
- *   {
- *     "microcycle": { ... }
- *   }
- *
- *   {{ "microcycle": { ... } }}
- *
- *   Some prose then { "microcycle": { ... } }
- *
- * This parser:
- * 1. Tries normal JSON.parse
- * 2. Strips a single extra outer brace pair
- * 3. Finds every balanced {...} object and prefers the one
- *    that actually contains a "microcycle" key
- * 4. Falls back to the longest balanced object
- */
 function tryParseJson(value: string) {
-  let cleaned = stripMarkdownCodeFence(value);
+  const cleaned = stripMarkdownCodeFence(value);
   if (!cleaned) return null;
-
-  // Normalise common leading/trailing junk that free models add.
-  cleaned = cleaned
-    .replace(/^\s*\{\s*\{\s*/, '{') // leading {{\n  or {\n{
-    .replace(/\s*\}\s*\}\s*$/, '}') // trailing }}
-    .replace(/,\s*([}\]])/g, '$1')
-    .trim();
-
-  // 1. Straight parse.
   try {
     return JSON.parse(cleaned);
   } catch {
-    // continue
-  }
-
-  // 2. Exact {{ ... }} recovery (after the normalisation above this is rare).
-  if (cleaned.startsWith('{{') && cleaned.endsWith('}}')) {
-    try {
-      return JSON.parse(cleaned.slice(1, -1).trim());
-    } catch {
-      // continue
-    }
-  }
-
-  // 3. Collect every balanced JSON object.
-  const candidates: string[] = [];
-  let depth = 0;
-  let start = -1;
-  let inString = false;
-  let escaped = false;
-
-  for (let i = 0; i < cleaned.length; i += 1) {
-    const char = cleaned[i];
-    if (inString) {
-      if (escaped) {
-        escaped = false;
-        continue;
-      }
-      if (char === '\\') {
-        escaped = true;
-        continue;
-      }
-      if (char === '"') inString = false;
-      continue;
-    }
-    if (char === '"') {
-      inString = true;
-      continue;
-    }
-    if (char === '{') {
-      if (depth === 0) start = i;
-      depth += 1;
-      continue;
-    }
-    if (char === '}') {
-      if (depth > 0) depth -= 1;
-      if (depth === 0 && start >= 0) {
-        candidates.push(cleaned.slice(start, i + 1));
-        start = -1;
-      }
-    }
-  }
-
-  // Prefer objects that look like our microcycle payload.
-  const scored = candidates
-    .map((c) => {
+    const firstBrace = cleaned.indexOf('{');
+    const lastBrace = cleaned.lastIndexOf('}');
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
       try {
-        const obj = JSON.parse(c);
-        const hasMicrocycle =
-          obj &&
-          typeof obj === 'object' &&
-          obj.microcycle &&
-          Array.isArray(obj.microcycle.days);
-        return {
-          raw: c,
-          obj,
-          score: hasMicrocycle ? 2 : 1,
-          len: c.length,
-        };
+        return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
       } catch {
         return null;
       }
-    })
-    .filter(Boolean) as Array<{
-    raw: string;
-    obj: any;
-    score: number;
-    len: number;
-  }>;
-
-  scored.sort((a, b) => {
-    if (b.score !== a.score) return b.score - a.score;
-    return b.len - a.len;
-  });
-
-  if (scored.length > 0) {
-    return scored[0].obj;
+    }
+    return null;
   }
+}
 
-  // 4. Last-ditch: second opening brace → last closing brace
-  const firstBrace = cleaned.indexOf('{');
-  const secondBrace =
-    firstBrace >= 0 ? cleaned.indexOf('{', firstBrace + 1) : -1;
-  const lastBrace = cleaned.lastIndexOf('}');
-  if (secondBrace >= 0 && lastBrace > secondBrace) {
-    try {
-      return JSON.parse(cleaned.slice(secondBrace, lastBrace + 1));
-    } catch {
-      // check array below
+async function callGeminiDirect(params: {
+  apiKey: string;
+  type: string;
+  prompt: string;
+  mediaParts: Array<{ inlineData: { mimeType: string; data: string } }>;
+  systemInstruction?: string;
+  responseSchema?: any;
+}) {
+  const { apiKey, type, prompt, mediaParts, systemInstruction, responseSchema } = params;
+  const parts: Array<Record<string, unknown>> = [...mediaParts, { text: prompt }];
+  const isJson = STRICT_JSON_TYPES.has(type) || Boolean(responseSchema);
+  const model =
+    VISION_MEDIA_REQUIRED_TYPES.has(type) || type === 'microcycle' || type === 'structure'
+      ? 'gemini-4-hydrogen'
+      : 'gemini-3.5-flash-lite';
+
+  const generationConfig: Record<string, unknown> = {};
+  if (isJson) {
+    generationConfig.responseMimeType = 'application/json';
+    if (responseSchema && typeof responseSchema === 'object') {
+      generationConfig.responseSchema = responseSchema;
     }
   }
 
-  const firstBracket = cleaned.indexOf('[');
-  const lastBracket = cleaned.lastIndexOf(']');
-  if (firstBracket >= 0 && lastBracket > firstBracket) {
-    try {
-      return JSON.parse(cleaned.slice(firstBracket, lastBracket + 1));
-    } catch {
-      // no recoverable JSON
-    }
-  }
-
-  return null;
-}
-
-/* ============================================================
- * MODEL SELECTION
- * ============================================================ */
-function getModelsForRequest(type: string, hasMedia: boolean) {
-  if (hasMedia || VISUAL_TYPES.has(type)) {
-    return FREE_VISION_MODELS;
-  }
-  return FREE_TEXT_MODELS;
-}
-
-function getRetryBudget(type: string, hasMedia: boolean) {
-  if (type === 'microcycle') {
-    return {
-      maxAttempts: 2,
-      perAttemptMs: 65000,
-      abortMs: 60000,
-      sleepMs: 2000,
-    };
-  }
-  if (hasMedia) {
-    return {
-      maxAttempts: 3,
-      perAttemptMs: 20000,
-      abortMs: 16000,
-      sleepMs: 2000,
-    };
-  }
-  return {
-    maxAttempts: 4,
-    perAttemptMs: 20000,
-    abortMs: 16000,
-    sleepMs: 2000,
-  };
-}
-
-/* ============================================================
- * OPENROUTER ERROR HELPERS
- * ============================================================ */
-function getErrorMessage(raw: any, fallback: string) {
-  const message = raw?.error?.message || raw?.message || raw?.error;
-  if (typeof message === 'string') return message;
-  return fallback;
-}
-
-function shouldRetryStatus(status: number) {
-  return (
-    status === 408 ||
-    status === 409 ||
-    status === 425 ||
-    status === 429 ||
-    status === 500 ||
-    status === 502 ||
-    status === 503 ||
-    status === 504
-  );
-}
-
-function sleep(milliseconds: number) {
-  return new Promise((resolve) => setTimeout(resolve, milliseconds));
-}
-
-function withDeadline<T>(
-  promise: Promise<T>,
-  ms: number,
-  label: string
-): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      const timeoutError = new Error(`${label} timed out.`);
-      (timeoutError as any).status = 504;
-      reject(timeoutError);
-    }, ms);
-
-    promise
-      .then((value) => {
-        clearTimeout(timer);
-        resolve(value);
-      })
-      .catch((error) => {
-        clearTimeout(timer);
-        reject(error);
-      });
-  });
-}
-
-/* ============================================================
- * GOOGLE GEMINI & OPENROUTER REQUESTS
- * ============================================================ */
-async function callGoogleGemini(
-  apiKey: string,
-  type: string,
-  prompt: string,
-  fileUrls: string[]
-) {
-  const parts: Array<Record<string, unknown>> = [];
-
-  for (const rawUrl of fileUrls) {
-    const url = String(rawUrl || '').trim();
-    if (!url) continue;
-
-    if (url.startsWith('data:')) {
-      const match = url.match(/^data:([^;,]*)(?:;[^,]*)?;base64,(.+)$/i);
-      if (match && match[2]) {
-        const mime = match[1] && match[1].includes('/') ? match[1] : 'image/jpeg';
-        parts.push({
-          inlineData: {
-            mimeType: mime,
-            data: match[2],
-          },
-        });
-      }
-    } else if (url.startsWith('http://') || url.startsWith('https://')) {
-      try {
-        const res = await fetch(url);
-        if (res.ok) {
-          const buffer = await res.arrayBuffer();
-          const bytes = new Uint8Array(buffer);
-          let binary = '';
-          const chunkSize = 0x8000;
-          for (let i = 0; i < bytes.length; i += chunkSize) {
-            binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-          }
-          const base64 = btoa(binary);
-          const mimeType = res.headers.get('content-type') || 'image/jpeg';
-          parts.push({
-            inlineData: {
-              mimeType,
-              data: base64,
-            },
-          });
-        }
-      } catch (fetchErr) {
-        console.warn('[Gemini Edge] Image fetch error:', fetchErr);
-      }
-    }
-  }
-
-  parts.push({ text: prompt });
-
-  const isJson =
-    STRICT_JSON_TYPES.has(type) ||
-    type === 'microcycle' ||
-    type === 'live_workout_adjustment' ||
-    type === 'form_analysis' ||
-    type === 'food_scan' ||
-    type === 'food_barcode' ||
-    type === 'progress_photo' ||
-    type === 'weekly_update';
-
-  const body: Record<string, unknown> = {
+  const payload: Record<string, unknown> = {
     contents: [{ parts }],
-    generationConfig: isJson ? { responseMimeType: 'application/json' } : {},
+    generationConfig,
+    ...(systemInstruction
+      ? { systemInstruction: { parts: [{ text: systemInstruction }] } }
+      : {}),
   };
 
-  const response = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent?key=${apiKey}`,
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(body),
-    }
-  );
+  // Default Gemini safetySettings are left untouched (active at default protective thresholds).
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 45000);
 
-  const raw = await response.json();
+  let response: Response;
+  try {
+    response = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': 'aistudio-build',
+        },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      }
+    );
+  } finally {
+    clearTimeout(timer);
+    // Clear ephemeral inline image payload references promptly after sending
+    mediaParts.length = 0;
+  }
+
+  let raw = await response.json().catch(() => null);
+  if (!response.ok && model !== 'gemini-3.5-flash-lite') {
+    // Fallback to gemini-3.5-flash-lite cleanly without dropping safety protections
+    const fbRes = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': 'aistudio-build',
+        },
+        body: JSON.stringify(payload),
+      }
+    );
+    raw = await fbRes.json().catch(() => null);
+    if (!fbRes.ok) {
+      throw new Error(raw?.error?.message || `Gemini request failed (${fbRes.status}).`);
+    }
+    const fbParts = raw?.candidates?.[0]?.content?.parts || [];
+    const fbText = Array.isArray(fbParts)
+      ? fbParts
+          .filter((p: any) => !p?.thought && typeof p?.text === 'string')
+          .map((p: any) => p.text)
+          .join('')
+          .trim()
+      : '';
+    return { outputText: fbText, model: 'gemini-3.5-flash-lite', usage: raw?.usageMetadata || null };
+  }
+
   if (!response.ok) {
-    throw new Error(raw?.error?.message || `Google Gemini request failed with status ${response.status}`);
+    throw new Error(raw?.error?.message || `Gemini request failed (${response.status}).`);
   }
 
   const candidateParts = raw?.candidates?.[0]?.content?.parts || [];
@@ -892,237 +533,100 @@ async function callGoogleGemini(
         .join('')
         .trim()
     : '';
-  return {
-    outputText,
-    model: 'gemini-3.1-flash-lite',
-    usage: raw?.usageMetadata || null,
-  };
+
+  return { outputText, model, usage: raw?.usageMetadata || null };
 }
 
-async function callOpenRouter(
-  apiKey: string,
-  models: string[],
-  type: string,
-  prompt: string,
-  fileUrls: string[],
-  abortMs: number = 16000
-) {
-  const hasMedia = fileUrls.length > 0;
-  const responseFormat = hasMedia ? null : getResponseFormat(type);
-  const content = buildMessageContent(prompt, fileUrls);
-
-  const messages: Array<Record<string, unknown>> = [];
-  if (responseFormat) {
-    messages.push({
-      role: 'system',
-      content:
-        'Respond with a single valid JSON object and nothing else — no prose, no markdown code fences.',
-    });
-  }
-  messages.push({
-    role: 'user',
-    content,
-  });
-
-  const payload: Record<string, unknown> = {
-    models,
-    messages,
-    stream: false,
-    temperature: 0.2,
-    ...(responseFormat ? { response_format: responseFormat } : {}),
-    max_tokens:
-      type === 'microcycle'
-        ? 8000
-        : type === 'structure'
-          ? 2500
-          : type === 'form_analysis'
-            ? 3000
-            : type === 'food_scan'
-              ? 2500
-              : type === 'progress_photo'
-                ? 2500
-                : 4000,
-    provider: {
-      allow_fallbacks: true,
-    },
-  };
-
-  console.log('[AI] Trying OpenRouter FREE model fallback chain', {
-    type,
-    models,
-    mediaCount: fileUrls.length,
-  });
-
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), abortMs);
-
-  let response: Response;
-  try {
-    response = await fetch(OPENROUTER_URL, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
-        'HTTP-Referer':
-          Deno.env.get('OPENROUTER_SITE_URL') ||
-          'https://washekfitness.com',
-        'X-OpenRouter-Title':
-          Deno.env.get('OPENROUTER_SITE_NAME') || 'WASHEK',
-      },
-      body: JSON.stringify(payload),
-      signal: controller.signal,
-    });
-  } catch (error) {
-    const aborted = (error as any)?.name === 'AbortError';
-    const timeoutError = new Error(
-      aborted
-        ? 'OpenRouter request timed out.'
-        : error instanceof Error
-          ? error.message
-          : 'OpenRouter request failed.'
-    );
-    (timeoutError as any).status = aborted ? 504 : 502;
-    throw timeoutError;
-  } finally {
-    clearTimeout(timeout);
-  }
-
-  const raw = await response.json().catch(() => ({}));
-
-  if (!response.ok) {
-    console.error('[AI] OpenRouter error:', {
-      type,
-      models,
-      status: response.status,
-      error: raw,
-    });
-    const error = new Error(
-      getErrorMessage(
-        raw,
-        `OpenRouter request failed with status ${response.status}.`
-      )
-    );
-    (error as any).status = response.status;
-    (error as any).raw = raw;
-    throw error;
-  }
-
-  const outputText = extractText(raw);
-  if (!outputText) {
-    const error = new Error('OpenRouter returned no assistant content.');
-    (error as any).status = 502;
-    throw error;
-  }
-
-  console.log('[AI] OpenRouter success', {
-    type,
-    model: raw?.model || models[0],
-    requestedModels: models,
-    usage: raw?.usage || null,
-  });
-
-  return {
-    outputText,
-    model: raw?.model || models[0],
-    usage: raw?.usage || null,
-  };
-}
-
-/* ============================================================
- * MAIN FUNCTION
- * ============================================================ */
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') {
     return new Response('ok', { headers: corsHeaders });
   }
 
   try {
-    const user = await requireUser(req);
+    const { user, authHeader, supabaseUrl } = await requireUser(req);
     const body = await req.json();
     const type = String(body?.type || 'general');
     const prompt = String(body?.prompt || '').trim();
-    const rawFileUrls = Array.isArray(body?.file_urls)
-      ? body.file_urls
-      : [];
+    const rawFileUrls = Array.isArray(body?.file_urls) ? body.file_urls : [];
 
     if (!ALLOWED_TYPES.has(type)) {
-      return json(
-        {
-          success: false,
-          error: `Unsupported AI request type: ${type}`,
-        },
-        400
-      );
+      return json({ success: false, error: `Unsupported AI request type: ${type}` }, 400);
     }
     if (!prompt) {
-      return json(
-        {
-          success: false,
-          error: 'Missing prompt.',
-        },
-        400
-      );
+      return json({ success: false, error: 'Missing prompt.' }, 400);
     }
 
-    /* --------------------------------------------------------
-     * PLAN ACCESS
-     * ------------------------------------------------------ */
-    const access = await enforcePlanAccess(req, user, type, body);
-    if (!access.allowed) {
-      console.warn('[AI] PLAN DENIED', {
-        userId: user.id,
-        type,
-        currentPlan: access.plan,
-        requiredPlan: access.requiredPlan,
-      });
+    // 1. Load authoritative profile, subscription plan, and age
+    const { plan, verifiedAge } = await getUserProfileAndPlan(
+      supabaseUrl,
+      authHeader,
+      user
+    );
+
+    // 2. Enforce strict 18+ backend gate on AI Progress Photo Analysis
+    if (type === 'progress_photo') {
+      if (verifiedAge === null || verifiedAge < 18) {
+        return json(
+          {
+            success: false,
+            error_code: 'AGE_RESTRICTED_18_PLUS',
+            error:
+              'AI Progress Photo Analysis is restricted to users aged 18 and older. Manual progress photo storage remains available.',
+          },
+          403
+        );
+      }
+    }
+
+    // 3. Enforce plan access
+    let requiredPlan = SERVER_FEATURE_PLANS[type] || null;
+    if (type === 'live_workout_adjustment') {
+      const isPostWorkoutAdaptation =
+        Boolean(body?.schema?.properties?.adjusted_exercises) ||
+        Boolean(body?.response_json_schema?.properties?.adjusted_exercises) ||
+        prompt.includes('POST-WORKOUT FEEDBACK');
+      requiredPlan = isPostWorkoutAdaptation ? 'progress' : 'elite';
+    }
+    if (requiredPlan && !hasRequiredPlan(plan, requiredPlan)) {
       return json(
         {
           success: false,
-          error: `This AI feature requires the ${access.requiredPlan} plan.`,
+          error: `This AI feature requires the ${requiredPlan} plan.`,
           error_code: 'FEATURE_REQUIRES_PLAN',
-          current_plan: access.plan,
-          required_plan: access.requiredPlan,
+          current_plan: plan,
+          required_plan: requiredPlan,
           type,
         },
         403
       );
     }
 
-    /* --------------------------------------------------------
-     * KAEL MESSAGE QUOTA
-     * ------------------------------------------------------ */
+    // 4. Enforce per-user daily rate limit
+    const dailyRate = await enforceDailyAiRateLimit(
+      supabaseUrl,
+      authHeader,
+      user.id,
+      plan
+    );
+    if (dailyRate && dailyRate.allowed === false) {
+      return json(
+        {
+          success: false,
+          error: 'You have reached your daily AI request limit. Please try again tomorrow.',
+          error_code: 'RATE_LIMIT_EXCEEDED',
+          dailyRate,
+        },
+        429
+      );
+    }
+
+    // 5. Enforce monthly Coach Kael message quota
     let kaelQuota: any = null;
     if (type === 'kael') {
-      const reqTz = String(
-        req.headers.get('x-timezone') || (body as any)?.timezone || ''
-      ).trim() || undefined;
-      try {
-        kaelQuota = await claimKaelMessageServerSide(req, reqTz);
-      } catch (quotaError) {
-        console.error('[AI] KAEL QUOTA ERROR', {
-          userId: user.id,
-          error:
-            quotaError instanceof Error
-              ? quotaError.message
-              : quotaError,
-        });
-        return json(
-          {
-            success: false,
-            error:
-              quotaError instanceof Error
-                ? quotaError.message
-                : 'Unable to verify your Kael message quota.',
-            error_code: 'KAEL_QUOTA_ERROR',
-          },
-          500
-        );
-      }
+      const reqTz =
+        String(req.headers.get('x-timezone') || body?.timezone || '').trim() || undefined;
+      kaelQuota = await claimKaelMessageServerSide(supabaseUrl, authHeader, reqTz);
       if (!kaelQuota?.allowed) {
-        console.warn('[AI] KAEL LIMIT REACHED', {
-          userId: user.id,
-          quota: kaelQuota,
-        });
         return json(
           {
             success: false,
@@ -1136,179 +640,68 @@ Deno.serve(async (req) => {
       }
     }
 
-    /* --------------------------------------------------------
-     * AI PROVIDER & KEY
-     * ------------------------------------------------------ */
+    // 6. Verify GEMINI_API_KEY strictly on the server
     const geminiKey =
-      Deno.env.get('GEMINI_API_KEY') ||
-      Deno.env.get('GOOGLE_API_KEY');
-    const openrouterKey = Deno.env.get('OPENROUTER_API_KEY');
+      Deno.env.get('GEMINI_API_KEY') || Deno.env.get('GOOGLE_API_KEY');
+    if (!geminiKey) {
+      return json({ success: false, error: 'GEMINI_API_KEY is not configured.' }, 500);
+    }
 
-    if (!geminiKey && !openrouterKey) {
+    // 7. Fetch private media as in-memory inlineData only (zero signed URLs leaked, zero Gemini Files API persistence)
+    const mediaParts = await buildGeminiInlineMediaParts(
+      rawFileUrls,
+      supabaseUrl,
+      authHeader,
+      user.id
+    );
+    if (VISION_MEDIA_REQUIRED_TYPES.has(type) && mediaParts.length === 0) {
       return json(
         {
           success: false,
-          error: 'GEMINI_API_KEY is not configured.',
+          error: 'Could not load image media for analysis.',
+          error_code: 'INVALID_MEDIA_INPUT',
         },
-        500
+        400
       );
     }
 
-    /* --------------------------------------------------------
-     * RESOLVE PRIVATE MEDIA
-     * ------------------------------------------------------ */
-    let fileUrls: string[] = [];
-    if (rawFileUrls.length) {
-      try {
-        fileUrls = await resolveAllMedia(rawFileUrls, user.id);
-      } catch (mediaError) {
-        console.error('[AI] MEDIA RESOLUTION ERROR', {
-          userId: user.id,
-          type,
-          error: mediaError,
-        });
-        return json(
-          {
-            success: false,
-            error:
-              mediaError instanceof Error
-                ? mediaError.message
-                : 'Unable to access uploaded media.',
-            error_code: 'MEDIA_ACCESS_ERROR',
-          },
-          400
-        );
-      }
+    const responseSchema = body?.response_json_schema || body?.schema || null;
+    const result = await callGeminiDirect({
+      apiKey: geminiKey,
+      type,
+      prompt,
+      mediaParts,
+      systemInstruction: SYSTEM_INSTRUCTIONS[type],
+      responseSchema,
+    });
+
+    if (!result.outputText) {
+      return json(
+        { success: false, error: 'Gemini returned an empty response.' },
+        502
+      );
     }
 
-    const hasMedia = fileUrls.length > 0;
-
-    /* --------------------------------------------------------
-     * MODEL + RETRIES
-     * ------------------------------------------------------ */
-    const models = getModelsForRequest(type, hasMedia);
-    const failures: Array<Record<string, unknown>> = [];
-
-    const { maxAttempts, perAttemptMs, abortMs, sleepMs } =
-      getRetryBudget(type, hasMedia);
-
-    for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      try {
-        const result = await withDeadline(
-          geminiKey
-            ? callGoogleGemini(geminiKey, type, prompt, fileUrls)
-            : callOpenRouter(
-                openrouterKey!,
-                models,
-                type,
-                prompt,
-                fileUrls,
-                abortMs
-              ),
-          perAttemptMs,
-          geminiKey ? 'Google Gemini request' : 'OpenRouter request'
-        );
-
-        const parsed = tryParseJson(result.outputText);
-
-        if (type === 'microcycle') {
-          if (
-            !parsed ||
-            typeof parsed !== 'object' ||
-            !(parsed as any).microcycle ||
-            !Array.isArray((parsed as any).microcycle.days) ||
-            (parsed as any).microcycle.days.length === 0
-          ) {
-            console.error(
-              '[AI] Expected valid microcycle JSON but received an invalid structured response',
-              {
-                userId: user.id,
-                type,
-                outputSnippet: result.outputText.slice(0, 2000),
-              }
-            );
-            const structuredError = new Error(
-              'The AI returned an invalid workout structure. Please try again.'
-            );
-            (structuredError as any).status = 502;
-            throw structuredError;
-          }
-        }
-
-        return json(
-          {
-            success: true,
-            result: parsed ?? result.outputText,
-            type,
-            model: result.model,
-            usage: result.usage,
-            quota: kaelQuota,
-          },
-          200
-        );
-      } catch (error) {
-        const status = Number((error as any)?.status || 0);
-        const message =
-          error instanceof Error
-            ? error.message
-            : 'Unknown OpenRouter error.';
-
-        failures.push({
-          attempt: attempt + 1,
-          models,
-          status,
-          message,
-        });
-
-        console.warn('[AI] Free model attempt failed', {
-          type,
-          attempt: attempt + 1,
-          models,
-          status,
-          message,
-        });
-
-        if (status && !shouldRetryStatus(status)) {
-          break;
-        }
-      }
-
-      if (attempt < maxAttempts - 1) {
-        await sleep(sleepMs);
-      }
-    }
-
-    console.error(
-      '[AI] All free OpenRouter model fallback attempts failed',
-      {
-        type,
-        userId: user.id,
-        failures,
-      }
-    );
+    const parsed = STRICT_JSON_TYPES.has(type)
+      ? tryParseJson(result.outputText)
+      : null;
 
     return json(
       {
-        success: false,
-        error:
-          'The free AI service is temporarily unavailable. Please try again shortly.',
-        error_code: 'FREE_AI_UNAVAILABLE',
+        success: true,
+        result: parsed ?? result.outputText,
         type,
-        attempts: failures,
+        model: result.model,
+        usage: result.usage,
+        quota: kaelQuota,
       },
-      503
+      200
     );
-  } catch (error) {
+  } catch (error: any) {
+    const msg = error instanceof Error ? error.message : 'AI request failed.';
+    const status =
+      /not authenticated|missing authorization/i.test(msg) ? 401 : 500;
     console.error('[AI] Edge function error:', error);
-    return json(
-      {
-        success: false,
-        error:
-          error instanceof Error
-            ? error.message
-            : 'AI request failed.',
-      },
-      500
-    );
+    return json({ success: false, error: msg }, status);
   }
 });
