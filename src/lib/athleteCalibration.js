@@ -8,7 +8,7 @@
  */
 
 const NEGATION_PATTERN =
-  /\b(?:no|not|can'?t|cannot|unable\s+to|don'?t\s+have|do\s+not\s+have|haven'?t|never|struggle\s+with|working\s+towards?|want\s+to\s+learn|trying\s+to\s+(?:get|learn)|goal\s*(?:is|:))\s+/i;
+  /\b(?:can'?t|cannot|unable\s+to|not(?:\s+yet)?\s+(?:able\s+to|do|hold|perform|a|an|the)?|do\s+not\s+have|don'?t\s+have|haven'?t\s+(?:done|held|mastered|achieved)|never\s+(?:done|held|mastered|achieved)|working\s+(?:on|toward(?:s)?)|want(?:ing)?\s+to\s+(?:learn|achieve|master|get)|trying\s+to|struggl(?:e|ing)\s+with|not\s+comfortable\s+with|goal\s*(?:is|:))\b/i;
 
 const LEVEL_RANK = {
   beginner: 0,
@@ -28,9 +28,17 @@ export function normalizeFitnessLevel(rawLevel = '') {
 function splitPositiveSkillClauses(rawText = '') {
   if (!rawText || typeof rawText !== 'string') return [];
   return rawText
-    .split(/[\n,;•]+|(?:\.\s+)|(?:\b(?:and\s+(?:i\s+)?(?:want|trying|aiming|goal)|but\s+want|looking\s+to)\b)/i)
+    .split(/[\n,;•]+|(?:\.\s+)|(?:\b(?:but|however|although|whereas)\b)|(?:\b(?:and\s+(?:i\s+)?(?:want|trying|aiming|goal)|looking\s+to)\b)/i)
     .map((c) => c.trim())
     .filter(Boolean);
+}
+
+function isNegatedMasteryClause(clause = '') {
+  const text = String(clause || '').toLowerCase();
+  const negation = NEGATION_PATTERN.exec(text);
+  if (!negation) return false;
+  const skillMention = /front\s*lever|back\s*lever|planche|handstand|muscle[\s-]*up|one[\s-]*arm\s*pull|human\s*flag|[lv][\s-]*sit|manna|pistol\s*squat|iron\s*cross|pull[\s-]*ups?|chin[\s-]*ups?|push[\s-]*ups?|dips?|squat|bench|deadlift|press|row/i.exec(text);
+  return !skillMention || negation.index <= skillMention.index;
 }
 
 /**
@@ -47,25 +55,26 @@ function buildMasteredText(options = {}) {
   for (const clause of splitPositiveSkillClauses(currentSkills)) {
     const trimmed = clause.trim();
     if (!trimmed) continue;
-    // Skip clauses explicitly stating they do NOT have the move
-    if (
-      /^(?:no|can'?t|cannot|unable|zero|none|working\s+on\s+first|learning\s+first)\b/i.test(trimmed)
-    ) {
-      continue;
-    }
-    // Trim trailing goal fragments inside the same sentence (e.g. "front lever touch, want to learn victorian")
-    const beforeWant = trimmed.split(/\b(?:want(?:ing)?\s+to|trying\s+to|working\s+toward|goal\s*(?:is|:))\b/i)[0]?.trim();
-    if (beforeWant && !NEGATION_PATTERN.test(beforeWant.slice(0, 22))) {
-      positiveClauses.push(beforeWant);
-    }
+    if (/^(?:no|zero|none|working\s+on\s+first|learning\s+first)\b/i.test(trimmed)) continue;
+    // A negative capability statement must never be interpreted as mastery,
+    // even when conversational phrasing starts with "I" (e.g. "I can't do X").
+    if (isNegatedMasteryClause(trimmed)) continue;
+    const beforeWant = trimmed.split(/\b(?:want(?:ing)?\s+to|trying\s+to|working\s+(?:toward|towards|on)|learning|learn(?:ing)?|improve|master|achieve|develop|progress(?:ing)?\s+to|goal\s*(?:is|:))\b/i)[0]?.trim();
+    if (beforeWant && !isNegatedMasteryClause(beforeWant)) positiveClauses.push(beforeWant);
   }
 
-  // Also capture explicit "I already have / can do / hold X" statements written in goalDescription or requirements
+  // Also capture explicit "I already have / can do / hold X" statements in
+  // goal/requirement text, but filter out mixed or explicitly negative clauses.
   const alreadyMatches = `${goalDesc}. ${requirements}`.match(
     /\b(?:already\s+(?:have|do|hold|mastered|hit|can\s+do)|currently\s+(?:have|hold|do|squat|bench|deadlift|pull|dip|press)|can\s+already\s+(?:do|hold))\s+[^.;\n]+/gi
   );
   if (alreadyMatches) {
-    positiveClauses.push(...alreadyMatches);
+    for (const match of alreadyMatches) {
+      for (const clause of splitPositiveSkillClauses(match)) {
+        const beforeWant = clause.split(/\b(?:want(?:ing)?\s+to|trying\s+to|working\s+(?:toward|towards|on)|learning|learn(?:ing)?|improve|master|achieve|develop|progress(?:ing)?\s+to|goal\s*(?:is|:))\b/i)[0]?.trim();
+        if (beforeWant && !isNegatedMasteryClause(beforeWant)) positiveClauses.push(beforeWant);
+      }
+    }
   }
 
   return positiveClauses.join(' ; ').toLowerCase();
@@ -79,7 +88,9 @@ function detectSkillLadderStage(masteredText, levelRank) {
   // 3: straddle FL -> full FL / FL negatives
   // 4: full FL -> FL touch / FL pull-ups / dynamic FL raises
   // 5: FL touch / FL pull-ups / victorian -> FL touch holds, full FL pull-to-touch, victorian progressions
-  let frontLever = levelRank >= 3 ? 3 : levelRank === 2 ? 2 : 0;
+  // Skill readiness is movement-specific. A general fitness badge must never
+  // imply that an athlete has mastered a front-lever progression.
+  let frontLever = 0;
   if (/front\s*lever\s*touch|fl\s*touch|front\s*lever\s*pull[\s-]*up|touch\s*front\s*lever|victorian/.test(masteredText)) {
     frontLever = Math.max(frontLever, 5);
   } else if (/full\s*front\s*lever|full\s*fl\b|front\s*lever\s*(?:5|6|7|8|10|12|15)\s*s/.test(masteredText)) {
@@ -90,9 +101,6 @@ function detectSkillLadderStage(masteredText, levelRank) {
     frontLever = Math.max(frontLever, 2);
   } else if (/tuck\s*front\s*lever/.test(masteredText)) {
     frontLever = Math.max(frontLever, 1);
-  } else if (/\bfront\s*lever\b/.test(masteredText)) {
-    // Unqualified "front lever" inside mastered skills implies at least full front lever
-    frontLever = Math.max(frontLever, 4);
   }
 
   // Planche ladder:
@@ -102,7 +110,7 @@ function detectSkillLadderStage(masteredText, levelRank) {
   // 3: adv tuck planche -> straddle planche hold & bent-arm press
   // 4: straddle planche -> full planche hold & straddle planche push-ups
   // 5: full planche / maltese -> full planche push-ups & ring maltese prep
-  let planche = levelRank >= 3 ? 3 : levelRank === 2 ? 2 : 0;
+  let planche = 0;
   if (/full\s*planche\s*push[\s-]*up|maltese|planche\s*press\s*to\s*handstand/.test(masteredText)) {
     planche = Math.max(planche, 5);
   } else if (/full\s*planche|straddle\s*planche\s*push[\s-]*up/.test(masteredText)) {
@@ -115,8 +123,6 @@ function detectSkillLadderStage(masteredText, levelRank) {
     planche = Math.max(planche, 2);
   } else if (/frog\s*stand|crow\s*pose|pseudo[\s-]*planche|planche\s*lean/.test(masteredText)) {
     planche = Math.max(planche, 1);
-  } else if (/\bplanche\b/.test(masteredText)) {
-    planche = Math.max(planche, 4);
   }
 
   // Handstand / HSPU ladder:
@@ -126,7 +132,7 @@ function detectSkillLadderStage(masteredText, levelRank) {
   // 3: wall hspu -> strict wall/parallette HSPU & freestanding kick-press
   // 4: freestanding hspu / hspu -> deep freestanding HSPU & press to HS
   // 5: 90 deg pushup / oahs -> 90-degree pushups / OAHS flag prep
-  let handstand = levelRank >= 3 ? 3 : levelRank === 2 ? 2 : 0;
+  let handstand = 0;
   if (/90[\s-]*degree\s*push[\s-]*up|one[\s-]*arm\s*handstand|\boahs\b/.test(masteredText)) {
     handstand = Math.max(handstand, 5);
   } else if (/freestanding\s*(?:hspu|handstand\s*push[\s-]*up)|press\s*to\s*handstand|bent[\s-]*arm\s*press/.test(masteredText)) {
@@ -145,13 +151,15 @@ function detectSkillLadderStage(masteredText, levelRank) {
   // 2: kipping/band muscle-up -> strict bar muscle-up negatives & transitions
   // 3: strict muscle-up / 15+ pull-ups -> weighted / ring muscle-ups & explosive waist pull-ups
   // 4: weighted/ring muscle-up / OAP -> heavy weighted muscle-ups & one-arm pull-up progressions
-  let muscleUp = levelRank >= 3 ? 3 : levelRank === 2 ? 2 : levelRank === 1 ? 1 : 0;
+  let muscleUp = 0;
   if (/one[\s-]*arm\s*pull[\s-]*up|\boap\b|weighted\s*muscle[\s-]*up|ring\s*muscle[\s-]*up/.test(masteredText)) {
     muscleUp = Math.max(muscleUp, 4);
-  } else if (/strict\s*(?:bar\s*)?muscle[\s-]*up|muscle[\s-]*ups?\b|1[5-9]\+?\s*pull|2\d\+?\s*pull/.test(masteredText)) {
-    muscleUp = Math.max(muscleUp, 3);
-  } else if (/muscle[\s-]*up|(?:8|9|10|11|12|13|14)\s*pull[\s-]*ups?/.test(masteredText)) {
+  } else if (/kipping\s*muscle[\s-]*up|band(?:ed|\s+assisted)\s*muscle[\s-]*up/.test(masteredText)) {
     muscleUp = Math.max(muscleUp, 2);
+  } else if (/strict\s*(?:bar\s*)?muscle[\s-]*up|muscle[\s-]*ups?\b/.test(masteredText)) {
+    muscleUp = Math.max(muscleUp, 3);
+  } else if (/\b(?:8|9|10|11|12|13|14|15|16|17|18|19|2\d)\s*(?:strict\s*)?pull[\s-]*ups?\b/.test(masteredText)) {
+    muscleUp = Math.max(muscleUp, 1);
   }
 
   // Back Lever ladder:
@@ -159,22 +167,20 @@ function detectSkillLadderStage(masteredText, levelRank) {
   // 1: tuck back lever -> adv tuck / single-leg back lever
   // 2: straddle back lever -> full back lever
   // 3: full back lever -> full back lever pulls / supinated BL mastery
-  let backLever = levelRank >= 3 ? 2 : levelRank === 2 ? 1 : 0;
+  let backLever = 0;
   if (/full\s*back\s*lever|back\s*lever\s*pull/.test(masteredText)) {
     backLever = Math.max(backLever, 3);
   } else if (/straddle\s*back\s*lever/.test(masteredText)) {
     backLever = Math.max(backLever, 2);
   } else if (/tuck\s*back\s*lever|skin\s*the\s*cat/.test(masteredText)) {
     backLever = Math.max(backLever, 1);
-  } else if (/\bback\s*lever\b/.test(masteredText)) {
-    backLever = Math.max(backLever, 2);
   }
 
   // L-Sit / V-Sit / Compression ladder:
   // 0: tucked L-sit -> one-leg / full floor L-sit
   // 1: L-sit -> high L-sit / V-sit prep
   // 2: V-sit / manna -> V-sit holds & press transitions
-  let lsit = levelRank >= 3 ? 2 : levelRank >= 1 ? 1 : 0;
+  let lsit = 0;
   if (/v[\s-]*sit|manna/.test(masteredText)) {
     lsit = Math.max(lsit, 2);
   } else if (/l[\s-]*sit/.test(masteredText)) {
@@ -199,25 +205,41 @@ function detectSkillLadderStage(masteredText, levelRank) {
   };
 }
 
+function normalizeContextValue(value) {
+  if (Array.isArray(value)) {
+    return value.map((item) => normalizeContextValue(item)).filter(Boolean).join(' ');
+  }
+  if (value && typeof value === 'object') {
+    return String(value.value || value.label || value.name || '').trim();
+  }
+  return typeof value === 'string' || typeof value === 'number'
+    ? String(value).trim()
+    : '';
+}
+
+function getEquipmentContext(options = {}) {
+  return normalizeContextValue(
+    options.equipment ?? options.available_equipment ?? options.availableEquipment
+  ).toLowerCase();
+}
+
 function buildBaselineSyntheticText(movementBaseline = null, recentLogs = []) {
   const tokens = [];
   const b = movementBaseline && typeof movementBaseline === 'object' ? movementBaseline : null;
   if (b) {
-    if (Number(b.front_lever_hold_seconds) >= 12) tokens.push('full front lever');
-    else if (Number(b.front_lever_hold_seconds) >= 6) tokens.push('straddle front lever');
-    else if (Number(b.front_lever_hold_seconds) >= 3) tokens.push('tuck front lever');
+    // Duration alone does not identify the variation (e.g. tuck vs full lever,
+    // wall vs freestanding handstand). Keep the raw measurements in the live
+    // snapshot, but do not invent a mastered stage without a named variation.
+    if (Number(b.front_lever_hold_seconds) > 0) tokens.push(`front lever hold duration ${Number(b.front_lever_hold_seconds)} seconds; variation unspecified`);
+    if (Number(b.planche_hold_seconds) > 0) tokens.push(`planche hold duration ${Number(b.planche_hold_seconds)} seconds; variation unspecified`);
+    if (Number(b.handstand_hold_seconds) > 0) tokens.push(`handstand hold duration ${Number(b.handstand_hold_seconds)} seconds; wall or freestanding variation unspecified`);
 
-    if (Number(b.planche_hold_seconds) >= 12) tokens.push('full planche');
-    else if (Number(b.planche_hold_seconds) >= 6) tokens.push('straddle planche');
-    else if (Number(b.planche_hold_seconds) >= 3) tokens.push('tuck planche');
+    // A numeric count proves that some muscle-up variation was reported, but
+    // does not prove strict, ring, or weighted technique. Keep the stage
+    // conservative until the athlete names the exact mastered variation.
+    if (Number(b.muscle_ups) >= 1) tokens.push('kipping muscle up (variation/technique not verified)');
 
-    if (Number(b.handstand_hold_seconds) >= 20) tokens.push('freestanding handstand');
-    else if (Number(b.handstand_hold_seconds) >= 5) tokens.push('handstand');
-
-    if (Number(b.muscle_ups) >= 5) tokens.push('strict muscle up');
-    else if (Number(b.muscle_ups) >= 1) tokens.push('muscle up');
-
-    if (Number(b.pull_ups) >= 15) tokens.push(`${Number(b.pull_ups)} pull-ups`);
+    if (Number(b.pull_ups) >= 8) tokens.push(`${Number(b.pull_ups)} pull-ups`);
     if (Number(b.pistol_squats) >= 5) tokens.push('pistol squat');
     if (Number(b.dragon_flags) >= 3) tokens.push('dragon flag');
     if (Number(b.weighted_pull_up_lbs) >= 45) tokens.push(`weighted pull-up +${Number(b.weighted_pull_up_lbs)}`);
@@ -337,17 +359,34 @@ export function parseAthleteSkillAndStrengthCalibration(options = {}) {
   );
   const rawMasteredText = buildMasteredText(options);
   const masteredText = [rawMasteredText, syntheticBaselineText].filter(Boolean).join(' ; ');
-  const fullContextText = [
-    options.currentSkills,
+  const currentSkillsText = normalizeContextValue(
+    options.currentSkills ?? options.current_skills
+  );
+  const currentSkillsShowActiveIntent = /\b(?:want(?:s)?\s+to|trying\s+to|working\s+(?:toward|towards|on)|learning|learn|improve|master|achieve|develop|progress(?:ing)?\s+to)\b/i.test(
+    currentSkillsText
+  );
+  // A skill named as something the user already owns is not automatically a
+  // requested program goal. Include current-skill text only when it explicitly
+  // describes active development intent.
+  const goalIntentText = [
     options.goalDescription,
     options.primary_goal,
+    options.goal,
     options.requirements,
-    options.equipment,
-    syntheticBaselineText,
+    options.training_requirements,
+    options.fitnessGoals,
+    options.fitness_goals,
+    options.weightGoals,
+    options.weight_goals,
+    currentSkillsShowActiveIntent ? currentSkillsText : '',
   ]
+    .map(normalizeContextValue)
     .filter(Boolean)
     .join(' ')
-    .toLowerCase();
+    .toLowerCase()
+    // Structured onboarding goal values are frequently snake_case. Normalize
+    // separators once so every skill detector sees the same natural-language form.
+    .replace(/[_-]+/g, ' ');
 
   // Promote effective level if stated skills/lifts/maxes clearly exceed selected badge
   const eliteSkillSignals =
@@ -379,23 +418,25 @@ export function parseAthleteSkillAndStrengthCalibration(options = {}) {
           ? 'intermediate'
           : 'beginner';
 
-  const skillStage = detectSkillLadderStage(masteredText, levelRank);
+  const skillStage = detectSkillLadderStage(masteredText);
 
   // Detect goals requested anywhere in goals/description/currentSkills
-  const wantsFrontLever = /front[\s-]*lever/.test(fullContextText);
-  const wantsBackLever = /back[\s-]*lever|skin\s*the\s*cat/.test(fullContextText);
-  const wantsPlanche = /planche/.test(fullContextText);
-  const wantsHandstand = /handstand|\bhspu\b|press\s*to\s*handstand|90[\s-]*degree/.test(fullContextText);
-  const wantsMuscleUp = /muscle[\s-]*up|one[\s-]*arm\s*pull|\boap\b/.test(fullContextText);
-  const wantsHumanFlag = /human[\s-]*flag/.test(fullContextText);
-  const wantsLsitVsit = /[lv][\s-]*sit|manna/.test(fullContextText);
-  const wantsPistolSquat = /pistol[\s-]*squat/.test(fullContextText);
+  const wantsFrontLever = /front[\s-]*lever/.test(goalIntentText);
+  const wantsBackLever = /back[\s-]*lever|skin\s*the\s*cat/.test(goalIntentText);
+  const wantsPlanche = /planche/.test(goalIntentText);
+  const wantsHandstand = /handstand|\bhspu\b|press\s*to\s*handstand|90[\s-]*degree/.test(goalIntentText);
+  const wantsMuscleUp = /muscle[\s-]*up|one[\s-]*arm\s*pull|\boap\b/.test(goalIntentText);
+  const wantsHumanFlag = /human[\s-]*flag/.test(goalIntentText);
+  const wantsLsitVsit = /[lv][\s-]*sit|manna/.test(goalIntentText);
+  const wantsPistolSquat = /pistol[\s-]*squat/.test(goalIntentText);
 
   // Equipment constraints (so weight calibration still honors dumbbell-only / home gym / rings-only)
-  const equipText = String(options.equipment || '').toLowerCase();
+  const equipText = getEquipmentContext(options);
+  const hasRecognizedEquipment = /\b(?:full\s*gym|commercial\s*gym|barbell|dumbbells?|kettlebells?|weighted?\s*vest|dip\s*belts?|weight\s*plates?|cables?|machines?|bands?|rings?|parallettes?|pull[\s-]?up\s*bars?|dip\s*bars?|bench(?:es)?|rack|trx|suspension\s*trainer|bodyweight\s*only|no\s*equipment|floor\s*only|calisthenics\s*only|none)\b/.test(equipText);
+  const equipmentUnknown = !equipText.trim() || !hasRecognizedEquipment;
   const hasBarbellAccess =
-    !equipText ||
-    /full\s*gym|barbell|squat\s*rack|power\s*rack|olympic|commercial\s*gym/.test(equipText);
+    !equipmentUnknown &&
+    /full\s*gym|commercial\s*gym|barbell|squat\s*rack|power\s*rack|olympic/.test(equipText);
   const dumbbellsOnly =
     /dumbbell[s]?\s*only|only\s*dumbbell[s]?|no\s*barbell/.test(equipText) ||
     (/dumbbell/.test(equipText) && !/barbell|rack|full\s*gym|cable|machine/.test(equipText));
@@ -419,6 +460,8 @@ export function parseAthleteSkillAndStrengthCalibration(options = {}) {
     hasBarbellAccess,
     dumbbellsOnly,
     hasRings,
+    equipmentUnknown,
+    equipmentText: equipText,
     liveSnapshot,
   };
 }
@@ -432,20 +475,32 @@ export function selectCalibratedSkillExercise(skillType, calibration, isEveryDay
   const stage = calibration?.skillStage || {};
   const levelRank = calibration?.levelRank ?? 1;
   const baseline = calibration?.liveSnapshot?.baseline || {};
-  const pullMax = Number(baseline.pull_ups) || 0;
-  const pushMax = Number(baseline.push_ups) || 0;
+  const masteredText = String(calibration?.masteredText || '').toLowerCase();
+  const pullTextMatch = masteredText.match(/\b(\d+)\s*(?:strict\s*)?pull[\s-]*ups?\b/);
+  const pushTextMatch = masteredText.match(/\b(\d+)\s*(?:strict\s*)?push[\s-]*ups?\b/);
+  const pullMax = Math.max(Number(baseline.pull_ups) || 0, Number(pullTextMatch?.[1]) || 0);
+  const pushMax = Math.max(Number(baseline.push_ups) || 0, Number(pushTextMatch?.[1]) || 0);
 
   if (skillType === 'frontLever') {
     const s = stage.frontLever ?? 0;
-    if (s === 0 && (levelRank === 0 || (pullMax > 0 && pullMax < 5))) {
-      return {
-        name: 'Scapular Pull-ups & Active Straight-Arm Dead Hangs (Front Lever Prereq)',
-        sets: 3,
-        reps: '8-10 reps / 20s hang',
-        rest_seconds: 75,
-        notes: 'Step 1 prerequisite pathway toward Front Lever: build straight-arm lat depression & grip endurance safely (2-3 RIR).',
-        activation_cue: 'Lock elbows straight and pull shoulder blades down away from ears.',
-      };
+    if (s === 0) {
+      return pullMax >= 8
+        ? {
+            name: 'Tuck Front Lever Holds with Foot-Assisted Progression',
+            sets: 3,
+            reps: '6-10s',
+            rest_seconds: 90,
+            notes: 'Entry-level front-lever position practice. Use foot assistance to keep the exact tuck shape and stop before shoulder or elbow position changes (3 RIR).',
+            activation_cue: 'Keep elbows locked, ribs tucked, and shoulder blades depressed; reduce assistance only when every hold is controlled.',
+          }
+        : {
+            name: 'Scapular Pull-ups & Active Straight-Arm Dead Hangs (Front Lever Prerequisite)',
+            sets: 3,
+            reps: '6-8 reps / 10-20s hang',
+            rest_seconds: 75,
+            notes: 'Build straight-arm shoulder control and grip tolerance before horizontal lever holds. Stop well before joint or tendon discomfort (3 RIR).',
+            activation_cue: 'Keep elbows straight and move only through controlled scapular depression.',
+          };
     }
     if (s >= 5) {
       return {
@@ -509,15 +564,24 @@ export function selectCalibratedSkillExercise(skillType, calibration, isEveryDay
 
   if (skillType === 'planche') {
     const s = stage.planche ?? 0;
-    if (s === 0 && (levelRank === 0 || (pushMax > 0 && pushMax < 12))) {
-      return {
-        name: 'Planche Protraction Plank Leans & Wrist Prep (Planche Prereq)',
-        sets: 3,
-        reps: '20-30s',
-        rest_seconds: 75,
-        notes: 'Step 1 prerequisite pathway toward Planche: condition wrists, scapular protraction, and hollow core safely (2-3 RIR).',
-        activation_cue: 'Turn fingers slightly outward, lock elbows, and push shoulder blades apart.',
-      };
+    if (s === 0) {
+      return pushMax >= 15
+        ? {
+            name: 'Pseudo-Planche Push-ups with Measured Forward-Lean Holds',
+            sets: 3,
+            reps: '5-8 reps / 10-15s lean',
+            rest_seconds: 90,
+            notes: 'Entry-level straight-arm loading with a measurable forward-lean position. Keep elbows locked during holds and stop before wrist pain or loss of protraction (3 RIR).',
+            activation_cue: 'Record shoulder position relative to wrists and increase lean only when control is unchanged.',
+          }
+        : {
+            name: 'Planche Protraction Plank Leans & Wrist Preparation',
+            sets: 3,
+            reps: '15-20s',
+            rest_seconds: 75,
+            notes: 'Build wrist tolerance, scapular protraction, and hollow-body control before loading harder planche variations (3 RIR).',
+            activation_cue: 'Use a comfortable hand angle, lock elbows, and push shoulder blades apart without joint pain.',
+          };
     }
     if (s >= 5) {
       return {
@@ -581,15 +645,24 @@ export function selectCalibratedSkillExercise(skillType, calibration, isEveryDay
 
   if (skillType === 'handstand') {
     const s = stage.handstand ?? 0;
-    if (s === 0 && (levelRank === 0 || (pushMax > 0 && pushMax < 10))) {
-      return {
-        name: 'Elevated Pike Holds & Controlled Wall Walks (Handstand Prereq)',
-        sets: 3,
-        reps: '20-30s',
-        rest_seconds: 75,
-        notes: 'Step 1 prerequisite pathway toward Handstand: build overhead shoulder endurance & core alignment safely (2-3 RIR).',
-        activation_cue: 'Push floor away tall through shoulders and lock ribs down.',
-      };
+    if (s === 0) {
+      return pushMax >= 10
+        ? {
+            name: 'Chest-to-Wall Handstand Alignment Holds',
+            sets: 3,
+            reps: '15-25s',
+            rest_seconds: 90,
+            notes: 'Build stacked overhead alignment with a wall safety constraint; progress only after repeatable, pain-free holds with ribs controlled (3 RIR).',
+            activation_cue: 'Push tall through shoulders, squeeze glutes, and keep ribs stacked over pelvis.',
+          }
+        : {
+            name: 'Elevated Pike Holds & Controlled Wall-Walk Progressions',
+            sets: 3,
+            reps: '15-20s',
+            rest_seconds: 75,
+            notes: 'Build overhead shoulder endurance and trunk alignment before full handstand loading (3 RIR). Use a range you can control safely.',
+            activation_cue: 'Push the floor away and keep ribs stacked without arching the lower back.',
+          };
     }
     if (s >= 5) {
       return {
@@ -653,15 +726,24 @@ export function selectCalibratedSkillExercise(skillType, calibration, isEveryDay
 
   if (skillType === 'muscleUp') {
     const s = stage.muscleUp ?? 0;
-    if (s === 0 && (levelRank === 0 || (pullMax > 0 && pullMax < 8))) {
-      return {
-        name: 'Strict Pull-up Foundations / Controlled Negatives (Muscle-Up Prereq)',
-        sets: 3,
-        reps: '5-8',
-        rest_seconds: 90,
-        notes: 'Step 1 prerequisite pathway toward Muscle-Up: earn clean chest-level pulling control before explosive pulls (2 RIR).',
-        activation_cue: 'Initiate every rep by pulling shoulder blades down and chest tall.',
-      };
+    if (s === 0) {
+      return pullMax >= 8
+        ? {
+            name: 'Explosive High Pull-up Progressions (Chest-to-Bar Intent)',
+            sets: 3,
+            reps: '3-5',
+            rest_seconds: 120,
+            notes: 'Develop upward pulling height without assuming muscle-up transition readiness. End each set when pull height or control drops (3 RIR).',
+            activation_cue: 'Pull fast while keeping the trunk controlled; do not kip or chase failed reps.',
+          }
+        : {
+            name: 'Strict Pull-up Foundations / Controlled Assisted Negatives (Muscle-up Prerequisite)',
+            sets: 3,
+            reps: '4-6',
+            rest_seconds: 90,
+            notes: 'Build clean vertical pulling strength before explosive pulls or transition drills. Use assistance as needed and stop with 2-3 RIR.',
+            activation_cue: 'Initiate with controlled scapular depression and avoid swinging.',
+          };
     }
     if (s >= 4) {
       return {
@@ -705,7 +787,7 @@ export function selectCalibratedSkillExercise(skillType, calibration, isEveryDay
 
   if (skillType === 'backLever') {
     const s = stage.backLever ?? 0;
-    if (s === 0 && levelRank === 0) {
+    if (s === 0) {
       return {
         name: 'German Hang Stretch & Active Skin-the-Cat Prep (Back Lever Prereq)',
         sets: 3,
@@ -746,7 +828,7 @@ export function selectCalibratedSkillExercise(skillType, calibration, isEveryDay
   }
 
   if (skillType === 'humanFlag') {
-    if (stage.hasHumanFlag || levelRank >= 2) {
+    if (stage.hasHumanFlag) {
       return {
         name: 'Straddle / Tuck Human Flag Holds & Flag Negatives',
         sets: isEveryDay ? 3 : 4,
@@ -799,7 +881,7 @@ export function selectCalibratedSkillExercise(skillType, calibration, isEveryDay
   }
 
   if (skillType === 'pistolSquat') {
-    if (stage.hasPistolSquat || levelRank >= 2) {
+    if (stage.hasPistolSquat) {
       return {
         name: 'Full Tempo Pistol Squats (Single-Leg Balance)',
         sets: 3,
@@ -990,6 +1072,14 @@ export function applyBaselineCalibrationsToMicrocycle(microcycle, options = {}) 
             effort === 'easy'
               ? roundToPlate(loggedWeight + (unit === 'kg' ? 2.5 : 5), unit)
               : loggedWeight;
+          // Store the load as structured metadata as well as readable notes.
+          // The existing UI ignores these additive fields, while deload and
+          // validation code can use them without guessing from prose.
+          updated.prescribed_load = suggested;
+          updated.prescribed_load_min = suggested;
+          updated.prescribed_load_max = suggested;
+          updated.prescribed_load_unit = unit;
+          updated.prescribed_load_source = 'recent_logged_performance';
           const cueText = `Last live log: ${loggedReps || recent.reps_achieved || '?'} reps @ ${loggedWeight} ${unit} → Start around ${suggested} ${unit}.`;
           if (!String(updated.notes || '').includes('Last live log:')) {
             updated.notes = `${updated.notes ? `${updated.notes} • ` : ''}${cueText}`;
@@ -1026,6 +1116,11 @@ export function applyBaselineCalibrationsToMicrocycle(microcycle, options = {}) 
       } else if (/weighted.*pull[\s-]*up/i.test(lower) && Number(b.weighted_pull_up_lbs) > 0) {
         const wMax = Number(b.weighted_pull_up_lbs);
         const startAdded = roundToPlate(wMax * 0.72, unit);
+        updated.prescribed_load = startAdded;
+        updated.prescribed_load_min = startAdded;
+        updated.prescribed_load_max = startAdded;
+        updated.prescribed_load_unit = unit;
+        updated.prescribed_load_source = 'weighted_pull_up_pr_estimate';
         const noteStr = `Calibrated to +${wMax} ${unit} PR → target +${startAdded} ${unit} working sets (1-2 RIR).`;
         if (!String(updated.notes || '').includes('Calibrated to +')) {
           updated.notes = `${updated.notes ? `${updated.notes} • ` : ''}${noteStr}`;
@@ -1049,6 +1144,11 @@ export function applyBaselineCalibrationsToMicrocycle(microcycle, options = {}) 
       } else if (/weighted.*dip/i.test(lower) && Number(b.weighted_dip_lbs) > 0) {
         const wMax = Number(b.weighted_dip_lbs);
         const startAdded = roundToPlate(wMax * 0.74, unit);
+        updated.prescribed_load = startAdded;
+        updated.prescribed_load_min = startAdded;
+        updated.prescribed_load_max = startAdded;
+        updated.prescribed_load_unit = unit;
+        updated.prescribed_load_source = 'weighted_dip_pr_estimate';
         const noteStr = `Calibrated to +${wMax} ${unit} Dip PR → target +${startAdded} ${unit} working sets (1-2 RIR).`;
         if (!String(updated.notes || '').includes('Calibrated to +')) {
           updated.notes = `${updated.notes ? `${updated.notes} • ` : ''}${noteStr}`;
@@ -1060,6 +1160,11 @@ export function applyBaselineCalibrationsToMicrocycle(microcycle, options = {}) 
         if (!Number.isFinite(rmVal) || rmVal <= 0) return;
         const lowLoad = roundToPlate(rmVal * pctLow, unit);
         const highLoad = roundToPlate(rmVal * pctHigh, unit);
+        updated.prescribed_load_min = lowLoad;
+        updated.prescribed_load_max = highLoad;
+        updated.prescribed_load = Math.round(((lowLoad + highLoad) / 2) * 10) / 10;
+        updated.prescribed_load_unit = unit;
+        updated.prescribed_load_source = 'estimated_1rm_range';
         const hint = `Calibrated to ${rmVal} ${unit} ${label} 1RM → start sets at ${lowLoad}-${highLoad} ${unit} (1-2 RIR).`;
         if (!String(updated.notes || '').includes('1RM →')) {
           updated.notes = `${updated.notes ? `${updated.notes} • ` : ''}${hint}`;
@@ -1098,4 +1203,3 @@ export function applyBaselineCalibrationsToMicrocycle(microcycle, options = {}) 
     days,
   };
 }
-

@@ -166,7 +166,12 @@ export function resolveWorkoutDays(options = {}) {
   if (Array.isArray(explicit) && explicit.length > 0) {
     const sorted = sortWeekdays(explicit);
     if (sorted.length > 0) return sorted;
+  } else if (typeof explicit === 'number' && Number.isFinite(explicit)) {
+    const count = Math.min(7, Math.max(1, Math.round(explicit)));
+    return [...(DEFAULT_DAYS_BY_COUNT[count] || DEFAULT_DAYS_BY_COUNT[4])];
   } else if (typeof explicit === 'string' && explicit.trim()) {
+    const numericCount = explicit.trim().match(/^([1-7])$/);
+    if (numericCount) return [...(DEFAULT_DAYS_BY_COUNT[Number(numericCount[1])] || DEFAULT_DAYS_BY_COUNT[4])];
     const parsedExplicit = parseWorkoutDaysFromText(explicit);
     if (parsedExplicit.length > 0) return parsedExplicit;
   }
@@ -848,7 +853,14 @@ export function parseDaySpecificDirectives(text = '') {
  * from free-text onboarding responses.
  */
 export function parseOnboardingPreferences(options = {}) {
-  const equipmentText = String(options.equipment || options.available_equipment || '').toLowerCase();
+  const rawEquipment = options.equipment ?? options.available_equipment ?? options.availableEquipment ?? '';
+  const equipmentText = (Array.isArray(rawEquipment)
+    ? rawEquipment.map((item) => String(item || '').trim()).filter(Boolean).join(', ')
+    : String(rawEquipment || '')
+  ).toLowerCase();
+  // Absence of an equipment answer is not evidence of full-gym access. Treat
+  // it as unknown and fail closed for every non-floor-based apparatus.
+  const equipmentUnknown = equipmentText.trim().length === 0;
   const reqText = [
     options.requirements,
     options.training_requirements,
@@ -906,8 +918,19 @@ export function parseOnboardingPreferences(options = {}) {
   const hasRings = /\b(?:gymnastic\s+)?rings?\b/.test(equipmentText);
   const hasBands = /\b(?:resistance\s+)?bands?\b/.test(equipmentText);
   const hasKettlebells = /\bkettlebells?\b|\bkb\b/.test(equipmentText);
+  const hasWeightVest = /\bweighted\s+vest|\bweight\s+vest|\bvest\b/.test(equipmentText);
+  const hasDipBelt = /\bdip\s+belts?|\bweight\s+belts?/.test(equipmentText);
+  const hasWeightPlates = /\bplates?\b|\bweight\s+plates?/.test(equipmentText);
+  const hasExternalLoad = hasFullGym || /\b(?:dumbbells?|barbells?|kettlebells?|weight(?:ed)?\s+vest|dip\s+belts?|weight\s+belts?|weight\s+plates?|cable|machine)\b/.test(equipmentText);
+  const hasRecognizedEquipment = hasFullGym || bodyweightOnly || /\b(?:dumbbells?|barbells?|kettlebells?|weight(?:ed)?\s+vest|dip\s+belts?|weight\s+belts?|weight\s+plates?|cables?|machines?|resistance\s+bands?|bands?|rings?|parallettes?|pull[\s-]?up\s+bars?|chin[\s-]?up\s+bars?|dip\s+bars?|parallel\s+bars?|bench(?:es)?|squat\s+rack|power\s+rack|trap\s+bar|sled|medicine\s+ball|stability\s+ball|trx|suspension\s+trainer|jump\s+rope)\b/.test(equipmentText);
+  const equipmentUnclear = !equipmentUnknown && !hasRecognizedEquipment;
+  const equipmentUnavailableOrUnclear = equipmentUnknown || equipmentUnclear;
   const hasParallettes = /\bparallettes?\b/.test(equipmentText);
+  const hasPullupBar = hasFullGym || /\b(?:pull[\s-]?up|chin[\s-]?up)\s+bars?\b|\bdoorway\s+bars?\b|\bmonkey\s+bars?\b|\brig\b/.test(equipmentText);
+  const hasDipBars = /\b(?:dip\s+bars?|parallel\s+bars?|p-?bars?|dip\s+station)\b/.test(equipmentText);
+  const hasFlagPole = /\b(?:flag\s+)?pole\b/.test(equipmentText);
   const noBarbell =
+    equipmentUnavailableOrUnclear ||
     bodyweightOnly ||
     /\b(?:no\s+barbell|dumbbells?\s+only|kettlebells?\s+only|home\s+gym.*dumbbells?|only\s+dumbbells?)\b/.test(
       equipmentText
@@ -915,38 +938,43 @@ export function parseOnboardingPreferences(options = {}) {
     (hasSpecificEquipmentList &&
       !/\bbarbell|squat\s+rack|power\s+rack|olympic|bench\s+press\s+rack\b/.test(equipmentText));
   const noDumbbells =
+    equipmentUnavailableOrUnclear ||
     bodyweightOnly ||
     /\bno\s+dumbbells?\b/.test(equipmentText + ' ' + reqText) ||
     (hasSpecificEquipmentList &&
       !/\bdumbbells?|db\b|free\s+weights?|home\s+gym\b/.test(equipmentText));
   const noBench =
+    equipmentUnavailableOrUnclear ||
     bodyweightOnly ||
     /\bno\s+(?:weight\s+)?bench\b/.test(equipmentText + ' ' + reqText) ||
     (hasSpecificEquipmentList &&
       !/\bbench|adjustable\s+bench|flat\s+bench|incline\s+bench|home\s+gym\b/.test(equipmentText));
   const noCablesOrMachines =
+    equipmentUnavailableOrUnclear ||
     bodyweightOnly ||
     /\b(?:no\s+cables?|no\s+machines?|dumbbells?\s+only|kettlebells?\s+only|home\s+gym)\b/.test(equipmentText) ||
     (hasSpecificEquipmentList &&
       !/\bcable|machine|lat\s+pulldown|pulldown\b/.test(equipmentText));
   const noBands =
+    equipmentUnavailableOrUnclear ||
     bodyweightOnly ||
     /\bno\s+(?:resistance\s+)?bands?\b/.test(equipmentText + ' ' + reqText) ||
     (hasSpecificEquipmentList && !hasBands);
   const noRings =
+    equipmentUnavailableOrUnclear ||
     bodyweightOnly ||
     /\bno\s+(?:gymnastic\s+)?rings?\b/.test(equipmentText + ' ' + reqText) ||
     (hasSpecificEquipmentList && !hasRings);
   const noPullupBar =
-    /\bno\s+pull[\s-]?up\s+bar|without\s+pull[\s-]?up\s+bar\b/.test(equipmentText + ' ' + reqText) ||
+    equipmentUnavailableOrUnclear ||
+    /\bno\s+(?:pull[\s-]?up|chin[\s-]?up)\s+bars?|without\s+(?:a\s+)?(?:pull[\s-]?up|chin[\s-]?up)\s+bars?\b/.test(equipmentText + ' ' + reqText) ||
     bodyweightOnly ||
-    (hasSpecificEquipmentList &&
-      !/\bpull[\s-]?up|chin[\s-]?up|bar\b|rack|rig|doorway|home\s+gym\b/.test(equipmentText));
+    (hasSpecificEquipmentList && !hasPullupBar);
   const noDipBars =
-    /\bno\s+dip\s+bars?\b/.test(equipmentText + ' ' + reqText) ||
+    equipmentUnavailableOrUnclear ||
+    /\bno\s+(?:dip|parallel)\s+bars?\b/.test(equipmentText + ' ' + reqText) ||
     bodyweightOnly ||
-    (hasSpecificEquipmentList &&
-      !/\bdip\s+bars?|parallel\s+bars?|p-?bars?|dip\s+station|rings?|home\s+gym\b/.test(equipmentText));
+    (!hasDipBars && !hasFullGym);
 
   // Comprehensive injury / joint precaution detection
   const shoulderSensitive =
@@ -1033,6 +1061,12 @@ export function parseOnboardingPreferences(options = {}) {
     equipmentConstraints: {
       hasFullGym,
       bodyweightOnly,
+      equipmentUnknown,
+      equipmentUnclear,
+      hasExternalLoad,
+      noKettlebells: equipmentUnavailableOrUnclear || bodyweightOnly || (hasSpecificEquipmentList && !hasKettlebells),
+      noWeightedVestOrBelt: equipmentUnavailableOrUnclear || bodyweightOnly || (!hasWeightVest && !hasDipBelt && !hasWeightPlates && !hasExternalLoad),
+      noExternalLoad: equipmentUnavailableOrUnclear || bodyweightOnly || !hasExternalLoad,
       noBarbell,
       noDumbbells,
       noBench,
@@ -1042,6 +1076,11 @@ export function parseOnboardingPreferences(options = {}) {
       noPullupBar,
       noDipBars,
       hasRings,
+      hasPullupBar,
+      hasDipBars,
+      hasFlagPole,
+      noParallettes: equipmentUnavailableOrUnclear || bodyweightOnly || (hasSpecificEquipmentList && !hasParallettes),
+      noFlagPole: !hasFlagPole,
       hasBands,
       hasKettlebells,
       hasParallettes,

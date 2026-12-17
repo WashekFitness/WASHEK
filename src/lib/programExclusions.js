@@ -56,9 +56,9 @@ function parseGoalsList(rawGoals) {
  * requested skill training when no structured fitnessGoals array was recorded).
  */
 export function hasLearnSkillsGoal(options = {}) {
-  if (typeof options?.wantsSkills === 'boolean') {
-    return options.wantsSkills;
-  }
+  // An explicit positive override is always respected. A computed false value
+  // must not suppress a concrete skill goal written elsewhere in the profile.
+  if (options?.wantsSkills === true) return true;
 
   const trainingType = String(
     options?.trainingType || options?.training_type || ''
@@ -66,45 +66,64 @@ export function hasLearnSkillsGoal(options = {}) {
     .trim()
     .toLowerCase();
 
-  if (trainingType === 'weights') {
-    return false;
-  }
+  // The weights-only discipline intentionally excludes gymnastics/calisthenics
+  // skill work. Hybrid and both calisthenics disciplines may include it.
+  if (trainingType === 'weights') return false;
 
-  const combinedText = [
-    options?.requirements,
-    options?.training_requirements,
+  const goalAndRequirementText = [
     options?.goalDescription,
     options?.primary_goal,
     options?.goal,
+    options?.requirements,
+    options?.training_requirements,
   ]
     .filter(Boolean)
     .join(' ')
     .toLowerCase();
 
-  if (
-    /\b(?:no|skip|avoid|without|don'?t\s+(?:want|include|do))\s+(?:any\s+)?skills?\b/.test(
-      combinedText
-    )
-  ) {
-    return false;
-  }
-
-  const goals = parseGoalsList(
-    options?.fitnessGoals ?? options?.fitness_goals
-  );
-
-  if (goals.length > 0) {
-    return goals.some(
-      (g) => g === 'learn_skills' || g === 'learn skills'
+  const explicitSkillOptOut =
+    /\b(?:no|skip|avoid|exclude|omit|without|do\s+not\s+want|don'?t\s+want|do\s+not\s+include|don'?t\s+include)\s+(?:(?:any|calisthenics|gymnastics)\s+)?skills?\b/.test(
+      goalAndRequirementText
+    ) ||
+    /\b(?:no|skip|avoid|exclude|omit|without|do\s+not\s+want|don'?t\s+want|do\s+not\s+include|don'?t\s+include)\s+(?:the\s+)?(?:muscle[\s-]*ups?|handstands?|planche|front[\s-]*levers?|back[\s-]*levers?|human[\s-]*flags?|l[\s-]*sits?|v[\s-]*sits?)\b/.test(
+      goalAndRequirementText
     );
+
+  if (explicitSkillOptOut) return false;
+
+  const goals = [
+    ...parseGoalsList(options?.fitnessGoals ?? options?.fitness_goals),
+    ...parseGoalsList(options?.weightGoals ?? options?.weight_goals),
+  ];
+  if (goals.some((g) => ['learn_skills', 'learn skills', 'skill_development'].includes(g))) {
+    return true;
   }
 
-  // Fallback when fitnessGoals array is empty/absent (e.g. legacy profiles)
-  const goalText = String(
-    options?.goalDescription || options?.primary_goal || options?.goal || ''
-  ).toLowerCase();
+  // Specific skill names written in goal/requirement fields are real goals,
+  // even when the generic Learn Skills selection is absent.
+  const specificSkillPattern =
+    /\b(?:muscle[\s-]*ups?|one[\s-]*arm\s+pull[\s-]*ups?|oap|handstands?|handstand[\s-]*push[\s-]*ups?|hspu|planche|front[\s-]*levers?|back[\s-]*levers?|human[\s-]*flags?|pistol\s+squats?|l[\s-]*sits?|v[\s-]*sits?|manna|iron[\s-]*cross|90[\s-]*degree[\s-]*(?:holds?|push[\s-]*ups?))\b/;
 
-  return /\blearn[\s_]+skills?\b/.test(goalText);
+  // Structured skill values (for example, front_lever) are also explicit
+  // goals. Normalize separators before matching so sanitizers preserve them.
+  if (goals.some((goal) => specificSkillPattern.test(String(goal).replace(/[_-]+/g, ' ')))) return true;
+  if (specificSkillPattern.test(goalAndRequirementText)) return true;
+
+  // Current-skill notes count only when they describe an active learning goal,
+  // not merely a skill the athlete already owns.
+  const currentSkillsText = String(
+    options?.currentSkills || options?.current_skills || ''
+  ).toLowerCase();
+  const activeDevelopmentIntent =
+    /\b(?:want(?:s)?\s+to|trying\s+to|working\s+(?:toward|towards|on)|learning|learn|improve|master|achieve|develop|progress(?:ing)?\s+to)\b/.test(
+      currentSkillsText
+    );
+
+  if (activeDevelopmentIntent && specificSkillPattern.test(currentSkillsText)) {
+    return true;
+  }
+
+  return false;
 }
 
 export function isCalisthenicsSkillExercise(name = '') {
@@ -424,10 +443,19 @@ export function isExerciseUnsafeForAthlete(name = '', exclusions = {}, prefs = {
   if (eq.noBands && /\bband(?:ed|s)?\b/.test(lower)) return true;
   if (eq.noRings && /\bring(?:s)?\b/.test(lower)) return true;
   if (eq.noPullupBar && /\bpull[\s-]?up|chin[\s-]?up|hanging|dead\s+hang\b/.test(lower)) return true;
-  if (eq.noDipBars && /\bparallel\s+bar\s+dips?|weighted\s+(?:parallel\s+bar\s+)?dips?\b/.test(lower)) return true;
+  // Lever holds and muscle-up transitions need either a listed pull-up bar or rings.
+  if (eq.noPullupBar && !eq.hasRings && /front\s*lever|back\s*lever|muscle[\s-]*up|skin\s*the\s*cat|german\s*hang|inverted\s*(?:horizontal\s*)?rows?|australian\s*pull[\s-]?ups?/i.test(lower)) return true;
+  if (eq.noFlagPole && /human\s*flag|flag\s*pole/i.test(lower)) return true;
+  // Ring dips are allowed only when rings are listed; otherwise a listed parallel/straight-bar dip station is required.
+  if (eq.noDipBars && !eq.hasRings && /\bdips?\b/i.test(lower)) return true;
+  if (eq.noDipBars && eq.hasRings && /\b(?:parallel|straight)\s+bar\s+dips?\b/i.test(lower)) return true;
+  if (eq.noParallettes && /parallettes?/i.test(lower)) return true;
+  if (eq.noKettlebells && /\bkettlebells?\b|\bkb\b/i.test(lower)) return true;
+  if (eq.noWeightedVestOrBelt && /\b(?:weighted|weight)\s+(?:vest|belt)|\bdip\s+belts?\b/i.test(lower)) return true;
+  if (eq.noExternalLoad && /\b(?:weighted|loaded|external\s+load|weight\s*vest|dip\s*belt|weight\s*plate|barbell|dumbbell|kettlebell|machine|cable|leg\s*press)\b/i.test(lower)) return true;
 
   // Injury / pain biomechanical safeguards
-  if (inj.shoulderSensitive && /\bdips?\b|behind-the-neck|upright\s+row|overhead\s+press|military\s+press|shoulder\s+press|pike\s+push|handstand|hspu|planche|bench\s+press|lateral\s+raise/.test(lower)) {
+  if (inj.shoulderSensitive && /\bdips?\b|behind-the-neck|upright\s+row|overhead\s+press|military\s+press|shoulder\s+press|pike\s*(?:push|hold|support)|handstand|wall[\s-]*walk|hspu|planche|front\s*lever|back\s*lever|human\s*flag|muscle[\s-]*up|skin\s*the\s*cat|german\s*hang|straight[\s-]*arm\s*(?:hang|pull)|ring\s+support|parallel[\s-]*bar\s+support|bench\s+press|lateral\s+raise/.test(lower)) {
     return true;
   }
   if (inj.lowerBackSensitive && /deadlift|rdl\b|good\s+morning|bent-over\s+row|barbell\s+row|back\s+squat|superman|arch\s+body/.test(lower)) {
@@ -439,22 +467,22 @@ export function isExerciseUnsafeForAthlete(name = '', exclusions = {}, prefs = {
   if (inj.kneeSensitive && /squat|lunge|leg\s+extension|leg\s+press|jump|plyo|step-up/.test(lower)) {
     return true;
   }
-  if (inj.wristSensitive && /floor\s+push|standard\s+push|diamond\s+push|close-grip\s+push|pike\s+push|handstand|planche|front\s+squat|barbell\s+curl/.test(lower)) {
+  if (inj.wristSensitive && /floor\s+push|standard\s+push|diamond\s+push|close-grip\s+push|pike\s*(?:push|hold|support)|handstand|wall[\s-]*walk|planche|ring\s+support|parallel[\s-]*bar\s+support|front\s+squat|barbell\s+curl/.test(lower)) {
     return true;
   }
-  if (inj.elbowSensitive && /\bdips?\b|skullcrusher|triceps?\s+extension|french\s+press|chin[\s-]?up|diamond\s+push|close-grip/.test(lower)) {
+  if (inj.elbowSensitive && /\bdips?\b|skullcrusher|triceps?\s+extension|french\s+press|chin[\s-]?up|pull[\s-]?ups?|front\s*lever|back\s*lever|human\s*flag|muscle[\s-]*up|skin\s*the\s*cat|german\s*hang|straight[\s-]*arm\s*(?:hang|pull)|diamond\s+push|close-grip/.test(lower)) {
     return true;
   }
-  if (inj.hipSensitive && /lunge|split\s+squat|hanging\s+(?:leg|knee)|leg\s+raise|deep\s+squat|step-up/.test(lower)) {
+  if (inj.hipSensitive && /lunge|split\s+squat|pistol\s+squat|shrimp\s+squat|single[\s-]*leg\s+squat|cossack\s+squat|hanging\s+(?:leg|knee)|leg\s+raise|deep\s+squat|step-up/.test(lower)) {
     return true;
   }
-  if (inj.ankleFootSensitive && /calf|walking\s+lunge|jump|plyo|sprint|run/.test(lower)) {
+  if (inj.ankleFootSensitive && /calf|walking\s+lunge|pistol\s+squat|shrimp\s+squat|deep\s+squat|step-up|jump|plyo|sprint|run/.test(lower)) {
     return true;
   }
   if (inj.chestPecSensitive && /bench\s+press|push[\s-]?up|\bdips?\b|pec\s+fly|chest\s+fly/.test(lower)) {
     return true;
   }
-  if (inj.bicepTricepSensitive && /\bcurl\b|chin[\s-]?up|skullcrusher|triceps?\s+(?:pushdown|extension)|\bdips?\b|diamond\s+push/.test(lower)) {
+  if (inj.bicepTricepSensitive && /\bcurl\b|chin[\s-]?up|pull[\s-]?ups?|front\s*lever|back\s*lever|human\s*flag|muscle[\s-]*up|skin\s*the\s*cat|german\s*hang|straight[\s-]*arm\s*(?:hang|pull)|skullcrusher|triceps?\s+(?:pushdown|extension)|\bdips?\b|diamond\s+push/.test(lower)) {
     return true;
   }
 
@@ -706,6 +734,19 @@ export function sanitizeMicrocycleExclusions(microcycle, options = {}) {
     const inj = prefs.injuries;
     const allowWeightsHere = !isCalisthenics && !eq.bodyweightOnly;
     const candidates = [];
+
+    // A ring setup supports ring dips, not parallel/straight-bar dips.
+    // Offer the equipment-correct variation before generic pressing substitutions.
+    if (/\bdips?\b/.test(lower) && eq.hasRings && eq.noDipBars) {
+      candidates.push({
+        name: 'Ring Dips',
+        sets,
+        reps: '6-10',
+        rest_seconds: 120,
+        notes: 'Use only if pain-free and technically controlled; stop 2-3 reps before form breakdown.',
+        activation_cue: 'Keep rings close, shoulders controlled, and avoid excessive depth.',
+      });
+    }
 
     // Pattern-aware safe candidates matching original training stimulus
     if (/squat|leg\s+press|lunge|split\s+squat|step-up|calf|jump/.test(lower)) {

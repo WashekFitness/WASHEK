@@ -140,18 +140,40 @@ function buildGenderRules(gender) {
   return baseFairness;
 }
 
-function buildGoalAllocationDirective(data = {}, wantsSkills = true) {
-  const tokens = [
-    ...(Array.isArray(data.fitnessGoals) ? data.fitnessGoals : []),
-    ...(Array.isArray(data.weightGoals) ? data.weightGoals : []),
-  ]
-    .map((g) => String(g || '').toLowerCase().trim())
-    .filter(Boolean);
+function normalizeGoalList(value) {
+  if (Array.isArray(value)) {
+    return value.map((item) => String(item || '').trim()).filter(Boolean);
+  }
+  if (typeof value === 'string' && value.trim()) {
+    const cleaned = value.trim();
+    if (cleaned.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(cleaned);
+        if (Array.isArray(parsed)) {
+          return parsed.map((item) => String(item || '').trim()).filter(Boolean);
+        }
+      } catch {
+        // Treat non-JSON text as a comma/semicolon-separated list.
+      }
+    }
+    return cleaned.split(/[,;\n]+/).map((item) => item.trim()).filter(Boolean);
+  }
+  return [];
+}
 
+function buildGoalAllocationDirective(data = {}, wantsSkills = true) {
+  const fitnessGoals = normalizeGoalList(data.fitnessGoals ?? data.fitness_goals);
+  const weightGoals = normalizeGoalList(data.weightGoals ?? data.weight_goals);
+  const tokens = [...fitnessGoals, ...weightGoals].map((goal) => goal.toLowerCase());
+  const currentSkillsText = String(data.currentSkills || data.current_skills || '').toLowerCase();
+  const currentSkillsAreAnActiveGoal = /\b(?:want(?:s)?\s+to|trying\s+to|working\s+(?:toward|towards|on)|learning|learn|improve|master|achieve|develop|progress(?:ing)?\s+to)\b/.test(currentSkillsText);
   const freeText = [
     data.goalDescription,
+    data.primary_goal,
+    data.goal,
     data.requirements,
-    data.currentSkills,
+    data.training_requirements,
+    currentSkillsAreAnActiveGoal ? currentSkillsText : '',
   ]
     .filter(Boolean)
     .join(' ')
@@ -161,54 +183,61 @@ function buildGoalAllocationDirective(data = {}, wantsSkills = true) {
   const identifiedGoals = [];
 
   if (/\b(?:gain_muscle|muscle_growth|build_muscle|hypertrophy|aesthetics|body_recomp|recomp|muscle)\b/.test(combined)) {
-    identifiedGoals.push(
-      'Hypertrophy / Muscle Growth & Physique: Allocate challenging multi-joint & targeted isolation sets (8-15 reps, 1-2 RIR) across target muscles with measurable rep/load progression.'
-    );
+    identifiedGoals.push('Hypertrophy / physique: use goal-relevant resistance patterns and sustainable weekly volume, with measurable rep/load/variation progression.');
   }
-  if (/\b(?:get_stronger|gain_strength|strength|power|stronger)\b/.test(combined)) {
-    identifiedGoals.push(
-      'Strength Development: Prioritize primary compounds fresh at session start (4-8 reps or heavy leverage, 120-180s rest, 1-2 RIR) with measurable strength benchmarks.'
-    );
+  if (/\b(?:get_stronger|gain_strength|strength|power|stronger|powerlifting)\b/.test(combined)) {
+    identifiedGoals.push('Strength: prioritize the most specific compound or high-force movements while fresh, with appropriate 1–3 RIR, adequate rest, and measurable performance benchmarks.');
   }
   if (/\b(?:lose_weight|fat_loss|cut|lean\s+out|body_recomp|recomp)\b/.test(combined)) {
-    identifiedGoals.push(
-      'Fat Loss / Body Recomposition: Preserve lean tissue via solid resistance tension + sustainable conditioning/Zone-2 energy expenditure without crashing recovery.'
-    );
+    identifiedGoals.push('Fat loss / body recomposition: preserve strength and lean tissue with resistance training and only the conditioning volume that fits recovery and the selected discipline.');
   }
-  if (/\b(?:improve_endurance|endurance|stamina|cardio|conditioning|aerobic)\b/.test(combined)) {
-    identifiedGoals.push(
-      'Endurance & Conditioning: Integrate structured conditioning/Zone-2 blocks or controlled higher-rep work-capacity intervals directly in the weekly schedule without undermining strength/skill recovery.'
-    );
+  if (/\b(?:improve_endurance|endurance|stamina|cardio|conditioning|aerobic|work_capacity)\b/.test(combined)) {
+    identifiedGoals.push('Endurance / work capacity: include a specific, measurable conditioning or muscular-endurance stimulus compatible with the chosen discipline and recovery budget.');
   }
-  if (wantsSkills || /\b(?:learn_skills|muscle[\s-]*up|handstand|planche|front[\s-]*lever|back[\s-]*lever|human[\s-]*flag|[lv][\s-]*sit)\b/.test(combined)) {
-    identifiedGoals.push(
-      'Skill Acquisition: Place fresh CNS skill practice first in relevant sessions; for skills beyond current ability, prescribe prerequisite -> intermediate -> target progressions (never skip prerequisites).'
-    );
+  const specificSkillGoalPattern = /\b(?:muscle[\s-]*ups?|one[\s-]*arm\s+pull[\s-]*ups?|oap|handstands?|handstand[\s-]*push[\s-]*ups?|hspu|planche|front[\s-]*levers?|back[\s-]*levers?|human[\s-]*flags?|pistol\s+squats?|l[\s-]*sits?|v[\s-]*sits?|manna|iron[\s-]*cross|90[\s-]*degree[\s-]*(?:holds?|push[\s-]*ups?))\b/;
+  const explicitSkillOptOut = /\b(?:no|skip|avoid|exclude|omit|without|do\s+not\s+want|don'?t\s+want|do\s+not\s+include|don'?t\s+include)\s+(?:(?:any|calisthenics|gymnastics)\s+)?skills?\b|\b(?:no|skip|avoid|exclude|omit|without|do\s+not\s+want|don'?t\s+want|do\s+not\s+include|don'?t\s+include)\s+(?:the\s+)?(?:muscle[\s-]*ups?|handstands?|planche|front[\s-]*levers?|back[\s-]*levers?|human[\s-]*flags?|l[\s-]*sits?|v[\s-]*sits?)\b/.test(freeText);
+  const genericSkillGoal = tokens.some((goal) => ['learn_skills', 'learn skills', 'skill_development'].includes(goal));
+  const explicitSkillGoal = specificSkillGoalPattern.test(freeText) && !explicitSkillOptOut;
+  if (wantsSkills || genericSkillGoal || explicitSkillGoal) {
+    if (String(data.trainingType || data.training_type || '').toLowerCase() === 'weights') {
+      identifiedGoals.push('Skill-related objective under weightlifting-only discipline: preserve the exact requested skill goal in the goal inventory and develop only compatible weightlifting strength prerequisites (such as relevant pulling, pressing, shoulder/scapular, trunk, and grip capacity). Do NOT add direct calisthenics/gymnastics skill exercises that violate the selected weightlifting discipline; clearly recognize that direct skill practice would require a different training discipline.');
+    } else {
+      identifiedGoals.push('Skill acquisition: practice the exact requested skills at the athlete’s demonstrated level; when a target is beyond current ability, use a specific prerequisite → intermediate → target pathway.');
+    }
   }
   if (/\b(?:core|abs?|abdominals?|midsection|trunk)\b/.test(combined)) {
-    identifiedGoals.push(
-      'Core Strength: Program dedicated progressive anti-extension/compression core movements inside weekly sessions with clear hold/rep progression indicators.'
-    );
+    identifiedGoals.push('Core: program progressive, goal-relevant trunk work and track hold duration, repetitions, control, or load.');
   }
-  if (/\b(?:mobility|flexibility|general_health|health|longevity|posture)\b/.test(combined)) {
-    identifiedGoals.push(
-      'Mobility, Joint Resilience & General Health: Include movement-specific prep, scapular/hip/thoracic mobility, balanced agonist-antagonist ratios, and sustainable work capacity.'
-    );
+  if (/\b(?:mobility|flexibility|general_health|health|longevity|posture|balance)\b/.test(combined)) {
+    identifiedGoals.push('Mobility / balance / general health: include targeted mobility, balance, joint-capacity, or movement-quality work only where it matches the user’s stated goal and constraints.');
   }
+
+  const rawGoalInventory = [...fitnessGoals, ...weightGoals];
+  const individualGoalText = [data.goalDescription, data.primary_goal, data.goal]
+    .filter(Boolean)
+    .map((value) => String(value).trim())
+    .filter(Boolean);
+  const inventoryLines = [
+    ...rawGoalInventory.map((goal) => `- ${goal}`),
+    ...individualGoalText.map((goal) => `- User-written goal: ${goal}`),
+  ];
 
   if (identifiedGoals.length === 0) {
-    identifiedGoals.push(
-      'Balanced Strength, Hypertrophy & Movement Quality: Address compound strength, muscle balance, core stability, and work capacity proportionally.'
-    );
+    identifiedGoals.push('Use the user’s exact goal wording to identify the intended outcome; do not replace it with a generic fitness objective.');
   }
 
-  return `── MULTI-GOAL FULFILLMENT & PROGRESSION PATHWAY MANDATE (NON-NEGOTIABLE) ──
-Identify EVERY stated/selected goal above and verify each one has an active, meaningful place in the actual weekly workouts (specific exercises, sets, reps/holds, intensity, recovery, 12-week progression pathway, and measurable improvement indicators — never merely mentioned in summaries):
-${identifiedGoals.map((g, i) => `${i + 1}. ${g}`).join('\n')}
-- If the athlete has multiple goals (e.g., muscle + strength + endurance + skill + core), distribute weekly slots intelligently within the 20-set/muscle ceiling and session time budget so no goal silently disappears and competing demands do not cause excessive fatigue.
-- GOALS BEYOND CURRENT ABILITY: Never skip an ambitious goal AND never prescribe an unsafe advanced movement prematurely. Build the exact prerequisite -> intermediate -> target pathway from their actual current ability.
-- INDIVIDUALIZED PATTERN CALIBRATION & ZERO UNNECESSARY REGRESSION: Evaluate ability individually per movement pattern/skill (e.g., strong pulling with developing handstand control). Start each pattern at the athlete's exact current level — never regress capable athletes to beginner drills without a specific safety, recovery, or technical reason, and never overload areas still building foundations.
-- CONSERVATIVE UNKNOWN RULE: If any capability, strength, mobility, or personal detail is incomplete, do NOT invent facts or create false precision — make conservative, sound programming decisions based on what is known.`;
+  return `── COMPLETE GOAL INVENTORY & FULFILLMENT MANDATE (NON-NEGOTIABLE) ──
+USER-PROVIDED GOAL INVENTORY (preserve every item; do not merge away distinct goals):
+${inventoryLines.length ? inventoryLines.join('\n') : '- No structured goal list supplied; interpret the user-written goal information below.'}
+${individualGoalText.length ? `USER-WRITTEN GOAL DETAILS:\n${individualGoalText.join('\n')}` : ''}
+Identify EVERY distinct objective expressed in the complete onboarding information, including the exact goal inventory above, requirements, preferences, and written details. Do not treat the category examples below as a replacement for the user's actual goals.
+${identifiedGoals.map((goal, index) => `${index + 1}. ${goal}`).join('\n')}
+- Every objective must be represented by specific exercises or training methods in the actual weekly workouts, with an appropriate weekly dose, measurable progression, and a place in the 12-week plan.
+- Never claim goal coverage because a goal appears in a summary. Verify that the actual exercises provide a relevant stimulus.
+- If objectives compete for time or recovery, distribute the available safe workload deliberately; do not silently omit one and do not exceed the weekly muscle-set cap to force it in.
+- For goals beyond current ability, prescribe the progression from the athlete's actual present level. Do not prescribe the target skill prematurely and do not regress an already demonstrated ability without a specific safety, pain, recovery, or technique reason.
+- Keep exercise selection specific to the chosen training discipline and available equipment.
+- If information is ambiguous or incomplete, state no invented capability or measurement; make conservative decisions only where necessary for safe programming.`;
 }
 
 function buildContext(data = {}, wantsSkills = true) {
@@ -351,21 +380,23 @@ ${directiveEntries.map(([wd, dir]) => `- ${wd}: Program this exact day around "$
   }
   parts.push(buildAiCalibrationDirective(data));
 
-  if (fitnessGoals?.length) {
+  const normalizedFitnessGoals = normalizeGoalList(fitnessGoals);
+  const normalizedWeightGoals = normalizeGoalList(weightGoals);
+  if (normalizedFitnessGoals.length) {
     parts.push(
-      `SELECTED FITNESS GOALS: ${fitnessGoals.join(', ')}${goalDescription ? ` | Athlete goal details: ${goalDescription}` : ''}`
+      `SELECTED FITNESS GOALS: ${normalizedFitnessGoals.join(', ')}${goalDescription ? ` | Athlete goal details: ${goalDescription}` : ''}`
     );
   } else if (goalDescription) {
     parts.push(`GOALS: ${goalDescription}`);
   }
 
-  if (weightGoals?.length) {
+  if (normalizedWeightGoals.length) {
     parts.push(
-      `WEIGHT TRAINING GOALS: ${weightGoals.join(', ')}`
+      `WEIGHT TRAINING GOALS: ${normalizedWeightGoals.join(', ')}`
     );
   }
 
-  parts.push(buildGoalAllocationDirective(data, wantsSkills));
+  parts.push(buildGoalAllocationDirective({ ...data, trainingType }, wantsSkills));
 
   if (trainingType !== 'weights' && !wantsSkills) {
     parts.push(
@@ -732,9 +763,12 @@ Preserve the established 12-week 3-mesocycle cadence (with mandatory 1-week delo
 4. HARD VOLUME CEILING: NEVER exceed 20 working sets per muscle group per 7-day week (counting direct + overlapping indirect compound work; 20 is a max ceiling, not a target).
 5. HARD REST CEILING: Prescribe intentional rest periods up to a hard maximum of 8 minutes (480 seconds) — NEVER >480s; reserve 180–480s ONLY for genuinely demanding heavy compounds/weighted calisthenics/skills, keeping moderate compounds 90–150s and ordinary accessories 60–105s, always fitting within session duration.
 6. INJURY PREVENTION FIRST: Avoid routine failure, unsafe compensations, or excessive joint/tendon loading; enforce 1–2 RIR on primary lifts; respect every injury/exclusion strictly.${!wantsSkills ? ' Do NOT include any calisthenics skill exercises (no handstands, planches, levers, muscle-ups, human flags, L-sits, or V-sits).' : ''}
-7. DISCIPLINE & EQUIPMENT LOCK: 100% exclusive to selected discipline and strictly possible with actual listed equipment.
-8. SCHEMA FIELDS: Every exercise must have name, sets (numeric), reps (string), rest_seconds (numeric <= 480), concise practical notes (warm-up prep on exercise 1, effort/RIR, measurable progression), and specific activation_cue.
-9. FINAL SECTION 21 INTERNAL AUDIT (MANDATORY BEFORE OUTPUT): Verify User-Info, Starting-Ability, Goal Coverage, Discipline & Equipment, 12-Week Structure + Week 4/8/12 Deloads, <=20 weekly sets/muscle, <=480s rest, Duration Fit, Injury Prevention, and Nutrition Alignment. Use exact weekday names in day_name (e.g. "Monday - Upper Push"), NEVER "Day 1".
+7. DISCIPLINE & EQUIPMENT LOCK: 100% exclusive to selected discipline and strictly possible with actual listed equipment. Missing/blank equipment is UNKNOWN, never permission to assume a full gym. Never prescribe a bar, rings, belt, vest, cable, machine, bench, or weight unless the exact equipment is confirmed.
+8. GOAL TRACEABILITY: For EACH selected structured goal and each distinct free-text goal, output a measurable starting baseline, goal-specific exercise pathway, progression/hold rule, weekly dose, and retest metric. Current abilities are not goals. Never mark a goal as directly trained when only general conditioning is present. Unsupported or incompatible goals must be explicitly flagged rather than silently ignored.
+9. PERFORMANCE-GATED PROGRESSION: Change difficulty only after at least two separate logged sessions meet the prescribed top-end reps/hold, clean technique, and target RIR; regress or hold when performance, pain, fatigue, or recovery indicate. A calendar week alone never earns advancement.
+10. SAFETY & RECOVERY GATE: No routine failure, forced reps, grinders, pain-through instructions, or max-effort testing. Do not infer injury clearance. If a goal conflicts with training type, equipment, injury restrictions, schedule, or recovery, flag the conflict and do not promise that goal.
+11. SCHEMA FIELDS: Every exercise must have name, sets (numeric), reps (string), rest_seconds (numeric <= 480), concise practical notes (warm-up prep on exercise 1, effort/RIR, measurable progression), and specific activation_cue.
+12. FINAL SECTION 21 INTERNAL AUDIT (MANDATORY BEFORE OUTPUT): Verify User-Info, Starting-Ability, Goal Coverage, Discipline & Equipment, 12-Week Structure + Week 4/8/12 Deloads, <=20 weekly sets/muscle including meaningful indirect overlap, <=480s rest, Duration Fit, Injury Prevention, and Nutrition Alignment. Use exact weekday names in day_name (e.g. "Monday - Upper Push"), NEVER "Day 1". Report a goal as prerequisite-only or unresolved when it is not directly practiced; never fabricate missing baseline data, equipment, loads, or likely outcomes.
 
 ${OUTPUT_FORMAT}
 
@@ -1018,7 +1052,7 @@ export function buildWeekPrompt(
   return `${baseRules}
 
 OUTPUT: Return ONLY a JSON object containing ONE weekly microcycle for week ${safeWeek}.
-The microcycle must use mesocycle_index ${mesocycleIndex} and week_type "${mesocycle.name}" (or "Deload" on Weeks 4 & 8, "Taper" on Week 12).
+The microcycle must use mesocycle_index ${mesocycleIndex} and week_type "${mesocycle.name}" (or "Deload" on Weeks 4, 8, and 12).
 ${weekPhaseDirective}
 
 SCHEDULE & NAMING MANDATE (STRICT):
@@ -1031,13 +1065,19 @@ SCHEDULE & NAMING MANDATE (STRICT):
 
 SESSION DURATION, REST INTERVALS & VOLUME CEILINGS (STRICT — MAX 20 SETS/MUSCLE & MAX 8 MIN REST):
 - Target workout duration: ~${volumeTarget.targetMinutes} minutes per session (counting realistic warm-up/prep, working sets, rest periods, transitions, skill practice, and cooldown).
-- HARD WEEKLY SET CEILING: NEVER exceed 20 working sets per muscle group across the 7-day week (counting direct + conservative indirect overlapping work from compounds; exclude warm-ups). 20 is an absolute maximum, not a target.
+- HARD WEEKLY SET CEILING: NEVER exceed 20 working sets per muscle group across the 7-day week. Count direct and meaningful indirect work from compound exercises conservatively; exclude warm-ups. 20 is an absolute maximum, never a target. Final code-side validation must enforce the cap, and an unrecognized resistance exercise must be classified before the program can pass.
+- EQUIPMENT UNCERTAINTY: If equipment is missing, blank, or ambiguous, assume only safe no-equipment movements are available. Do not guess what the athlete owns.
+- GOAL VALIDATION: Keep a per-goal trace: user goal → current baseline → exercise/prerequisite → earned progression rule → measurable retest. Never call a goal fulfilled solely because a loosely related exercise appears.
+- PROGRESSION VALIDATION: Use two separate successful sessions with technique and RIR evidence before increasing difficulty. No automatic week-to-week difficulty increase when logged performance does not support it.
 - Include ${volumeTarget.minExercises}–${volumeTarget.maxExercises} distinct, complementary exercises on primary training days (~${volumeTarget.minSets}–${volumeTarget.maxSets} total working sets per session; ${volumeTarget.recoveryExercises} exercises on Low-CNS recovery days; reduced intensity ~40–50% and reduced volume on Weeks 4, 8, and 12).
-- REST INTERVAL RULES (HARD MAX 480s / 8 MINUTES): Prescribe ${wCompoundRest}–${Math.min(300, wCompoundRest + 60)}s rest on primary compounds/skills (up to 480s / 8 min absolute ceiling ONLY if genuinely heavy, near-maximal, or highly fatiguing), ${wSecondaryRest}–${Math.min(180, wSecondaryRest + 15)}s on secondary compounds, and ${wAccessoryRest}–105s on ordinary accessories (NEVER give 5–8 min rests to ordinary accessories or just to pad session time, and never sacrifice technique).
+- REST INTERVAL RULES (HARD MAX 480s / 8 MINUTES; long rests require a 90+ minute session and genuinely high-demand sets): Prescribe ${wCompoundRest}–${Math.min(300, wCompoundRest + 60)}s rest on primary compounds/skills (up to 480s / 8 min absolute ceiling ONLY for sessions of at least 90 minutes AND genuinely heavy, near-maximal, or highly fatiguing primary work), ${wSecondaryRest}–${Math.min(180, wSecondaryRest + 15)}s on secondary compounds, and ${wAccessoryRest}–105s on ordinary accessories (NEVER give 5–8 min rests to ordinary accessories or just to pad session time, and never sacrifice technique).
 - On the FIRST primary exercise of each training day, include a session-specific, non-exhausting 5–8 min warm-up/prep cue inside its "notes" (movement prep, dynamic mobility, progressive ramp-up sets, or skill prep) tailored to that exact workout.
 
 MULTI-GOAL, EQUIPMENT & SAFETY MANDATES (NON-NEGOTIABLE):
 - Program workouts to manage fatigue and actively address EVERY SINGLE ONE of the athlete's primary and secondary fitness goals, weight goals, and typed preferences with concrete exercises, progression pathways, and measurable improvement indicators.
+- PERFORMANCE-LED WEEK-TO-WEEK ADAPTATION (CRITICAL): Read the previous programmed week, recent workout logs, movement baseline, reported effort, completed sets/reps/load, and any pain/fatigue feedback. Match logged exercises to the previous prescriptions. Do not invent completed sets, load, rep quality, RIR, or a skill level. When logs show all prescribed sets completed at the top of the rep/hold range with clean technique, no pain, and at least 2 RIR on two separate exposures, progress only one variable by the smallest practical step (load, reps, leverage, range, hold time, or a harder skill variation). If the athlete is below target, missed sessions, or has no usable logs, repeat or conservatively adjust the current variation rather than automatically escalating difficulty. If pain or repeated technique breakdown is reported, remove/replace the aggravating pattern and reduce the relevant workload; never interpret pain as a normal progression signal. If performance declines across multiple exposures or fatigue feedback is elevated, reduce hard volume by about 10–20%, keep 2–3 RIR, and prioritize recovery. Maintain progress on secondary goals without exceeding recovery or volume limits.
+- SKILL-PROGRESSION GATE: For every skill goal, use the recorded named variation and movement-specific performance, not the global fitness label, gender, or unrelated strength numbers. Keep the current progression until objective criteria are met; advance one stage at a time, and do not skip prerequisite stages because the athlete is generally advanced. Where no named skill variation or reliable performance record exists, begin with a safe prerequisite assessment and mark exact readiness as unverified.
+- TARGETED MUSCLE-GROUP GOALS: If the athlete names a body part (for example chest, back, shoulders, arms, glutes, quads, hamstrings, calves), include direct exercises for that specific target instead of treating generic full-body resistance training as sufficient. Track the target muscle's weekly dose and count compound overlap toward the 20-set ceiling.
 - EQUIPMENT ACCURACY LOCK: Only prescribe exercises verified against the athlete's actual listed equipment and discipline. NEVER invent unlisted bands, benches, rings, cables, machines, dumbbells, or barbells.
 - EXACT SKILL & STRENGTH CALIBRATION + PREREQUISITE PATHWAY: Respect the athlete's exact current skills, working lifts, and experience tier per movement pattern. NEVER regress an advanced/capable athlete to beginner drills without a specific safety/recovery/technical reason, and never use gender stereotypes to set difficulty. If a goal is beyond current ability, prescribe safe prerequisite -> intermediate -> target progressions — never force unsafe or unattainable movements on Day 1.${
     scheduleFatigue.isEveryDay
@@ -1051,10 +1091,10 @@ MULTI-GOAL, EQUIPMENT & SAFETY MANDATES (NON-NEGOTIABLE):
       : ''
   }
 - Enforce 1-2 RIR on primary compounds (2 RIR for beginners or age 55+, never routine failure, forced reps, or compromised technique) with ${wCompoundRest}–${Math.min(300, wCompoundRest + 60)}s rest (<=480s max) to preserve CNS and accelerate adaptations.
-- Place highest ${wantsSkills ? 'neural/skill' : 'compound strength'} demands first in each workout (max 2 high-tendon/CNS skills/day).${!wantsSkills ? '\n- ZERO SKILLS POLICY: The athlete did NOT choose "Learn Skills" as a goal — do NOT include any handstands, muscle-ups, planches, front/back levers, human flags, L-sits, V-sits, or skill holds.' : ''}
+- Place highest ${wantsSkills ? 'neural/skill' : 'compound strength'} demands first in each workout (max 2 high-tendon/CNS skills/day).${!wantsSkills && trainingType !== 'weights' ? '\n- ZERO SKILLS POLICY: The athlete did NOT choose "Learn Skills" as a goal — do NOT include any handstands, muscle-ups, planches, front/back levers, human flags, L-sits, V-sits, or skill holds.' : ''}
 - Strictly fit the ~${volumeTarget.targetMinutes}-minute session duration budget with high-value compounds, accessories, prehab, and core work (zero filler).
 - Strictly exclude every exercise the athlete said hurts, aggravates a stated injury, or cannot do, along with any biomechanically related movement that could stress that area. Emphasize pain-free execution and stopping if sharp/joint pain, dizziness, faintness, or chest pain occurs (never diagnose injuries).
-- Final Section 21 internal audit before outputting: confirm User-Info compliance, exact starting ability, every goal covered with progression indicators, exact weekday count/names & directives, 100% discipline & equipment compliance, Weeks 4/8/12 deloads (~40–50% intensity reduction), <=20 weekly sets/muscle, <=480s (8 min) rest, injury prevention, and nutrition alignment.
+- Final internal audit before outputting: confirm every onboarding detail and every distinct goal is considered; start at actual demonstrated ability without unnecessary regression; verify weekday count/names, discipline, equipment, pain restrictions, recovery, and goal-specific progression; Weeks 4/8/12 must use the explicit deload prescription; no muscle group may exceed 20 working sets/week after direct and indirect overlap; rest must never exceed 480 seconds, and 5–8 minute rests are allowed only in sessions of at least 90 minutes for genuinely high-demand primary sets; ordinary accessories must use much shorter rests.
 
 Each day has day_name (must begin with exact weekday name), workout_type (Title Case like "Upper Push" or "Full Body Strength", never all lowercase), and exercises array.
 Each exercise has name, sets (number), reps (string), rest_seconds (number <= 480), notes (a short coaching cue, 6-12 words focused on session-matched warm-up prep on exercise 1, fatigue management, RIR, and measurable progression), and activation_cue (a short activation/form cue, 6-10 words). Keep both fields concise on every exercise; this keeps the response fast to generate without losing the coaching cue itself.

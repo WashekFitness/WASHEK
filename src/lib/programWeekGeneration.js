@@ -687,7 +687,8 @@ async function failWeek(
 async function generateOneWeek(
   program,
   user,
-  weekNumber
+  weekNumber,
+  { forceRegenerate = false } = {}
 ) {
   const programId =
     program.id;
@@ -754,14 +755,16 @@ async function generateOneWeek(
     );
 
   if (
-    existingWeek
+    existingWeek && !forceRegenerate
   ) {
     /*
      * The week may have been created by another browser tab or
      * device after our generation claim succeeded.
      *
      * Mark the generation record as completed instead of leaving
-     * it stuck in `generating`.
+     * it stuck in `generating`. When forceRegenerate is true, the
+     * existing microcycle is a prebuilt placeholder and must be
+     * replaced using current profile, baseline, and workout logs.
      */
 
     try {
@@ -1010,7 +1013,7 @@ async function generateOneWeek(
       weekNumber === 4 || weekNumber === 8
         ? 'recovery'
         : weekNumber === 12
-          ? 'taper_pr'
+          ? 'recovery'
           : 'volume',
   };
 
@@ -1035,33 +1038,28 @@ async function generateOneWeek(
     weekConfig,
   };
 
-  const sanitizedMicrocycle = sanitizeMicrocycleExclusions(
-    {
-      ...microcycle,
+  let safeMicrocycle;
+  try {
+    const sanitizedMicrocycle = sanitizeMicrocycleExclusions(
+      {
+        ...microcycle,
+        week_number: weekNumber,
+        mesocycle_index: getMesocycleIndex(weekNumber),
+        week_type:
+          microcycle.week_type ||
+          ([4, 8, 12].includes(weekNumber) ? 'Deload' : 'Progression'),
+      },
+      calibrationOptions
+    );
 
-      week_number:
-        weekNumber,
-
-      mesocycle_index:
-        getMesocycleIndex(
-          weekNumber
-        ),
-
-      week_type:
-        microcycle.week_type ||
-        (weekNumber === 4 || weekNumber === 8
-          ? 'Deload'
-          : weekNumber === 12
-            ? 'Taper'
-            : 'Progression'),
-    },
-    calibrationOptions
-  );
-
-  const safeMicrocycle = calibrateMicrocycleToSessionDuration(
-    sanitizedMicrocycle,
-    calibrationOptions
-  );
+    safeMicrocycle = calibrateMicrocycleToSessionDuration(
+      sanitizedMicrocycle,
+      calibrationOptions
+    );
+  } catch (error) {
+    await failWeek(programId, weekNumber);
+    throw error;
+  }
 
   try {
     await completeWeek(
@@ -1299,38 +1297,17 @@ export async function ensureCurrentProgramWeek(
           )
       );
 
-    if (
-      alreadyPresent
-    ) {
-      /*
-       * Week already exists (e.g. from 12-week macrocycle expansion).
-       * Advance current_week directly without calling generative AI or failing claim RPC.
-       */
-      try {
-        await supabase
-          .from('workout_programs')
-          .update({
-            current_week: nextWeek,
-            updated_at: new Date().toISOString(),
-          })
-          .eq('id', program.id);
-
-        program.current_week = nextWeek;
-        currentWeek = nextWeek;
-        generatedAny = false;
-      } catch (updErr) {
-        console.warn(
-          '[ProgramWeekGeneration] Failed to advance current_week directly:',
-          updErr
-        );
-      }
-    } else {
-      const result =
-        await generateOneWeek(
-          program,
-          user,
-          nextWeek
-        );
+    // Weeks 2–12 may already exist as a periodized preview built from
+    // Week 1. Do not mistake that preview for an adapted training week.
+    // Replace it through the normal generation path using recent logs,
+    // movement baselines, current restrictions, and the latest profile.
+    const result =
+      await generateOneWeek(
+        program,
+        user,
+        nextWeek,
+        { forceRegenerate: Boolean(alreadyPresent) }
+      );
 
       /*
        * If another tab/device is currently generating the week,
@@ -1387,7 +1364,6 @@ export async function ensureCurrentProgramWeek(
             );
         }
       }
-    }
   }
 
   /*

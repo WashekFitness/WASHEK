@@ -4,7 +4,8 @@
  * Implements scientific 3-phase macrocycle periodization:
  * - Mesocycle 1 (Weeks 1-4): Foundation, Work Capacity & Biomechanical Proficiency
  * - Mesocycle 2 (Weeks 5-8): Intensification, Progressive Overload & Mechanical Tension
- * - Mesocycle 3 (Weeks 9-12): Peak Strength, Neuromuscular Recruitment & Benchmark Testing
+ * - Mesocycle 3 (Weeks 9-11): Goal-Specific Intensification & Skill Development
+ * - Week 12: Mandatory Deload & Low-Fatigue Assessment
  *
  * Dynamic Adaptation:
  * As the user logs workouts and checks in with Coach Kael, future weeks
@@ -176,13 +177,16 @@ function getMovementTags(raw = '') {
 
 function parseRepRange(repStr) {
   const str = String(repStr || '').trim();
-  const match = str.match(/^(\d+)\s*[-–]\s*(\d+)$/);
+  // Timed skill prescriptions are commonly written as "6-10s" or
+  // "20-30 sec". Parse their time suffix so verified hold progression can
+  // participate in the same evidence-based gate as repetition targets.
+  const match = str.match(/^(\d+)\s*[-–]\s*(\d+)\s*(s|secs?|seconds?)?$/i);
   if (match) {
     return {
       min: parseInt(match[1], 10),
       max: parseInt(match[2], 10),
       isRange: true,
-      unit: '',
+      unit: match[3] ? 's' : '',
     };
   }
 
@@ -428,17 +432,169 @@ export const WEEK_CONFIGS = [
     weekNumber: 12,
     mesoIndex: 2,
     phase: 3,
-    weekType: 'Taper',
-    overload: 'taper_pr',
-    predicted_focus: 'Taper, Assessment & Consolidation: Reduced volume to clear fatigue and evaluate measurable progress safely (1-2 RIR).',
-    target_rir: '1-2 RIR (Benchmark Assessment)',
-    volume_delta: 'Taper (-35% volume)',
+    weekType: 'Deload',
+    overload: 'recovery',
+    predicted_focus: 'Mandatory final deload: reduce intensity 40–50%, lower volume, and assess progress with low-fatigue comparisons.',
+    target_rir: '4-5 RIR (Deload & Assessment)',
+    volume_delta: 'Deload (-40–50% intensity)',
   },
 ];
 
 /**
  * Calculates progressive overload and predicted progress target for an exercise
  */
+function getSessionRestCeiling(sessionMinutes = 60) {
+  const minutes = Number(sessionMinutes) || 60;
+  if (minutes >= 90) return 480;
+  if (minutes >= 60) return 240;
+  if (minutes >= 45) return 180;
+  return 120;
+}
+
+function getExerciseRestCeiling(exercise = {}, exerciseIndex = 0, sessionMinutes = 60) {
+  const exerciseName = String(exercise?.name || '').toLowerCase();
+  const reps = String(exercise?.reps || '').toLowerCase();
+  const notes = String(exercise?.notes || '').toLowerCase();
+  const meta = classifyExercisePattern(exercise);
+  const isDeloadExercise = /\bDELOAD:/i.test(notes) || Number(exercise?.deload_intensity_reduction_percent) > 0 || exercise?.predicted_metrics?.progression_type === 'deload';
+  const numericRep = reps.match(/\b(\d{1,3})\b/);
+  const repCount = numericRep ? Number(numericRep[1]) : null;
+  const shortSkillHold = /(?:hold|hang|isometric)/.test(reps) && repCount !== null && repCount <= 15;
+  const highEffortCue = /near[\s-]?max|maximal|very heavy|high[\s-]?intensity|highly fatiguing|0\s*[-–]?\s*1\s*rir|0\s*rir|85\s*%|90\s*%|95\s*%/.test(notes);
+  const lowRepStrength = repCount !== null && repCount <= 6;
+  const externallyLoadedHeavy = /\b(?:heavy|weighted|loaded|barbell|dumbbells?|db|kettlebells?|kb|machine|cable|plate[- ]loaded)\b/.test(exerciseName);
+  const isAccessory = /lateral\s*raise|front\s*raise|rear\s*delt|biceps?\s*curl|hammer\s*curl|triceps?\s*pushdown|triceps?\s*extension|kickback|chest\s*fly|cable\s*fly|pec\s*deck|calf\s*raise|leg\s*curl|leg\s*extension|face\s*pull|shrug|wrist|crunch|plank|dead\s*bug|pallof|mobility|stretch/i.test(exerciseName);
+  const highDemand = !isAccessory && (exerciseIndex < 2 || meta.isHeavyAxialSpine || meta.isHighTendonOrCnsSkill);
+  const genuinelyDemanding =
+    highEffortCue ||
+    (lowRepStrength && (externallyLoadedHeavy || meta.isHeavyAxialSpine)) ||
+    (shortSkillHold && meta.isHighTendonOrCnsSkill);
+  const sessionCap = getSessionRestCeiling(sessionMinutes);
+  if (isDeloadExercise) return Math.min(sessionCap, highDemand ? 180 : 120);
+
+  // 5–8 minute rests are reserved for genuinely demanding primary work in
+  // long (90+ minute) sessions. They are never used for ordinary accessories.
+  if (Number(sessionMinutes) >= 90 && highDemand && genuinelyDemanding) return 480;
+  if (highDemand) return Math.min(sessionCap, 240);
+  if (isAccessory || exerciseIndex >= 4) return Math.min(sessionCap, 120);
+  return Math.min(sessionCap, 150);
+}
+
+function scaleDeloadRepPrescription(rawReps, ratio = 0.55) {
+  const source = String(rawReps || '').trim();
+  if (!source) return source;
+
+  const scale = (value, minimum = 1) => Math.max(minimum, Math.round(Number(value) * ratio));
+  let output = source;
+  let changed = false;
+
+  // Scale every range, including composite prescriptions such as
+  // "6-10s / 3-4 reps". The previous parser only handled a range when it
+  // occupied the entire field and therefore missed many skill prescriptions.
+  output = output.replace(/\b(\d+)\s*[-–]\s*(\d+)\b/g, (_match, low, high) => {
+    changed = true;
+    const scaledLow = Math.max(1, Math.floor(Number(low) * ratio));
+    const scaledHigh = Math.max(scaledLow, Math.ceil(Number(high) * ratio));
+    return `${scaledLow}-${scaledHigh}`;
+  });
+
+  // Scale standalone hold durations (e.g. "30s hold" or "20 sec / side").
+  output = output.replace(/(?<![-\d])(\d+)\s*(s|sec|secs|seconds?)\b/gi, (_match, value, unit) => {
+    changed = true;
+    return `${scale(value, 3)}${unit}`;
+  });
+
+  // If there were no ranges or explicit durations, scale the leading rep
+  // count while preserving explanatory text such as "each leg" or "reps".
+  if (!changed) {
+    output = output.replace(/^(\s*)(\d+)(\b)/, (_match, space, value, boundary) => {
+      changed = true;
+      return `${space}${scale(value, 1)}${boundary}`;
+    });
+  }
+
+  return output;
+}
+
+function applyDeloadPrescription(microcycle, options = {}) {
+  if (!microcycle || !Array.isArray(microcycle.days)) return microcycle;
+
+  const weekNumber = Number(
+    microcycle.week_number || options.weekNumber || options.weekConfig?.weekNumber
+  );
+  if (![4, 8, 12].includes(weekNumber)) return microcycle;
+
+  const trainingType = String(options.trainingType || options.training_type || 'calisthenics').toLowerCase();
+  const days = microcycle.days.map((day) => ({
+    ...day,
+    exercises: (Array.isArray(day?.exercises) ? day.exercises : []).map((exercise) => {
+      const existingNotes = String(exercise?.notes || '').trim();
+      // Idempotent per exercise: later safety/goal passes may add an exercise
+      // after an earlier deload pass, but an already deloaded exercise must
+      // never have its sets/reps/load reduced a second time.
+      if (/\bDELOAD:\s*(?:keep (?:a|this) .*variation|reduce normal working resistance)/i.test(existingNotes) || Number(exercise?.deload_intensity_reduction_percent) > 0) {
+        return exercise;
+      }
+
+      const meta = classifyExercisePattern(exercise);
+      // Keep warm-ups, gentle mobility, pure stretching and easy aerobic
+      // recovery intact. Deload only actual resistance/skill stimulus.
+      if (meta.isPureStretchOrCardio || (!meta.isHardResistance && !(meta.muscles || []).length)) {
+        return exercise;
+      }
+
+      const sets = Math.max(1, Number(exercise?.sets) || 1);
+      const reducedSets = Math.max(1, Math.round(sets * 0.55));
+      const exerciseName = String(exercise?.name || '');
+      const hasExternalLoadInName = /\b(?:weighted|loaded|external\s+load|weight(?:ed)?|barbell|dumbbells?|db|kettlebells?|kb|cables?|machine|leg\s*press|smith|plate[- ]loaded)\b/i.test(exerciseName);
+      const isBodyweightNamed = !hasExternalLoadInName && /\b(?:bodyweight|hold|hang|plank|hollow|dead\s*bug|push[\s-]?up|pull[\s-]?up|chin[\s-]?up|squat|lunge|dip|row|leg\s*raise|knee\s*raise|crunch|l[\s-]*sit|v[\s-]*sit|handstand|ab\s*wheel|pistol)\b/i.test(exerciseName);
+      const isExternallyLoaded = hasExternalLoadInName || (trainingType === 'weights' && !isBodyweightNamed);
+      const isTimedOrBodyweight = !isExternallyLoaded || isBodyweightNamed;
+      const reps = isTimedOrBodyweight
+        ? scaleDeloadRepPrescription(exercise?.reps, 0.55)
+        : String(exercise?.reps || '');
+      const deloadCue = isTimedOrBodyweight
+        ? 'DELOAD: reduce total repetitions/hold time by about 45%; use a mechanically easier variation when needed, keep 4-5 RIR, and avoid maximal attempts.'
+        : 'DELOAD: use 55% of the last successful normal working load (45% lower); if no logged load exists, apply that multiplier to the first normal working load before the set, keep 4-5 RIR, and do not guess a weight.';
+
+      const loadUnit = String(exercise?.prescribed_load_unit || '').toLowerCase();
+      const roundLoad = (value) => {
+        const numeric = Number(value);
+        if (!Number.isFinite(numeric) || numeric <= 0) return null;
+        const increment = loadUnit === 'kg' ? 2.5 : 5;
+        return Math.max(increment, Math.round((numeric * 0.55) / increment) * increment);
+      };
+      const prescribedLoadMin = roundLoad(exercise?.prescribed_load_min);
+      const prescribedLoadMax = roundLoad(exercise?.prescribed_load_max);
+      const prescribedLoad = roundLoad(exercise?.prescribed_load);
+
+      return {
+        ...exercise,
+        sets: reducedSets,
+        reps,
+        ...(prescribedLoadMin !== null ? { deload_prescribed_load_min: prescribedLoadMin } : {}),
+        ...(prescribedLoadMax !== null ? { deload_prescribed_load_max: prescribedLoadMax } : {}),
+        ...(prescribedLoad !== null ? { deload_prescribed_load: prescribedLoad } : {}),
+        deload_prescribed_load_unit: loadUnit || null,
+        deload_load_is_numeric: prescribedLoad !== null || prescribedLoadMin !== null || prescribedLoadMax !== null,
+        deload_load_reference: isExternallyLoaded ? 'last_successful_working_load_or_current_week_normal_load' : null,
+        deload_load_formula: isExternallyLoaded ? 'normal_working_load * 0.55' : null,
+        deload_load_requires_user_or_log_reference: Boolean(isExternallyLoaded && prescribedLoad === null && prescribedLoadMin === null && prescribedLoadMax === null),
+        deload_volume_reduction_percent: 45,
+        deload_intensity_reduction_percent: 45,
+        deload_working_load_multiplier: isExternallyLoaded ? 0.55 : null,
+        notes: [existingNotes, deloadCue].filter(Boolean).join(' • '),
+      };
+    }),
+  }));
+
+  return {
+    ...microcycle,
+    week_type: weekNumber === 12 ? 'Deload & Assessment' : 'Deload',
+    days,
+  };
+}
+
 function calculateExerciseProgression({
   exercise,
   exIndex,
@@ -453,6 +609,9 @@ function calculateExerciseProgression({
   level = 'intermediate',
   age = null,
   highFatigue = false,
+  maxSetsPerCompound = null,
+  maxSetsPerAccessory = null,
+  lockPrescription = false,
 }) {
   const baseSets = Math.max(1, Number(exercise.sets) || 3);
   const baseReps = String(exercise.reps || '10');
@@ -663,7 +822,7 @@ function calculateExerciseProgression({
         : isSecondary
           ? volumeSpec.secondaryRestSeconds
           : volumeSpec.accessoryRestSeconds;
-      const maxRestCeiling = effectiveSess >= 105 ? 240 : 180;
+      const maxRestCeiling = getExerciseRestCeiling(exercise, exIndex, effectiveSess);
       targetRest = Math.min(maxRestCeiling, Math.max(targetRest, minAdequateRest));
 
       const roleCap = isCompound
@@ -693,10 +852,29 @@ function calculateExerciseProgression({
   }
 
   // If Kael identified an accelerated or recovery trajectory from actual workouts:
-  if (trajectory === 'accelerated') {
+  if (trajectory === 'accelerated' || trajectory === 'accelerating') {
     predictedProgress = `🎯 Kael Accelerated Target: ${predictedProgress}`;
   } else if (trajectory === 'recovering') {
     predictedProgress = `🛡️ Kael Protective Target: Regulated volume for joint integrity`;
+  }
+
+  if (lockPrescription && overload !== 'recovery' && overload !== 'taper_pr') {
+    const requestedLockedSets = Math.max(1, Number(exercise?.sets) || targetSets);
+    const lockedSetCap = exIndex < 2
+      ? Number(maxSetsPerCompound) || requestedLockedSets
+      : Number(maxSetsPerAccessory) || requestedLockedSets;
+    targetSets = Math.min(requestedLockedSets, Math.max(1, lockedSetCap));
+    targetReps = String(exercise?.reps || targetReps);
+    targetRest = Math.min(480, Math.max(30, Number(exercise?.rest_seconds) || targetRest));
+    effectiveTargetRir = trajectory === 'recovering'
+      ? '3 RIR (Recovery-protected)'
+      : '2 RIR (Evidence-led)';
+    predictedProgress = trajectory === 'accelerated' || trajectory === 'accelerating'
+      ? 'Verified live progression carried forward without stacking a second increase.'
+      : trajectory === 'recovering'
+        ? 'Live performance adjustment held; recover before earning the next increase.'
+        : 'Prescription held at the last verified level until another exposure supports progression.';
+    periodizationNote = 'Live adaptation lock: do not add a separate calendar-based progression to this logged prescription.';
   }
 
   const existingNotes = String(exercise.notes || '');
@@ -716,11 +894,15 @@ function calculateExerciseProgression({
     rest_seconds: targetRest,
     notes: combinedNotes,
     predicted_progress: predictedProgress,
+    progression_evidence_required: true,
+    progression_advancement_rule: 'The displayed phase target is a planned forecast, not permission to progress by calendar. Hold or scale the movement using actual workout records; automatic increases require two separate complete, clean, easy top-of-range sessions with no pain.',
     predicted_metrics: {
       target_rir: effectiveTargetRir,
       volume_delta,
       progression_type: overload,
       phase,
+      is_projected_not_earned: !lockPrescription,
+      requires_verified_performance: true,
     },
     activation_cue: exercise.activation_cue || 'Brace core and maintain optimal alignment.',
   };
@@ -733,6 +915,253 @@ function isLowCnsDayMeta(day = {}) {
         `${day?.day_name || ''} ${day?.workout_type || ''}`
       )
   );
+}
+
+/**
+ * Replace model-selected skill variations with the athlete's movement-specific
+ * next step. General fitness level is never used as proof of skill readiness.
+ * Supporting strength/prehab work remains, but an over-advanced target move is
+ * not allowed to survive merely because the model suggested it.
+ */
+function enforceMovementSpecificSkillReadiness(microcycle, options = {}) {
+  if (!microcycle || !Array.isArray(microcycle.days)) return microcycle;
+  const trainingType = String(options.trainingType || options.training_type || 'calisthenics').toLowerCase();
+  if (trainingType === 'weights') return microcycle;
+
+  const calibration = parseAthleteSkillAndStrengthCalibration(options);
+  const preferences = parseOnboardingPreferences(options);
+  const exclusions = detectUserExclusions([
+    options.requirements, options.training_requirements, options.goalDescription,
+    options.primary_goal, options.goal, options.notes,
+  ].filter(Boolean).join(' '));
+  const skillSpecs = [
+    { key: 'frontLever', active: calibration.wantsFrontLever, match: /front\s*lever|scapular\s*pull/i, direct: /(?:front\s*lever\s*(?:holds?|raises?|pulls?|touch)|(?:tuck|advanced\s*tuck|single[\s-]*leg|straddle|full)\s*front\s*lever)/i },
+    { key: 'backLever', active: calibration.wantsBackLever, match: /back\s*lever|skin\s*the\s*cat|german\s*hang/i, direct: /back\s*lever/i },
+    { key: 'planche', active: calibration.wantsPlanche, match: /planche|frog\s*stand|crow/i, direct: /planche/i },
+    { key: 'handstand', active: calibration.wantsHandstand, match: /handstand|\bhspu\b|wall\s*walk|pike\s*hold/i, direct: /handstand|\bhspu\b/i },
+    { key: 'muscleUp', active: calibration.wantsMuscleUp, match: /muscle[\s-]*up|explosive.*pull|high\s*pull/i, direct: /muscle[\s-]*up/i },
+    { key: 'humanFlag', active: calibration.wantsHumanFlag, match: /human\s*flag|flag\s*pole|vertical\s*flag/i, direct: /human\s*flag/i },
+    { key: 'lsit', active: calibration.wantsLsitVsit, match: /[lv][\s-]*sit|pike\s*compression/i, direct: /[lv][\s-]*sit/i },
+    { key: 'pistolSquat', active: calibration.wantsPistolSquat, match: /pistol\s*squat|shrimp\s*squat/i, direct: /pistol\s*squat/i },
+  ].filter((item) => item.active);
+
+  if (!skillSpecs.length) return microcycle;
+
+  const days = microcycle.days.map((day) => ({
+    ...day,
+    exercises: Array.isArray(day?.exercises) ? day.exercises.map((exercise) => ({ ...exercise })) : [],
+  }));
+  let insertCursor = 0;
+
+  for (const skill of skillSpecs) {
+    const target = selectCalibratedSkillExercise(skill.key, calibration, false);
+    if (!target?.name) continue;
+    if (isExerciseUnsafeForAthlete(target.name, exclusions, { ...preferences, trainingType })) {
+      continue;
+    }
+
+    const targetName = target.name.toLowerCase();
+    const allMatches = [];
+    days.forEach((day, dayIndex) => {
+      (day.exercises || []).forEach((exercise, exerciseIndex) => {
+        const name = String(exercise?.name || '');
+        if (skill.match.test(name)) allMatches.push({ dayIndex, exerciseIndex, name });
+      });
+    });
+
+    const alreadyExact = allMatches.some((item) => item.name.toLowerCase() === targetName);
+    if (alreadyExact) continue;
+
+    // Replace the most clearly direct target drill first. Keep general strength
+    // prerequisites as support, but remove other target-stage prescriptions so
+    // an AI-suggested full/straddle variation cannot remain alongside a novice target.
+    const directMatch = allMatches.find((item) => skill.direct.test(item.name));
+    const targetExercise = {
+      ...target,
+      goal_skill: skill.key,
+      goal_skill_prerequisite: /prereq|preparation|\bprep\b|foundation|protraction\s*plank|plank\s*lean|assisted\s*negative/i.test(target.name),
+      goal_skill_readiness_source: 'movement_specific_calibration',
+    };
+
+    if (directMatch) {
+      const day = days[directMatch.dayIndex];
+      const kept = [];
+      day.exercises.forEach((exercise, index) => {
+        if (index === directMatch.exerciseIndex) kept.push({ ...targetExercise });
+        else if (skill.direct.test(String(exercise?.name || ''))) {
+          // Additional direct variants are removed; one correctly calibrated
+          // target exposure is safer and more measurable than competing stages.
+        } else kept.push(exercise);
+      });
+      day.exercises = kept;
+      continue;
+    }
+
+    const eligible = days
+      .map((day, index) => ({ day, index }))
+      .filter(({ day }) => !day?.is_rest_day && !isLowCnsDayMeta(day) && Array.isArray(day.exercises));
+    if (!eligible.length) continue;
+    const chosen = eligible[insertCursor % eligible.length];
+    insertCursor += 1;
+    if (!chosen.day.exercises.some((exercise) => String(exercise?.name || '').toLowerCase() === targetName)) {
+      chosen.day.exercises.push(targetExercise);
+    }
+  }
+
+  return { ...microcycle, days };
+}
+
+function buildWorkoutQualityAudit(microcycle, options = {}) {
+  const errors = [];
+  const warnings = [];
+  const trainingType = String(options.trainingType || options.training_type || 'calisthenics').toLowerCase();
+  const weekNumber = Number(microcycle?.week_number || options.weekNumber || options.week_number || 1);
+  const isDeloadWeek = [4, 8, 12].includes(weekNumber);
+  const preferences = parseOnboardingPreferences(options);
+  const equipment = preferences.equipmentConstraints || {};
+  const resolvedDays = resolveWorkoutDays({ ...options, existingDays: microcycle?.days || [] });
+  const activeDays = (microcycle?.days || []).filter((day) =>
+    !day?.is_rest_day && Array.isArray(day?.exercises) && day.exercises.length > 0
+  );
+  const scheduleWeekdays = resolvedDays.map((day) => String(day).toLowerCase());
+  const actualWeekdays = activeDays.map((day) => String(extractWeekdayFromDayName(day?.day_name || '') || '').toLowerCase());
+
+  if (!Array.isArray(microcycle?.days) || !microcycle.days.length) errors.push('The generated week has no workout days.');
+  if (activeDays.length !== resolvedDays.length) {
+    errors.push(`Expected ${resolvedDays.length} scheduled training days but found ${activeDays.length}.`);
+  }
+  for (const weekday of scheduleWeekdays) {
+    if (!actualWeekdays.includes(weekday)) errors.push(`The required ${weekday} training day is missing or incorrectly named.`);
+  }
+  const requestedSessionMinutes = Number(preferences.sessionMinutes);
+  if (Number.isFinite(requestedSessionMinutes) && requestedSessionMinutes >= 15) {
+    for (const day of activeDays) {
+      const estimatedMinutes = estimateDayDurationMinutes(day);
+      if (estimatedMinutes > requestedSessionMinutes + 3) {
+        errors.push(`${day.day_name || 'A workout day'} is estimated at ${estimatedMinutes} minutes, exceeding the requested ${requestedSessionMinutes}-minute session window.`);
+      }
+    }
+  }
+
+  if (equipment.equipmentUnknown || equipment.equipmentUnclear) {
+    if (['weights', 'weighted_calisthenics', 'hybrid'].includes(trainingType)) {
+      errors.push(`Equipment is missing or ambiguous for ${trainingType}; the generator cannot verify that the selected discipline is possible.`);
+    } else {
+      warnings.push('Equipment was not specified. Equipment-dependent movements are treated as unavailable.');
+    }
+  }
+  if (['weights', 'weighted_calisthenics', 'hybrid'].includes(trainingType) && equipment.noExternalLoad) {
+    errors.push(`${trainingType} requires confirmed external resistance equipment, but none was identified.`);
+  }
+
+  const safetyContext = [
+    options.requirements, options.training_requirements, options.goalDescription,
+    options.primary_goal, options.goal, options.notes,
+  ].filter(Boolean).join(' ');
+  const exclusions = detectUserExclusions(safetyContext);
+  const weeklyMuscleSets = {};
+  const unknownExercises = [];
+  let hardWorkingSets = 0;
+
+  for (const day of microcycle?.days || []) {
+    const exercises = Array.isArray(day?.exercises) ? day.exercises : [];
+    for (let index = 0; index < exercises.length; index += 1) {
+      const exercise = exercises[index] || {};
+      const name = String(exercise.name || '').trim();
+      const sets = Number(exercise.sets);
+      const rest = Number(exercise.rest_seconds);
+      const reps = String(exercise.reps || '').trim();
+      if (!name) errors.push(`An exercise on ${day?.day_name || 'an unnamed day'} has no name.`);
+      if (!Number.isFinite(sets) || sets < 1 || !Number.isInteger(sets)) errors.push(`${name || 'An exercise'} has an invalid working-set count.`);
+      if (!reps) errors.push(`${name || 'An exercise'} has no rep, hold, or duration prescription.`);
+      if (!Number.isFinite(rest) || rest <= 0 || rest > 480) errors.push(`${name || 'An exercise'} has an invalid rest interval (${exercise.rest_seconds}).`);
+      if (Number.isFinite(rest) && rest > getExerciseRestCeiling(exercise, index, preferences.sessionMinutes || 60)) {
+        errors.push(`${name || 'An exercise'} prescribes ${rest}s rest above its demand/session-specific ceiling.`);
+      }
+      if (/\b(?:amrap|to failure|forced reps|push through pain|train through pain|0\s*rir|max(?:imum)? effort)\b/i.test(`${reps} ${exercise.notes || ''}`)) {
+        errors.push(`${name || 'An exercise'} contains a failure-based or pain-through prescription.`);
+      }
+      if (isExerciseUnsafeForAthlete(name, exclusions, { ...preferences, trainingType })) {
+        errors.push(`${name || 'An exercise'} conflicts with the selected discipline, equipment, or stated restrictions.`);
+      }
+
+      const meta = classifyExercisePattern(exercise);
+      if (meta.isUnclassifiedResistanceCandidate) {
+        unknownExercises.push(name);
+        errors.push(`Resistance/skill exercise "${name}" has no reliable muscle classification; it cannot be safely volume-checked.`);
+      }
+      if (meta.isHardResistance && Number.isFinite(sets) && sets > 0) {
+        hardWorkingSets += sets;
+        for (const muscle of meta.muscles) weeklyMuscleSets[muscle] = (weeklyMuscleSets[muscle] || 0) + sets;
+        for (const muscle of meta.synergistMuscles || []) weeklyMuscleSets[muscle] = (weeklyMuscleSets[muscle] || 0) + sets * 0.5;
+      }
+
+      if (isDeloadWeek && (meta.isHardResistance || exercise.goal_skill)) {
+        if (Number(exercise.deload_intensity_reduction_percent) < 40) {
+          errors.push(`${name || 'An exercise'} is missing the required 40–50% deload intensity reduction in Week ${weekNumber}.`);
+        }
+        if (Number(exercise.deload_volume_reduction_percent) < 40) {
+          errors.push(`${name || 'An exercise'} is missing the required working-volume reduction in Week ${weekNumber}.`);
+        }
+        const externallyLoaded = /\b(?:weighted|loaded|barbell|dumbbells?|db|kettlebells?|kb|machine|cable|leg\s*press|smith|plate[- ]loaded)\b/i.test(name);
+        if (externallyLoaded && Math.abs(Number(exercise.deload_working_load_multiplier) - 0.55) > 0.001) {
+          errors.push(`${name || 'An exercise'} is missing the 55% working-load deload multiplier in Week ${weekNumber}.`);
+        }
+        if (externallyLoaded && !exercise.deload_load_is_numeric && exercise.deload_load_formula !== 'normal_working_load * 0.55') {
+          errors.push(`${name || 'An exercise'} has no numeric normal load and is missing its explicit 55% deload load formula in Week ${weekNumber}.`);
+        }
+      }
+    }
+  }
+
+  for (const [muscle, sets] of Object.entries(weeklyMuscleSets)) {
+    if (sets > 20.0001) errors.push(`${muscle} reaches ${sets.toFixed(1)} effective weekly sets, exceeding the 20-set hard ceiling.`);
+  }
+  if (isDeloadWeek && !/deload/i.test(String(microcycle?.week_type || ''))) {
+    errors.push(`Week ${weekNumber} must be explicitly labeled as a deload week.`);
+  }
+
+  const goalCoverage = makeGoalCoverageDiagnostics(microcycle, options);
+  const unresolvedGoals = (goalCoverage.goals || []).filter((goal) => goal.status === 'review_required');
+  const goalsMissingMeasurementPlans = (goalCoverage.goals || []).filter((goal) => !goal.measurement_plan?.baseline_measurement || !goal.measurement_plan?.progress_metric || !goal.measurement_plan?.advancement_gate);
+  if (goalsMissingMeasurementPlans.length) errors.push(`These goals are missing measurable baseline/progression criteria: ${goalsMissingMeasurementPlans.map((goal) => goal.goal).join('; ')}.`);
+  if (unresolvedGoals.length) {
+    errors.push(`These stated goals do not yet have a verified compatible training pathway: ${unresolvedGoals.map((goal) => goal.goal).join('; ')}.`);
+  }
+  const prerequisiteOnly = (goalCoverage.goals || []).filter((goal) => goal.status === 'prerequisites_only');
+  if (prerequisiteOnly.length) {
+    warnings.push(`Prerequisite-stage only (not direct target practice): ${prerequisiteOnly.map((goal) => goal.goal).join('; ')}.`);
+  }
+  if (!goalCoverage.inventory?.length) warnings.push('No explicit measurable goal was supplied; this is a general program rather than a goal-verified program.');
+
+  return {
+    passed: errors.length === 0,
+    week_number: weekNumber,
+    expected_training_days: resolvedDays.length,
+    actual_training_days: activeDays.length,
+    weekly_effective_sets_by_muscle: Object.fromEntries(Object.entries(weeklyMuscleSets).map(([key, value]) => [key, Math.round(value * 10) / 10])),
+    hard_working_sets: hardWorkingSets,
+    unknown_exercises: [...new Set(unknownExercises)],
+    goal_statuses: (goalCoverage.goals || []).map(({ goal, status, category }) => ({ goal, status, category })),
+    errors,
+    warnings,
+    note: 'A passed software audit confirms configured rules only. It does not guarantee individual outcomes, diagnose injury risk, or replace live deployment and real-user validation.',
+  };
+}
+
+function finalizeMicrocycleWithQualityGate(microcycle, options = {}) {
+  const goalCoverage = makeGoalCoverageDiagnostics(microcycle, options);
+  const audit = buildWorkoutQualityAudit(microcycle, options);
+  if (!audit.passed) {
+    const error = new Error(`Workout generation stopped by its quality gate: ${audit.errors.join(' ')}`);
+    error.qualityReport = audit;
+    throw error;
+  }
+  return {
+    ...microcycle,
+    goal_coverage: goalCoverage,
+    quality_audit: audit,
+  };
 }
 
 /**
@@ -803,10 +1232,16 @@ export function buildSingleWeekMicrocycle(baseWeek1, config, options = {}) {
       },
       options
     );
-    return enforceRecoveryAndStimulusBalance(sanitizedWeek1, {
+    const goalCoveredWeek1 = enforceMovementSpecificSkillReadiness(
+      ensureGoalAndRequirementCoverage(sanitizedWeek1, options), options
+    );
+    const enforcedWeek1 = enforceRecoveryAndStimulusBalance(goalCoveredWeek1, {
       ...options,
       weekConfig: config,
     });
+    const durationFittedWeek1 = fitMicrocycleToSessionDuration(enforcedWeek1, options);
+    const withFinalSkillRules = addSkillProgressionGuidance(durationFittedWeek1, options);
+    return finalizeMicrocycleWithQualityGate(withFinalSkillRules, options);
   }
 
   // Build periodized days for weeks 2 through 12
@@ -879,9 +1314,25 @@ export function buildSingleWeekMicrocycle(baseWeek1, config, options = {}) {
     },
     options
   );
-  return enforceRecoveryAndStimulusBalance(sanitizedPeriodized, {
+  const goalCoveredPeriodized = enforceMovementSpecificSkillReadiness(
+    ensureGoalAndRequirementCoverage(sanitizedPeriodized, options), options
+  );
+  const enforcedPeriodized = enforceRecoveryAndStimulusBalance(goalCoveredPeriodized, {
     ...options,
     weekConfig: config,
+  });
+  const durationFittedPeriodized = fitMicrocycleToSessionDuration(enforcedPeriodized, options);
+  const withFinalSkillRules = addSkillProgressionGuidance(durationFittedPeriodized, options);
+  // Apply deload last so no recovery/goal/duration pass can add fresh full-load
+  // work into Weeks 4, 8, or 12 after the deload prescription was applied.
+  const finalizedPeriodized = applyDeloadPrescription(withFinalSkillRules, {
+    ...options,
+    weekNumber,
+    weekConfig: config,
+  });
+  return finalizeMicrocycleWithQualityGate(finalizedPeriodized, {
+    ...options,
+    weekNumber,
   });
 }
 
@@ -1191,12 +1642,12 @@ function buildLowCnsRecoveryDay({
             activation_cue: 'Pin shoulder blades back smoothly.',
           }
         : {
-            name: 'Active Scapular Shrugs & Dead Hang Flow',
-            sets: 3,
-            reps: '25-30s',
-            rest_seconds: 60,
-            notes: 'Decompress spine and restore overhead shoulder mobility (2-3 RIR).',
-            activation_cue: 'Hang long and depress shoulder blades smoothly.',
+            name: 'Scapular Wall Slides & Controlled Shoulder Elevation',
+            sets: 2,
+            reps: '10-12',
+            rest_seconds: 45,
+            notes: 'Restore comfortable overhead scapular motion without requiring a pull-up bar or hanging apparatus.',
+            activation_cue: 'Keep ribs stacked; slide arms only through a comfortable, pain-free range.',
           },
       {
         name: wantsSkills && skillGoals.handstand ? 'Wall Line & Wrist Conditioning Hold' : 'Hollow Body Hold',
@@ -2172,7 +2623,7 @@ function buildDurationAccessoryPool({
       name:
         isFatLossOrEndurance || allowWeights
           ? 'Zone 2 Incline Walk / Bike / Conditioning Finisher'
-          : 'Shadow Conditioning / Jump Rope / Mobility Cooldown',
+          : 'Shadow Boxing / Marching in Place / Mobility Cooldown (No Equipment)',
       sets: 1,
       reps: cardioDurationLabel,
       rest_seconds: 30,
@@ -2194,6 +2645,103 @@ function buildDurationAccessoryPool({
  * by scaling primary working sets/rests and adding purposeful, non-redundant accessories,
  * unilateral work, joint prehab, and core/conditioning finishers.
  */
+function fitMicrocycleToSessionDuration(microcycle, options = {}) {
+  if (!microcycle || !Array.isArray(microcycle.days)) return microcycle;
+  const requestedMinutes = Number(parseOnboardingPreferences(options).sessionMinutes);
+  if (!Number.isFinite(requestedMinutes) || requestedMinutes < 15) return microcycle;
+
+  const goalText = [
+    ...(Array.isArray(options.fitnessGoals) ? options.fitnessGoals : []),
+    ...(Array.isArray(options.weightGoals) ? options.weightGoals : []),
+    options.goalDescription || '',
+    options.primary_goal || '',
+    options.goal || '',
+    options.requirements || '',
+  ].join(' ').toLowerCase();
+  const protectsConditioning = /endurance|stamina|cardio|aerobic|5k|10k|marathon|running/.test(goalText);
+
+  const days = microcycle.days.map((day) => {
+    if (!day || day.is_rest_day || !Array.isArray(day.exercises) || day.exercises.length === 0) return day;
+    const exercises = day.exercises.map((exercise) => ({ ...exercise }));
+    const maxRest = requestedMinutes <= 25 ? 75 : requestedMinutes <= 35 ? 90 : requestedMinutes <= 48 ? 120 : 240;
+
+    exercises.forEach((exercise, index) => {
+      const timedMinutes = String(exercise.reps || '').match(/(\d+(?:\.\d+)?)(?:\s*[-–]\s*(\d+(?:\.\d+)?))?\s*min(?:utes?)?\b/i);
+      if (timedMinutes) {
+        // Reserve time for warm-up, transitions and the main goal work. Short
+        // sessions cannot contain a full 15–20 minute finisher on top of lifting.
+        if (requestedMinutes <= 25) {
+          const cap = Math.max(5, requestedMinutes - 8);
+          exercise.reps = `${Math.min(cap, Number(timedMinutes[1]))} min steady`;
+        }
+        return;
+      }
+      const currentRest = Math.max(30, Number(exercise.rest_seconds) || 60);
+      const slotRestCap = index === 0 ? maxRest : index === 1 ? Math.min(maxRest, 90) : Math.min(maxRest, 75);
+      const sets = Math.max(1, Number(exercise.sets) || 1);
+      const setCap = requestedMinutes <= 25 ? 2 : requestedMinutes <= 35 ? 3 : requestedMinutes <= 48 ? (index < 2 ? 3 : 2) : sets;
+      exercise.rest_seconds = Math.min(currentRest, slotRestCap);
+      exercise.sets = Math.min(sets, setCap);
+    });
+
+    const estimate = () => estimateDayDurationMinutes({ ...day, exercises });
+    const isGoalAnchor = (exercise) => Boolean(exercise?.goal_skill) ||
+      /front\s*lever|back\s*lever|planche|handstand|muscle[\s-]*up|human\s*flag|[lv][\s-]*sit|pistol\s*squat/i.test(String(exercise?.name || ''));
+
+    // Trim lowest-priority work first. Never remove a goal-skill anchor while
+    // a non-goal accessory remains, and keep at least one main movement.
+    let guard = 0;
+    while (estimate() > requestedMinutes && exercises.length > 1 && guard < 80) {
+      guard += 1;
+      let removeIndex = -1;
+      for (let i = exercises.length - 1; i >= 0; i--) {
+        if (i === 0 || isGoalAnchor(exercises[i])) continue;
+        const name = String(exercises[i]?.name || '');
+        const isConditioning = /zone\s*2|conditioning|walk|bike|cycle|shadow|marching/i.test(name) || /\bmin(?:utes?)?\b/i.test(String(exercises[i]?.reps || ''));
+        if (isConditioning && protectsConditioning) continue;
+        removeIndex = i;
+        break;
+      }
+
+      if (removeIndex >= 0) {
+        exercises.splice(removeIndex, 1);
+        continue;
+      }
+
+      // If only required movements remain, reduce working sets before removing
+      // any goal pathway. This keeps the session compact without changing its target.
+      let reducibleIndex = -1;
+      for (let i = exercises.length - 1; i >= 0; i--) {
+        if ((Number(exercises[i]?.sets) || 1) > 1) {
+          reducibleIndex = i;
+          break;
+        }
+      }
+      if (reducibleIndex >= 0) {
+        exercises[reducibleIndex] = { ...exercises[reducibleIndex], sets: Math.max(1, Number(exercises[reducibleIndex].sets) - 1) };
+        continue;
+      }
+
+      // Last resort: remove the least important non-primary goal anchor only
+      // when the session cannot otherwise fit. The weekly validation then shows
+      // the goal as missing/prerequisite-only rather than falsely claiming success.
+      const lastGoal = exercises.map((exercise, index) => ({ exercise, index }))
+        .reverse()
+        .find(({ exercise, index }) => index > 0 && isGoalAnchor(exercise));
+      if (lastGoal) {
+        exercises.splice(lastGoal.index, 1);
+        continue;
+      }
+
+      break;
+    }
+
+    return { ...day, exercises };
+  });
+
+  return { ...microcycle, days };
+}
+
 export function calibrateMicrocycleToSessionDuration(microcycle, options = {}) {
   if (!microcycle || !Array.isArray(microcycle.days) || microcycle.days.length === 0) {
     return microcycle;
@@ -2250,7 +2798,7 @@ export function calibrateMicrocycleToSessionDuration(microcycle, options = {}) {
     skipDayRenaming: true,
   });
 
-  const maxRestCeiling = volumeTarget.targetMinutes >= 105 ? 240 : 180;
+  const maxRestCeiling = getSessionRestCeiling(volumeTarget.targetMinutes);
   const weeklyUsedNames = new Set();
   const weeklyUsedEssences = new Set();
   const weeklyUsedTags = new Set();
@@ -2336,7 +2884,7 @@ export function calibrateMicrocycleToSessionDuration(microcycle, options = {}) {
         return {
           ...ex,
           sets: Math.min(safeCap, targetSets),
-          rest_seconds: Math.min(maxRestCeiling, targetRest),
+          rest_seconds: Math.min(getExerciseRestCeiling(ex, idx, volumeTarget.targetMinutes), targetRest),
         };
       });
     }
@@ -2525,6 +3073,7 @@ export function calibrateMicrocycleToSessionDuration(microcycle, options = {}) {
 
   // Guarantee EVERY user-specified weekday focus, skill, goal (balance, mobility, endurance, core, focus areas) is present
   finalized = ensureGoalAndRequirementCoverage(finalized, options);
+  finalized = enforceMovementSpecificSkillReadiness(finalized, options);
 
   // Calibrate Week 1 reps/loads using recorded Movement Maxes & recent live workout inputs
   if (Number(finalized?.week_number || 1) <= 1) {
@@ -2534,9 +3083,15 @@ export function calibrateMicrocycleToSessionDuration(microcycle, options = {}) {
   // Eliminate repeat exercises across different training days of the same week
   finalized = deduplicateWeeklyExercises(finalized, options);
 
-  // Strictly enforce non-overtraining MRV limits (<= 23 sets/week/muscle), 48-72h adjacent muscle recovery spacing,
-  // axial spine protection, adequate rest intervals, and good MEV stimulus across ALL days and splits
-  return enforceRecoveryAndStimulusBalance(finalized, options);
+  // Strictly enforce the <=20 working-set cap, rest ceiling, recovery spacing,
+  // axial spine protection, and session-appropriate exercise workload.
+  const enforced = enforceRecoveryAndStimulusBalance(finalized, options);
+  const durationFitted = fitMicrocycleToSessionDuration(enforced, options);
+  const withFinalSkillRules = addSkillProgressionGuidance(durationFitted, options);
+  // Deload after all exercise-changing passes to prevent fresh unscaled work
+  // being added to Weeks 4, 8, or 12.
+  const deloadedFinal = applyDeloadPrescription(withFinalSkillRules, options);
+  return finalizeMicrocycleWithQualityGate(deloadedFinal, options);
 }
 
 function buildDayFromDirective({
@@ -2783,6 +3338,500 @@ function buildDayFromDirective({
   };
 }
 
+function normalizeGoalInventory(value) {
+  if (Array.isArray(value)) return value.map((item) => String(item || '').trim()).filter(Boolean);
+  if (typeof value !== 'string' || !value.trim()) return [];
+  const raw = value.trim();
+  if (raw.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed.map((item) => String(item || '').trim()).filter(Boolean);
+    } catch {
+      // Fall through to separator-based parsing.
+    }
+  }
+  return raw.split(/[,;\n]+/).map((item) => item.trim()).filter(Boolean);
+}
+
+function buildGoalMeasurementPlan(goal, category) {
+  const text = String(goal || '').toLowerCase().replace(/[_-]+/g, ' ');
+  if (category === 'skill_acquisition') {
+    return {
+      baseline_status: 'record_on_first_skill_foundation_exposure',
+      baseline_measurement: 'Record the exact foundational body-control variation, assistance/support used, clean hold time or repetitions, and pain-free technique quality. A generic skills goal does not identify a specific end skill.',
+      progress_metric: 'Repeatable control, reduced assistance, clean hold duration or repetitions, and stable joint positions in the selected foundation drills.',
+      retest_interval: 'Review every 2-4 weeks. Ask the athlete to select a named target skill before claiming progress toward a specific skill outcome.',
+      advancement_gate: 'Progress only after two separate successful exposures at the top of the prescribed range with clean technique, easy effort, no pain, and stable recovery. Do not label generic foundation work as mastery of an unnamed skill.',
+    };
+  }
+  if (category === 'specific_skill' || /front lever|back lever|planche|handstand|muscle.?up|human flag|l.?sit|pistol squat/.test(text)) {
+    return {
+      baseline_status: 'record_on_first_successful_exposure',
+      baseline_measurement: 'Record the exact variation, assistance used, clean repetitions or hold duration, and technique quality. Do not perform a maximal attempt to establish baseline.',
+      progress_metric: 'Variation difficulty, assistance required, clean repetitions/hold duration, and repeatable technique quality.',
+      retest_interval: 'Review every 2-4 weeks and after two separate qualifying exposures; do not advance by calendar alone.',
+      advancement_gate: 'Two separate sessions at the top of the prescribed range, all planned sets completed, easy effort, no pain, and clean technique before changing variation.',
+    };
+  }
+  if (/endurance|stamina|cardio|aerobic|work[_\s-]*capacity|locomotion/.test(category) || /endurance|stamina|cardio|aerobic|5k|10k|marathon|running/.test(text)) {
+    return {
+      baseline_status: 'record_on_first_submaximal_exposure',
+      baseline_measurement: 'Record a repeatable submaximal duration or distance at the prescribed conversational effort; do not use an all-out test.',
+      progress_metric: 'Duration, distance, pace at the same effort, and perceived exertion.',
+      retest_interval: 'Review every 2-4 weeks under comparable conditions.',
+      advancement_gate: 'Increase duration or distance gradually only when effort and recovery remain within target.',
+    };
+  }
+  if (/core/.test(category) || /core|abs?|abdominal|trunk|midsection/.test(text)) {
+    return {
+      baseline_status: 'record_on_first_successful_exposure',
+      baseline_measurement: 'Record controlled repetitions or hold duration with consistent trunk position; stop before form failure.',
+      progress_metric: 'Strict repetitions, controlled hold time, range of motion, and technique quality.',
+      retest_interval: 'Review every 2-4 weeks.',
+      advancement_gate: 'Increase reps, hold time, or leverage only after all sets are completed with consistent form and target effort.',
+    };
+  }
+  if (/mobility/.test(category) || /mobility|flexibility|splits|pancake|posture/.test(text)) {
+    return {
+      baseline_status: 'record_on_first_exposure',
+      baseline_measurement: 'Record comfortable active range and control without forcing end range or provoking pain.',
+      progress_metric: 'Pain-free active range, control, and symmetry.',
+      retest_interval: 'Review every 2-4 weeks under the same setup.',
+      advancement_gate: 'Increase range only while control remains stable and no pain or symptom increase occurs.',
+    };
+  }
+  if (/balance/.test(category) || /balance|stability|proprioception/.test(text)) {
+    return {
+      baseline_status: 'record_on_first_successful_exposure',
+      baseline_measurement: 'Record support level, clean hold duration, and loss-of-balance events without unsafe maximal attempts.',
+      progress_metric: 'Unassisted control, hold duration, movement quality, and repeatability.',
+      retest_interval: 'Review every 2-4 weeks.',
+      advancement_gate: 'Reduce support or increase task difficulty only after stable, repeatable control.',
+    };
+  }
+  if (/body_recomposition/.test(category) || /body composition|recomp/.test(text)) {
+    return {
+      baseline_status: 'requires_separate_opt_in_measurement',
+      baseline_measurement: 'Workout performance baseline is recorded from completed sets, load, reps, and effort. Body-composition change requires separate, consistently collected body measurements; do not infer it from workouts.',
+      progress_metric: 'Strength and work-capacity trends; body weight or circumference only when separately and consistently measured.',
+      retest_interval: 'Review performance weekly and body measurements no more often than every 2-4 weeks.',
+      advancement_gate: 'Progress training from performance and recovery; never claim body-fat change from exercise logs alone.',
+    };
+  }
+  return {
+    baseline_status: 'record_on_first_successful_exposure',
+    baseline_measurement: 'Record exercise variation, completed sets and reps, external load when applicable, effort/RIR, and technique quality.',
+    progress_metric: 'Repeatable clean reps at a given load, or increased load at the same reps and effort; use logged performance rather than estimated ability.',
+    retest_interval: 'Review every session and summarize trends every 2-4 weeks.',
+    advancement_gate: 'Require two separate successful exposures at the top of the prescribed range with all sets completed, easy effort, no pain, and clean technique before automatic progression.',
+  };
+}
+
+function getPrescribedAerobicMinutes(exercise = {}) {
+  const direct = Number(exercise?.duration_minutes ?? exercise?.durationMinutes ?? exercise?.minutes);
+  if (Number.isFinite(direct) && direct > 0) return direct;
+  const prescription = String(exercise?.reps || exercise?.duration || '').toLowerCase();
+  const matches = [...prescription.matchAll(/\b(\d{1,3})(?:\s*[-–]\s*(\d{1,3}))?\s*(?:min|mins|minute|minutes)\b/g)];
+  if (!matches.length) return 0;
+  return Math.max(...matches.map((match) => Number(match[2] || match[1])).filter(Number.isFinite));
+}
+
+function isAerobicActivityName(exercise = {}) {
+  const name = String(exercise?.name || '').toLowerCase();
+  const matchesAerobicActivity = /zone\s*2|cardio(?:vascular)?|aerobic(?:\s+(?:conditioning|base|work))?|(?:brisk|incline|outdoor)?\s*walk(?:ing)?|stationary\s*bike|treadmill|elliptical|rowing\s*machine|rower|stair\s*climber|swimming|assault\s*bike|air\s*bike|jump\s*rope|shadow\s*boxing|marching\s*in\s*place|jogging|running|cycling/i.test(name);
+  return matchesAerobicActivity && !/cooldown|cool\s*down|warmup|warm\s*up|mobility/i.test(name);
+}
+
+function isMeaningfulAerobicDose(exercise = {}) {
+  return isAerobicActivityName(exercise) && getPrescribedAerobicMinutes(exercise) >= 10;
+}
+
+function makeGoalCoverageDiagnostics(microcycle, options = {}, calibration = null, exclusions = {}) {
+  const cal = calibration || parseAthleteSkillAndStrengthCalibration(options);
+  const fitnessGoals = normalizeGoalInventory(options.fitnessGoals ?? options.fitness_goals);
+  const weightGoals = normalizeGoalInventory(options.weightGoals ?? options.weight_goals);
+  const writtenGoal = String(options.goalDescription || options.primary_goal || options.goal || '').trim();
+  const writtenGoalItems = writtenGoal
+    ? writtenGoal.split(/[,;\n]+|\b(?:and|also|plus|as well as)\b/i).map((item) => item.trim()).filter((item) => item.length > 3)
+    : [];
+  const rawInventory = [...fitnessGoals, ...weightGoals, ...writtenGoalItems];
+  const goalContext = [
+    ...fitnessGoals,
+    ...weightGoals,
+    writtenGoal,
+    options.requirements || options.training_requirements || '',
+  ].join(' ').toLowerCase().replace(/[_-]+/g, ' ');
+  const inferredGoals = [];
+  const addInferred = (condition, label, alreadyStructuredPattern) => {
+    const alreadyRepresented = alreadyStructuredPattern && rawInventory.some((item) => alreadyStructuredPattern.test(item.toLowerCase()));
+    if (condition && !alreadyRepresented) inferredGoals.push(label);
+  };
+  addInferred(/\b(?:get\s+stronger|gain\s+strength|strength|powerlifting|stronger|power)\b/.test(goalContext), 'strength goal', /strength|stronger|powerlifting|power/);
+  addInferred(/\b(?:gain\s+muscle|build\s+muscle|muscle\s+growth|hypertrophy|aesthetics?|bigger\s+(?:arms?|chest|legs?|glutes?|shoulders?))\b/.test(goalContext), 'muscle growth goal', /muscle|hypertrophy|aesthetic|size|mass/);
+  addInferred(/\b(?:lose\s+weight|fat\s+loss|cut|lean\s+out|weight\s+loss|body\s*recomp|recomposition)\b/.test(goalContext), 'body composition goal', /weight|fat|cut|recomp|composition/);
+  addInferred(/\b(?:endurance|stamina|cardio|aerobic|work\s*capacity|5k|10k|marathon|running)\b/.test(goalContext), 'endurance goal', /endurance|stamina|cardio|aerobic|5k|10k|marathon|running/);
+  addInferred(/\b(?:core|abs?|abdominals?|six[\s-]?pack|midsection)\b/.test(goalContext), 'core goal', /core|abs|abdominals|six[\s-]?pack/);
+  addInferred(/\b(?:mobility|flexibility|stretch(?:ing)?|splits?|pancake|posture)\b/.test(goalContext), 'mobility goal', /mobility|flexibility|stretch|splits|pancake|posture/);
+  addInferred(/\b(?:balance|proprioception|stability)\b/.test(goalContext), 'balance goal', /balance|proprioception|stability/);
+  const inventory = [];
+  const seenGoalKeys = new Set();
+  for (const rawGoal of [...rawInventory, ...inferredGoals]) {
+    const label = String(rawGoal || '').trim();
+    const key = label.toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!key || seenGoalKeys.has(key)) continue;
+    seenGoalKeys.add(key);
+    inventory.push(label);
+  }
+  const exercises = (microcycle?.days || []).flatMap((day) => day?.exercises || []);
+  const named = exercises.map((ex) => String(ex?.name || '')).filter(Boolean);
+  const muscleCoverage = new Set(exercises.flatMap((ex) => classifyExercisePattern(ex).muscles));
+  const preferences = parseOnboardingPreferences(options);
+  const equipment = preferences.equipmentConstraints || {};
+  const trainingType = String(options.trainingType || options.training_type || '').toLowerCase();
+  const isWeightOnly = trainingType === 'weights';
+  const normalizedSkillGoalContext = goalContext.replace(/[_-]+/g, ' ');
+  const hasSpecificSkillIntent = /muscle[\s-]*up|one[\s-]*arm\s*pull|front\s*lever|back\s*lever|planche|handstand|\bhspu\b|human\s*flag|[lv][\s-]*sit|manna|pistol\s*squat|iron\s*cross|90[\s-]*degree/.test(normalizedSkillGoalContext) ||
+    fitnessGoals.some((goal) => /learn[_\s-]*skills|skill[_\s-]*development/.test(goal.toLowerCase()));
+
+  const skillChecks = [
+    ['front lever', hasSpecificSkillIntent && cal.wantsFrontLever, /front\s*lever|scapular\s*pull/i, /(?:front\s*lever\s*(?:holds?|raises?|pulls?|touch)|(?:tuck|advanced\s*tuck|single[\s-]*leg|straddle|full)\s*front\s*lever)/i, Boolean(equipment.hasPullupBar || equipment.hasRings), 'a pull-up bar or gymnastics rings'],
+    ['back lever', hasSpecificSkillIntent && cal.wantsBackLever, /back\s*lever|skin\s*the\s*cat|german\s*hang/i, /back\s*lever/i, Boolean(equipment.hasPullupBar || equipment.hasRings), 'a pull-up bar or gymnastics rings'],
+    ['planche', hasSpecificSkillIntent && cal.wantsPlanche, /planche|frog\s*stand|crow/i, /planche/i, true, ''],
+    ['handstand', hasSpecificSkillIntent && cal.wantsHandstand, /handstand|\bhspu\b|wall\s*walk|pike\s*hold/i, /handstand|\bhspu\b/i, true, 'a clear, safe practice area and wall access for wall-based drills'],
+    ['muscle-up / one-arm pull-up', hasSpecificSkillIntent && cal.wantsMuscleUp, /muscle[\s-]*up|explosive.*pull|one[\s-]*arm\s*pull/i, /muscle[\s-]*up|one[\s-]*arm\s*pull/i, Boolean(equipment.hasPullupBar || equipment.hasRings), 'a pull-up bar or gymnastics rings'],
+    ['human flag', hasSpecificSkillIntent && cal.wantsHumanFlag, /human\s*flag|flag\s*pole|lateral\s*core/i, /human\s*flag/i, Boolean(equipment.hasFlagPole), 'a securely installed flag pole or purpose-built vertical support'],
+    ['L-sit / V-sit', hasSpecificSkillIntent && cal.wantsLsitVsit, /[lv][\s-]*sit|pike\s*compression/i, /[lv][\s-]*sit/i, true, ''],
+    ['pistol squat', hasSpecificSkillIntent && cal.wantsPistolSquat, /pistol\s*squat|shrimp\s*squat/i, /pistol\s*squat/i, true, ''],
+  ];
+  const skillCoverage = skillChecks.filter(([, active]) => active).map(([goal, , pattern, directPattern, equipmentAvailable, missingEquipment]) => {
+    const supportingExercises = exercises.filter((exercise) => pattern.test(String(exercise?.name || '')));
+    const supporting = supportingExercises.map((exercise) => String(exercise?.name || '')).filter(Boolean);
+    const direct = supportingExercises
+      .filter((exercise) => directPattern.test(String(exercise?.name || '')))
+      .filter((exercise) => exercise?.goal_skill_prerequisite !== true)
+      .filter((exercise) => !/\b(?:prereq(?:uisite)?|preparation|\bprep\b|foundation|transition|lockout)\b/i.test(String(exercise?.name || '')))
+      .map((exercise) => String(exercise?.name || ''));
+    const directNameSet = new Set(direct);
+    const prerequisites = supporting.filter((name) => !directNameSet.has(name));
+    const weightPrerequisitePattern = {
+      'front lever': /row|pulldown|straight[\s-]*arm|scapular|lat\s*(?:pulldown|row)/i,
+      'back lever': /row|pulldown|rear[\s-]*delt|shoulder[\s-]*extension|scapular/i,
+      planche: /bench|chest[\s-]*press|overhead[\s-]*press|shoulder[\s-]*press|triceps|dip/i,
+      handstand: /overhead[\s-]*press|shoulder[\s-]*press|lateral[\s-]*raise|triceps|core/i,
+      'muscle-up / one-arm pull-up': /row|pulldown|pull[\s-]*up|chin[\s-]*up|biceps?|lat\s*(?:pulldown|row)/i,
+      'human flag': /row|oblique|side[\s-]*plank|woodchop|pallof|shoulder[\s-]*press|lat\s*(?:pulldown|row)/i,
+      'L-sit / V-sit': /leg[\s-]*raise|knee[\s-]*raise|core|abdominal|compression|pike/i,
+      'pistol squat': /squat|leg[\s-]*press|split[\s-]*squat|lunge|step[\s-]*up/i,
+    }[goal] || /row|pulldown|press|core/i;
+    const weightTrainingPrerequisites = isWeightOnly
+      ? named.filter((name) => weightPrerequisitePattern.test(name)).slice(0, 6)
+      : [];
+    // A weights-only plan may build useful strength prerequisites, but it
+    // cannot directly practice a calisthenics/gymnastics target skill. Do not
+    // silently label that incompatible request as a fulfilled pathway.
+    const status = isWeightOnly
+      ? 'review_required'
+      : !equipmentAvailable
+        ? 'review_required'
+        : direct.length > 0
+          ? 'covered'
+          : prerequisites.length > 0
+            ? 'prerequisites_only'
+            : 'review_required';
+    return {
+      goal,
+      category: 'specific_skill',
+      status,
+      discipline_conflict: isWeightOnly,
+      constraint_note: isWeightOnly
+        ? 'The selected weightlifting-only discipline does not include direct bodyweight/gymnastics skill practice. Strength work may support the goal, but the skill cannot be promised unless the user changes to calisthenics or hybrid.'
+        : null,
+      supporting_exercises: isWeightOnly ? weightTrainingPrerequisites : supporting,
+      direct_skill_exercises: direct,
+      prerequisite_exercises: isWeightOnly ? weightTrainingPrerequisites : prerequisites,
+      missing_equipment: !equipmentAvailable && !isWeightOnly ? missingEquipment : null,
+      progression_rule: 'Maintain the current demonstrated progression; advance only after all sets meet the top of the target range with clean technique and at least 2 reps in reserve on two separate sessions. Prerequisite-only means the program is building capacity but is not yet directly practicing the target skill.',
+      measurement_plan: buildGoalMeasurementPlan(goal, 'specific_skill'),
+    };
+  });
+
+  const goalCoverage = inventory.map((goal) => {
+    const lower = goal.toLowerCase().replace(/[_-]+/g, ' ');
+    let category = 'unclassified';
+    let supported = [];
+    let status = 'review_required';
+    let progressionRule = 'This objective needs a clearly mapped training method and a measurable baseline before it can be marked covered.';
+
+    // Compare compact canonical labels so structured IDs such as `lsit` map
+    // to display labels such as `L-sit / V-sit` without broad substring matches.
+    const normalizeSkillLabel = (value) => String(value || '')
+      .toLowerCase()
+      .replace(/[_-]+/g, ' ')
+      .replace(/[^a-z0-9]/g, '');
+    const compactGoal = normalizeSkillLabel(lower);
+    const skill = skillCoverage.find((item) => {
+      const firstLabel = normalizeSkillLabel(item.goal.split(' / ')[0]);
+      const fullLabel = normalizeSkillLabel(item.goal);
+      return compactGoal === firstLabel || compactGoal === fullLabel;
+    });
+    const isGenericSkillGoal = /learn[_\s-]*skills?|skill[_\s-]*development|skill[_\s-]*acquisition/.test(lower);
+    if (skill) {
+      category = skill.category;
+      supported = skill.supporting_exercises;
+      status = skill.status;
+      progressionRule = skill.progression_rule;
+    } else if (isGenericSkillGoal) {
+      category = 'skill_acquisition';
+      const foundationPattern = /front\s*lever|back\s*lever|planche|handstand|\bhspu\b|wall[\s-]*walk|pike.*(?:hold|push)|muscle[\s-]*up|human\s*flag|[lv][\s-]*sit|pistol\s*squat|frog\s*stand|crow|scapular.*(?:pull|raise|control)|hollow\s*body|arch\s*body|support\s*hold|ring\s*support|bodyweight.*control/i;
+      const foundationExercises = named.filter((name) => foundationPattern.test(name));
+      supported = [...new Set([
+        ...skillCoverage.flatMap((item) => item.supporting_exercises || []),
+        ...foundationExercises,
+      ])];
+      if (skillCoverage.length > 0 && skillCoverage.every((item) => item.status !== 'review_required')) {
+        status = skillCoverage.every((item) => item.status === 'prerequisites_only') ? 'prerequisites_only' : 'covered';
+      } else if (skillCoverage.length === 0 && foundationExercises.length > 0) {
+        // An unnamed skills goal can only be verified as foundational preparation;
+        // it is deliberately never treated as a named skill outcome.
+        status = 'prerequisites_only';
+      }
+      progressionRule = skillCoverage.length > 0
+        ? 'Each explicitly named skill must have its own movement-specific baseline, prerequisite, practice dose, conditional progression, and objective retest. A generic skill selection without a named target is not sufficient to verify an individual pathway.'
+        : 'This is foundational body-control and positional-skill preparation only. The athlete must name a target (for example, handstand, planche, front lever, muscle-up, or L-sit) before WASHEK can map and track a specific skill ladder; do not represent foundation work as mastery of an unnamed skill.';
+    } else if (/body[_\s-]*recomp|recomposition|recomp|body composition/.test(lower)) {
+      category = 'body_recomposition';
+      supported = named.filter((name) => classifyExercisePattern({ name }).isHardResistance);
+      status = supported.length >= 3 ? 'covered' : 'review_required';
+      progressionRule = 'Use progressive resistance training to preserve or build lean tissue; visible body-composition change also depends on nutrition, adherence, sleep, and individual response.';
+    } else if (/(?:bench[\s-]*press|back[\s-]*squat|front[\s-]*squat|deadlift|romanian[\s-]*deadlift|\brdl\b|overhead[\s-]*press|shoulder[\s-]*press|weighted[\s-]*(?:pull|chin)[\s-]*ups?|weighted[\s-]*dips?|pull[\s-]*ups?|chin[\s-]*ups?|push[\s-]*ups?|barbell[\s-]*row|pendlay[\s-]*row|t[\s-]*bar[\s-]*row|leg[\s-]*press|hip[\s-]*thrust|power[\s-]*clean|snatch|clean[\s-]*(?:and|&)[\s-]*jerk)/i.test(lower)) {
+      const movementTargets = [
+        { key: 'weighted pull-up', words: /weighted[\s-]*(?:pull|chin)[\s-]*ups?/i, pattern: /weighted.*(?:pull[\s-]*up|chin[\s-]*up)/i },
+        { key: 'weighted dip', words: /weighted[\s-]*dips?/i, pattern: /weighted.*dip/i },
+        { key: 'bench press', words: /bench[\s-]*press/i, pattern: /bench[\s-]*press/i },
+        { key: 'back squat', words: /back[\s-]*squat/i, pattern: /back[\s-]*squat/i },
+        { key: 'front squat', words: /front[\s-]*squat/i, pattern: /front[\s-]*squat/i },
+        { key: 'deadlift', words: /deadlift/i, pattern: /deadlift/i },
+        { key: 'Romanian deadlift', words: /romanian[\s-]*deadlift|\brdl\b/i, pattern: /romanian[\s-]*deadlift|\brdl\b/i },
+        { key: 'overhead press', words: /overhead[\s-]*press|shoulder[\s-]*press/i, pattern: /overhead[\s-]*press|shoulder[\s-]*press|military[\s-]*press/i },
+        { key: 'pull-up', words: /pull[\s-]*ups?|chin[\s-]*ups?/i, pattern: /pull[\s-]*ups?|chin[\s-]*ups?/i },
+        { key: 'push-up', words: /push[\s-]*ups?/i, pattern: /push[\s-]*ups?/i },
+        { key: 'row', words: /(?:barbell[\s-]*row|pendlay[\s-]*row|t[\s-]*bar[\s-]*row)/i, pattern: /row|pendlay/i },
+        { key: 'leg press', words: /leg[\s-]*press/i, pattern: /leg[\s-]*press/i },
+        { key: 'hip thrust', words: /hip[\s-]*thrust/i, pattern: /hip[\s-]*thrust/i },
+        { key: 'power clean', words: /power[\s-]*clean|clean[\s-]*(?:and|&)[\s-]*jerk|snatch/i, pattern: /power[\s-]*clean|clean[\s-]*(?:and|&)[\s-]*jerk|snatch/i },
+      ];
+      const movementTarget = movementTargets.find((item) => item.words.test(lower));
+      category = `movement_strength:${movementTarget?.key || 'specific_movement'}`;
+      supported = movementTarget ? named.filter((name) => movementTarget.pattern.test(name)) : [];
+      status = supported.length ? 'covered' : 'review_required';
+      progressionRule = 'Progress this exact movement by clean submaximal performance: establish the first working load at the prescribed effort, then increase reps or the smallest available load only after two separate complete, easy, pain-free top-of-range sessions. The target is movement-specific; other exercises are supporting work, not proof of progress on this lift.';
+    } else if ((/\b(?:bigger|grow|growth|build|develop|strengthen|stronger|more defined|larger|size|hypertrophy)\b/.test(lower) || /\b(?:chest|pecs?|back|lats?|shoulders?|delts?|biceps?|triceps?|arms?|glutes?|butt|quads?|quadriceps|hamstrings?|calves?|legs?)\s+muscles?\b|\bmuscle\s+(?:in|for)\s+(?:chest|back|shoulders?|arms?|glutes?|legs?)\b/.test(lower) || /^(?:chest|pecs?|back|lats?|shoulders?|delts?|biceps?|triceps?|arms?|glutes?|butt|quads?|quadriceps|hamstrings?|calves?|legs?)$/i.test(lower.trim())) && /\b(?:chest|pecs?|back|lats?|shoulders?|delts?|biceps?|triceps?|arms?|glutes?|butt|quads?|quadriceps|hamstrings?|calves?|legs?)\b/.test(lower) && !/mobility|flexibility|range\s+of\s+motion|stability|rehab|prehab|injury|pain/i.test(lower)) {
+      const targetMatchers = [
+        { key: 'chest', words: /\b(?:chest|pecs?)\b/, pattern: /bench|chest\s*press|push[\s-]*up|dip|chest\s*fly|pec\s*deck/i },
+        { key: 'back', words: /\b(?:back|lats?)\b/, pattern: /row|pull[\s-]*up|chin[\s-]*up|lat[\s-]*pull|pulldown|straight[\s-]*arm/i },
+        { key: 'shoulders', words: /\b(?:shoulders?|delts?)\b/, pattern: /overhead\s*press|shoulder\s*press|lateral\s*raise|front\s*raise|rear\s*delt|face\s*pull|pike\s*push[\s-]*up/i },
+        { key: 'biceps', words: /\b(?:biceps?)\b/, pattern: /curl|chin[\s-]*up|supinated\s*row/i },
+        { key: 'triceps', words: /\b(?:triceps?)\b/, pattern: /triceps|dip|close[\s-]*grip\s*press|close[\s-]*grip\s*push[\s-]*up/i },
+        { key: 'arms', words: /\b(?:arms?)\b/, pattern: /curl|triceps|dip|close[\s-]*grip\s*press|close[\s-]*grip\s*push[\s-]*up/i },
+        { key: 'glutes', words: /\b(?:glutes?|butt)\b/, pattern: /hip\s*thrust|glute\s*bridge|squat|lunge|split\s*squat|step[\s-]*up|rdl|deadlift|kickback/i },
+        { key: 'quads', words: /\b(?:quads?|quadriceps)\b/, pattern: /squat|leg\s*press|leg\s*extension|split\s*squat|lunge|step[\s-]*up/i },
+        { key: 'hamstrings', words: /\b(?:hamstrings?)\b/, pattern: /rdl|deadlift|leg\s*curl|nordic|good\s*morning|hip\s*hinge/i },
+        { key: 'calves', words: /\b(?:calves?)\b/, pattern: /calf\s*raise|heel\s*raise|pogo/i },
+        { key: 'legs', words: /\b(?:legs?)\b/, pattern: /squat|leg\s*press|lunge|split\s*squat|rdl|deadlift|leg\s*curl|leg\s*extension|step[\s-]*up/i },
+      ];
+      const targets = targetMatchers.filter((item) => item.words.test(lower));
+      const relevant = targets.length ? targets : [];
+      supported = named.filter((name) => relevant.some((item) => item.pattern.test(name)));
+      category = `targeted_hypertrophy:${relevant.map((item) => item.key).join('+') || 'muscle_group'}`;
+      const uniqueSets = new Map();
+      for (const day of microcycle?.days || []) {
+        for (const exercise of day?.exercises || []) {
+          const name = String(exercise?.name || '');
+          if (!relevant.some((item) => item.pattern.test(name))) continue;
+          const key = name.toLowerCase();
+          uniqueSets.set(key, (uniqueSets.get(key) || 0) + Math.max(0, Number(exercise?.sets) || 0));
+        }
+      }
+      const targetSets = [...uniqueSets.values()].reduce((sum, value) => sum + value, 0);
+      const isDeloadAssessmentWeek = [4, 8, 12].includes(Number(microcycle?.week_number));
+      const minimumGoalSets = isDeloadAssessmentWeek ? 2 : 4;
+      status = targetSets >= minimumGoalSets ? 'covered' : 'review_required';
+      progressionRule = `Directly train the named muscle group(s) with at least ${minimumGoalSets} recoverable working sets this week${isDeloadAssessmentWeek ? ' (reduced deload dose)' : ''}, progressing reps or resistance only when target RIR and technique are maintained. Current matching dose: ${targetSets} sets. This is a coverage check, not a result guarantee.`;
+    } else if (/gain[_\s-]*muscle|build[_\s-]*muscle|muscle[_\s-]*growth|hypertrophy|aesthetic|muscle growth/.test(lower)) {
+      category = 'hypertrophy';
+      supported = named.filter((name) => classifyExercisePattern({ name }).isHardResistance);
+      status = supported.length >= 3 ? 'covered' : 'review_required';
+      progressionRule = 'Progress reps or external resistance only when every set reaches the top of its rep range with target RIR and stable technique.';
+    } else if (/get[_\s-]*strong|gain[_\s-]*strength|strength|powerlifting|stronger|power|weighted[\s-]*(?:pull|chin)[\s-]*ups?|build[\s-]+(?:a[\s-]+)?(?:stronger[\s-]+)?(?:pull|chin)[\s-]*ups?/.test(lower)) {
+      category = 'strength';
+      supported = named.filter((name) => /squat|deadlift|press|pull[\s-]*up|chin[\s-]*up|dip|row|pistol/i.test(name));
+      status = supported.length ? 'covered' : 'review_required';
+      progressionRule = 'Use repeatable submaximal strength work and increase load or leverage only after the prescribed reps are completed with clean form and target RIR.';
+    } else if (/lose[_\s-]*weight|fat[_\s-]*loss|cut|lean\s*out|weight\s*loss/.test(lower)) {
+      category = 'fat_loss_support';
+      supported = named.filter((name) => classifyExercisePattern({ name }).isHardResistance || /zone\s*2|conditioning|walk|bike|cycle/i.test(name));
+      status = supported.length ? 'covered' : 'review_required';
+      progressionRule = 'Preserve strength and lean tissue; use conditioning only within recovery and stated restrictions. Scale change also depends on nutrition and adherence.';
+    } else if (/endurance|stamina|cardio|aerobic|work[_\s-]*capacity/.test(lower)) {
+      category = 'endurance';
+      const aerobicDays = (microcycle?.days || []).filter((day) =>
+        (day?.exercises || []).some((exercise) => isMeaningfulAerobicDose(exercise))
+      );
+      supported = aerobicDays.flatMap((day) =>
+        (day?.exercises || []).filter((exercise) => isMeaningfulAerobicDose(exercise)).map((exercise) => String(exercise.name || ''))
+      );
+      const scheduledTrainingDays = (microcycle?.days || []).filter((day) => !day?.is_rest_day && (day?.exercises || []).length > 0).length;
+      const requiredAerobicSessions = Math.min(2, Math.max(1, scheduledTrainingDays));
+      status = aerobicDays.length >= requiredAerobicSessions ? 'covered' : 'review_required';
+      progressionRule = `Include at least ${requiredAerobicSessions} separate weekly aerobic exposures of 10+ prescribed minutes each, initially at conversational effort; gradually increase total weekly duration or pace while monitoring recovery. Current qualifying sessions: ${aerobicDays.length}.`;
+    } else if (/core|abs|abdominal|trunk/.test(lower)) {
+      category = 'core';
+      supported = named.filter((name) => /hollow|l[\s-]*sit|v[\s-]*sit|leg\s*raise|knee\s*raise|knee[\s-]*to[\s-]*chest|to[\s-]*chest|plank|toes[\s-]*to[\s-]*bar|dragon\s*flag|crunch|ab\s*wheel|dead\s*bug|pallof|copenhagen|anti[\s-]*(?:extension|rotation)|bird[\s-]*dog|bear[\s-]*crawl|stability/i.test(name));
+      status = supported.length ? 'covered' : 'review_required';
+      progressionRule = 'Progress controlled repetitions, hold time, range of motion or resistance without losing trunk position.';
+    } else if (/mobility|flexibility|stretch|splits|pancake|posture/.test(lower)) {
+      category = 'mobility';
+      supported = named.filter((name) => /stretch|mobility|90[\s/-]*90|cossack|thoracic|pike\s*compression/i.test(name));
+      status = supported.length ? 'covered' : 'review_required';
+      progressionRule = 'Progress comfortable range and control without forcing painful end ranges.';
+    } else if (/balance|stability|proprioception/.test(lower)) {
+      category = 'balance';
+      supported = named.filter((name) => /balance|handstand|pistol|single[\s-]*leg|pallof|copenhagen/i.test(name));
+      status = supported.length ? 'covered' : 'review_required';
+      progressionRule = 'Progress control and stability before reducing support or increasing task complexity.';
+    } else if (/general[_\s-]*health|health|longevity|wellness/.test(lower)) {
+      category = 'general_health';
+      supported = named.filter((name) => classifyExercisePattern({ name }).isHardResistance);
+      status = muscleCoverage.size >= 3 ? 'covered' : 'review_required';
+      progressionRule = 'Maintain balanced pain-free movement exposure and gradual, recoverable progression.';
+    } else if (/run|5k|10k|marathon|sprint|jump|vertical/.test(lower)) {
+      category = 'locomotion_or_power';
+      supported = named.filter((name) => /run|walk|sprint|jump|plyo|bike|cycle|conditioning/i.test(name));
+      status = supported.length ? 'covered' : 'review_required';
+      progressionRule = 'Progress distance, speed or power in small steps with full recovery and no increase through pain.';
+    }
+
+    return {
+      goal,
+      category,
+      status,
+      supporting_exercises: [...new Set(supported)].slice(0, 12),
+      progression_rule: progressionRule,
+      measurement_plan: buildGoalMeasurementPlan(goal, category),
+    };
+  });
+
+  return {
+    inventory,
+    specific_skills: skillCoverage,
+    goals: goalCoverage,
+    has_unresolved_goals: goalCoverage.some((item) => item.status === 'review_required'),
+    has_prerequisite_only_goals: [...skillCoverage, ...goalCoverage].some((item) => item.status === 'prerequisites_only'),
+    note: 'Coverage describes planned training stimulus, not a guaranteed outcome. Prerequisite-only and review-required objectives must not be presented as direct goal practice or guaranteed 12-week outcomes. External results depend on baseline ability, adherence, recovery, nutrition, and individual response.',
+  };
+}
+
+function addSkillProgressionGuidance(microcycle, options = {}) {
+  if (!microcycle || !Array.isArray(microcycle.days)) return microcycle;
+  const calibration = parseAthleteSkillAndStrengthCalibration(options);
+  const activeSkills = [
+    { key: 'frontLever', label: 'front lever', active: calibration.wantsFrontLever, pattern: /front\s*lever|scapular\s*pull/i, max: 5 },
+    { key: 'backLever', label: 'back lever', active: calibration.wantsBackLever, pattern: /back\s*lever|skin\s*the\s*cat|german\s*hang/i, max: 3 },
+    { key: 'planche', label: 'planche', active: calibration.wantsPlanche, pattern: /planche|frog\s*stand|crow/i, max: 5 },
+    { key: 'handstand', label: 'handstand', active: calibration.wantsHandstand, pattern: /handstand|\bhspu\b|wall\s*walk|pike\s*hold/i, max: 5 },
+    { key: 'muscleUp', label: 'muscle-up', active: calibration.wantsMuscleUp, pattern: /muscle[\s-]*up|explosive.*pull/i, max: 4 },
+    { key: 'humanFlag', label: 'human flag', active: calibration.wantsHumanFlag, pattern: /human\s*flag|flag\s*pole/i, max: 1 },
+    { key: 'lsit', label: 'L-sit / V-sit', active: calibration.wantsLsitVsit, pattern: /[lv][\s-]*sit|pike\s*compression/i, max: 2 },
+    { key: 'pistolSquat', label: 'pistol squat', active: calibration.wantsPistolSquat, pattern: /pistol\s*squat|shrimp\s*squat/i, max: 1 },
+  ].filter((item) => item.active);
+
+  const days = microcycle.days.map((day) => ({
+    ...day,
+    exercises: (day?.exercises || []).map((exercise) => {
+      const exerciseName = String(exercise?.name || '').trim();
+      const isTransitionAccessory = /\b(?:transition|lockout)\b/i.test(exerciseName);
+      const skill = isTransitionAccessory ? null : activeSkills.find((item) => item.pattern.test(exerciseName));
+      if (!skill) return exercise;
+      const calibratedTarget = selectCalibratedSkillExercise(skill.key, calibration, false);
+      const isReadinessTaggedTarget = exercise?.goal_skill === skill.key &&
+        exercise?.goal_skill_readiness_source === 'movement_specific_calibration';
+      const isExactCalibratedTarget = Boolean(calibratedTarget?.name) &&
+        exerciseName.toLowerCase() === String(calibratedTarget.name).trim().toLowerCase();
+      if (!isReadinessTaggedTarget && !isExactCalibratedTarget) return exercise;
+
+      const isPrerequisiteOnly = exercise?.goal_skill_prerequisite === true ||
+        /\b(?:prereq(?:uisite)?|preparation|\bprep\b|foundation|wrist\s*preparation)\b/i.test(exerciseName);
+      if (isPrerequisiteOnly) {
+        return {
+          ...exercise,
+          goal_skill_prerequisite: true,
+          goal_skill_prerequisite_for: skill.label,
+          goal_skill_readiness_source: 'movement_specific_calibration',
+          goal_skill_next_progression: null,
+          goal_skill_next_exercise: null,
+          goal_skill_next_stage: null,
+          goal_skill_after_next_exercise: null,
+          goal_skill_advancement_rule: 'Prerequisite capacity only. This exercise cannot automatically advance the target skill. Reassess the athlete against the target-specific prerequisite standard and record the demonstrated skill variation before prescribing the next stage.',
+        };
+      }
+
+      const currentStage = skill.key === 'humanFlag'
+        ? (calibration.skillStage.hasHumanFlag ? 1 : 0)
+        : skill.key === 'pistolSquat'
+          ? (calibration.skillStage.hasPistolSquat ? 1 : 0)
+          : Number(calibration.skillStage[skill.key] || 0);
+      const nextStage = Math.min(skill.max, currentStage + 1);
+      let nextExercise = null;
+      let afterNextExercise = null;
+      if (nextStage > currentStage) {
+        const nextCalibration = {
+          ...calibration,
+          skillStage: {
+            ...calibration.skillStage,
+            [skill.key]: nextStage,
+            ...(skill.key === 'humanFlag' ? { hasHumanFlag: true } : {}),
+            ...(skill.key === 'pistolSquat' ? { hasPistolSquat: true } : {}),
+          },
+        };
+        nextExercise = selectCalibratedSkillExercise(skill.key, nextCalibration, false) || null;
+        const afterNextStage = Math.min(skill.max, nextStage + 1);
+        if (afterNextStage > nextStage) {
+          const afterNextCalibration = {
+            ...calibration,
+            skillStage: {
+              ...calibration.skillStage,
+              [skill.key]: afterNextStage,
+              ...(skill.key === 'humanFlag' ? { hasHumanFlag: true } : {}),
+              ...(skill.key === 'pistolSquat' ? { hasPistolSquat: true } : {}),
+            },
+          };
+          afterNextExercise = selectCalibratedSkillExercise(skill.key, afterNextCalibration, false) || null;
+        }
+      }
+      const rule = nextExercise
+        ? `After two separate sessions where every set reaches the top of this range with strict technique, no pain, and at least 2 RIR, progress to: ${nextExercise.name}. The app advances the variation only after both exposures are verified; otherwise repeat this variation.`
+        : 'Maintain this mastered variation; improve clean total reps/hold time or add the smallest available load only while preserving strict form and at least 2 RIR.';
+      const priorNotes = String(exercise?.notes || '').trim();
+      const cleanNotes = priorNotes.replace(/\s*\|?\s*SKILL PROGRESSION:[^|.]*(?:\.|$)/gi, '').trim();
+      return {
+        ...exercise,
+        goal_skill: skill.key,
+        goal_skill_prerequisite: false,
+        goal_skill_readiness_source: 'movement_specific_calibration',
+        goal_skill_current_stage: currentStage,
+        goal_skill_next_progression: nextExercise?.name || null,
+        goal_skill_next_exercise: nextExercise,
+        goal_skill_next_stage: nextExercise ? nextStage : null,
+        goal_skill_after_next_exercise: afterNextExercise,
+        goal_skill_advancement_rule: rule,
+        notes: `${cleanNotes}${cleanNotes ? ' • ' : ''}SKILL PROGRESSION: ${rule}`,
+      };
+    }),
+  }));
+
+  return { ...microcycle, days };
+}
+
 function ensureGoalAndRequirementCoverage(microcycle, options = {}) {
   if (!microcycle || !Array.isArray(microcycle.days) || microcycle.days.length === 0) {
     return microcycle;
@@ -2874,27 +3923,85 @@ function ensureGoalAndRequirementCoverage(microcycle, options = {}) {
     .filter((i) => i >= 0);
 
   const injectGoalExercise = (exercise, preferredPatternRegex = null) => {
-    if (!exercise?.name) return;
-    if (!wantsSkills && isCalisthenicsSkillExercise(exercise.name)) return;
-    if (isExerciseUnsafeForAthlete(exercise.name, exclusions, { ...prefs, trainingType })) return;
+    if (!exercise?.name) return false;
+    if (!wantsSkills && isCalisthenicsSkillExercise(exercise.name)) return false;
+    if (isExerciseUnsafeForAthlete(exercise.name, exclusions, { ...prefs, trainingType })) return false;
 
-    const targetIdx =
-      primaryDayIndices.find((i) =>
-        preferredPatternRegex
-          ? preferredPatternRegex.test(`${days[i]?.day_name || ''} ${days[i]?.workout_type || ''}`.toLowerCase())
-          : true
-      ) ?? primaryDayIndices[0];
-    if (targetIdx === undefined || targetIdx < 0) return;
+    const alreadyPresent = days.some((day) =>
+      (day?.exercises || []).some((item) =>
+        String(item?.name || '').toLowerCase() === exercise.name.toLowerCase()
+      )
+    );
+    if (alreadyPresent) return true;
 
-    const targetDay = days[targetIdx];
-    if (targetDay.exercises.some((e) => String(e?.name || '').toLowerCase() === exercise.name.toLowerCase())) return;
-    // Respect max 2 high-CNS/tendon skills per day and exercise cap
-    if (targetDay.exercises.length >= (volumeTarget.maxExercises || 7)) {
-      targetDay.exercises.splice(Math.max(1, targetDay.exercises.length - 1), 0, exercise);
-      targetDay.exercises = targetDay.exercises.slice(0, volumeTarget.maxExercises || 7);
+    const candidateDays = primaryDayIndices
+      .filter((idx) => {
+        const day = days[idx];
+        return !preferredPatternRegex || preferredPatternRegex.test(
+          `${day?.day_name || ''} ${day?.workout_type || ''}`.toLowerCase()
+        );
+      })
+      .map((idx) => {
+        const day = days[idx];
+        const highSkillCount = (day?.exercises || []).filter((item) =>
+          classifyExercisePattern(item).isHighTendonOrCnsSkill
+        ).length;
+        const hardSets = (day?.exercises || []).reduce((sum, item) =>
+          sum + (classifyExercisePattern(item).isHardResistance ? Number(item?.sets) || 0 : 0), 0
+        );
+        return { idx, highSkillCount, hardSets, exerciseCount: day?.exercises?.length || 0 };
+      })
+      .filter((item) => item.highSkillCount < 2);
+
+    // If a preferred split day is unavailable, choose another primary day with
+    // the lowest skill/CNS burden. Never stack a third high-tendon skill on a day.
+    const rankedDays = candidateDays.length
+      ? candidateDays
+      : primaryDayIndices.map((idx) => {
+          const day = days[idx];
+          return {
+            idx,
+            highSkillCount: (day?.exercises || []).filter((item) =>
+              classifyExercisePattern(item).isHighTendonOrCnsSkill
+            ).length,
+            hardSets: (day?.exercises || []).reduce((sum, item) =>
+              sum + (classifyExercisePattern(item).isHardResistance ? Number(item?.sets) || 0 : 0), 0
+            ),
+            exerciseCount: day?.exercises?.length || 0,
+          };
+        }).filter((item) => item.highSkillCount < 2);
+
+    rankedDays.sort((a, b) =>
+      a.highSkillCount - b.highSkillCount ||
+      a.hardSets - b.hardSets ||
+      a.exerciseCount - b.exerciseCount
+    );
+    const target = rankedDays[0];
+    if (!target) return false;
+
+    const targetDay = days[target.idx];
+    const maxExercises = Math.max(1, Number(volumeTarget.maxExercises) || 7);
+    if (targetDay.exercises.length >= maxExercises) {
+      // Replace the lowest-priority non-goal accessory, never a primary lift,
+      // user-locked focus, or another skill progression.
+      let replaceAt = -1;
+      for (let i = targetDay.exercises.length - 1; i >= 2; i--) {
+        const existing = targetDay.exercises[i];
+        const existingName = String(existing?.name || '');
+        const isSkill = isCalisthenicsSkillExercise(existingName) ||
+          classifyExercisePattern(existing).isHighTendonOrCnsSkill;
+        const isGoalAnchor = /bench|squat|deadlift|pull[\s-]*up|chin[\s-]*up|row|press/i.test(existingName);
+        if (!isSkill && !isGoalAnchor) {
+          replaceAt = i;
+          break;
+        }
+      }
+      if (replaceAt < 0) return false;
+      targetDay.exercises.splice(replaceAt, 1, { ...exercise });
     } else {
-      targetDay.exercises.unshift(exercise);
+      targetDay.exercises.unshift({ ...exercise });
     }
+    return true;
   };
 
   // 2. Ensure ALL requested skills are actively trained across the week (never drop second push/pull skill!)
@@ -2920,6 +4027,9 @@ function ensureGoalAndRequirementCoverage(microcycle, options = {}) {
     }
     if (calibration.wantsLsitVsit && !/[lv][\s-]*sit|pike\s*compression/i.test(namesText)) {
       injectGoalExercise(selectCalibratedSkillExercise('lsit', calibration, scheduleFatigue.isEveryDay), /skill|full|push|pull/);
+    }
+    if (calibration.wantsPistolSquat && !/pistol\s*squat|shrimp\s*squat/i.test(namesText)) {
+      injectGoalExercise(selectCalibratedSkillExercise('pistolSquat', calibration, scheduleFatigue.isEveryDay), /leg|lower|full/);
     }
   }
 
@@ -2962,22 +4072,30 @@ function ensureGoalAndRequirementCoverage(microcycle, options = {}) {
     }
   }
 
-  if (special.wantsCardioEndurance && !exclusions.noCardio && !/\bmin(?:utes?)?\b|zone\s*2|conditioning|carry/i.test(allExerciseNames())) {
-    if (primaryDayIndices.length > 0) {
-      const cardioTarget = days[primaryDayIndices[primaryDayIndices.length - 1]];
+  const meaningfulAerobicDays = () => days
+    .map((day, index) => ({ day, index }))
+    .filter(({ day }) => (day?.exercises || []).some((exercise) => isMeaningfulAerobicDose(exercise)));
+  if (special.wantsCardioEndurance && !exclusions.noCardio) {
+    const requiredAerobicSessions = Math.min(2, primaryDayIndices.length);
+    const alreadyQualified = meaningfulAerobicDays();
+    const candidateIndices = primaryDayIndices
+      .filter((index) => !alreadyQualified.some((item) => item.index === index))
+      .sort((a, b) => estimateDayDurationMinutes(days[a]) - estimateDayDurationMinutes(days[b]));
+    const doseMinutes = Number(options.sessionMinutes || options.session_minutes || 60) <= 30 ? '10-12 min steady' : '15-20 min steady';
+    for (const index of candidateIndices.slice(0, Math.max(0, requiredAerobicSessions - alreadyQualified.length))) {
       const cardioItem = {
-        name:
-          trainingType === 'weights' || trainingType === 'hybrid'
-            ? 'Zone 2 Incline Walk / Bike / Conditioning Finisher'
-            : 'Shadow Conditioning / Jump Rope / Zone 2 Finisher',
+        name: trainingType === 'weights' || trainingType === 'hybrid'
+          ? 'Zone 2 Incline Walk / Bike / Conditioning Finisher'
+          : 'Shadow Boxing / Marching in Place / Zone 2 Finisher (No Equipment)',
         sets: 1,
-        reps: '15-20 min steady',
+        reps: doseMinutes,
+        duration_minutes: Number(options.sessionMinutes || options.session_minutes || 60) <= 30 ? 10 : 15,
         rest_seconds: 30,
-        notes: 'Builds aerobic endurance and work capacity cleanly without strength interference.',
-        activation_cue: 'Maintain steady conversational nasal-breathing pace.',
+        notes: 'Dedicated aerobic work-capacity dose. Keep the effort conversational and progress total weekly aerobic minutes gradually.',
+        activation_cue: 'Maintain a steady conversational pace; reduce pace if breathing prevents full-sentence speech.',
       };
       if (!isExerciseUnsafeForAthlete(cardioItem.name, exclusions, { ...prefs, trainingType })) {
-        cardioTarget.exercises.push(cardioItem);
+        days[index].exercises.push(cardioItem);
       }
     }
   }
@@ -3067,9 +4185,14 @@ function ensureGoalAndRequirementCoverage(microcycle, options = {}) {
     }
   }
 
-  return {
+  const coveredWeek = {
     ...microcycle,
     days,
+  };
+  const withSkillRules = addSkillProgressionGuidance(coveredWeek, options);
+  return {
+    ...withSkillRules,
+    goal_coverage: makeGoalCoverageDiagnostics(withSkillRules, options, calibration, exclusions),
   };
 }
 
@@ -3336,7 +4459,7 @@ function tailorDaysToScheduleAndGoals(days, options = {}, prefs = {}) {
   const exclusions = detectUserExclusions(
     [options.requirements, options.goalDescription].filter(Boolean).join(' ')
   );
-  const maxRestCeiling = volumeTarget.targetMinutes >= 105 ? 240 : 180;
+  const maxRestCeiling = getSessionRestCeiling(volumeTarget.targetMinutes);
 
   // Adjust rep/rest cadence and caps cleanly to reflect goals, session length, age, and frequency fatigue
   let tunedDays = days.map((day) => ({
@@ -4704,89 +5827,132 @@ function getDayWeekdayIndex(day = {}, fallbackIdx = 0) {
 }
 
 export function classifyExercisePattern(exercise = {}) {
-  const name = String(exercise?.name || '').toLowerCase();
+  const exerciseName = String(exercise?.name || '').toLowerCase();
   const reps = String(exercise?.reps || '').toLowerCase();
 
-  const isCardioOrZone2 =
-    /\bmin(?:utes?)?\b/.test(reps) ||
-    /zone\s*2|brisk\s*walk|stationary\s*bike|conditioning\s*finisher|jump\s*rope|shadow\s*conditioning/.test(name);
+  // Duration alone does not make an exercise aerobic: a 1-2 minute wall sit,
+  // plank, or isometric hold is still resistance work and must count toward its
+  // muscle-group volume. Classify by the actual aerobic activity, not the unit.
+  const isCardioOrZone2 = isAerobicActivityName({ name: exerciseName });
 
   const isMobilityOrPrehabOrCore =
     isCardioOrZone2 ||
-    /stretch|mobility|90[\s/-]*90|thoracic|world'?s\s*greatest|wrist|forearm\s*tendon|tendon\s*conditioning|scapular\s*(?:shrug|slide|pull[\s-]*up\s*shrug)|dead\s*hang|shoulder\s*dislocate|band\s*pull[\s-]*apart|face\s*pull|y[\s-]*t[\s-]*w|tibialis|hollow\s*body|dead\s*bug|side\s*plank|copenhagen|adductor\s*plank|pallof|arch\s*body|superman|wall\s*line|hanging\s*(?:knee|leg|toes)|toes[\s-]*to[\s-]*bar|ab\s*wheel|dragon\s*flag|crunch|l[\s-]*sit|v[\s-]*sit/.test(
-      name
-    );
+    /stretch|mobility|90[\s/-]*90|thoracic|arm\s*circles?|wall\s*slides?|wrist\s*prep|skill\s*alignment|world'?s\s*greatest|wrist|forearm\s*tendon|tendon\s*conditioning|scapular\s*(?:shrug|slide|pull[\s-]*up\s*shrug)|dead\s*hang|shoulder\s*dislocate|band\s*pull[\s-]*apart|face\s*pull|y[\s-]*t[\s-]*w|tibialis|hollow\s*body|dead\s*bug|side\s*plank|copenhagen|adductor\s*plank|pallof|arch\s*body|superman|wall\s*line|hanging\s*(?:knee|leg|toes)|toes[\s-]*to[\s-]*bar|ab\s*wheel|dragon\s*flag|crunch|l[\s-]*sit|v[\s-]*sit/.test(exerciseName);
 
   const isPureStretchOrCardio =
     isCardioOrZone2 ||
-    /stretch|90[\s/-]*90|thoracic\s*opener|world'?s\s*greatest|wrist\s*flexor|wall\s*line/.test(name);
+    /stretch|mobility|90[\s/-]*90|thoracic\s*opener|arm\s*circles?|wall\s*slides?|wrist\s*(?:preparation|prep)|skill\s*alignment|world'?s\s*greatest|wrist\s*flexor|wall\s*line|breathing\s*drill|foam\s*roll|cool[\s-]*down/.test(exerciseName);
 
   const muscles = new Set();
   const synergistMuscles = new Set();
-  if (/bench|push[\s-]*up|dip|chest\s*fly|pec\s*deck|planche|maltese/.test(name)) {
+
+  // Chest / horizontal pressing. Be explicit so generic "press" does not
+  // accidentally classify overhead work as chest work.
+  if (/bench\s*press|floor\s*press|chest\s*press|flat\s*(?:barbell\s*|dumbbell\s*|machine\s*)?press|incline\s*(?:barbell|dumbbell|machine)?\s*press|decline\s*(?:barbell|dumbbell|machine)?\s*press|push[\s-]*ups?|pushups?|dips?|chest\s*fly|pec\s*deck|cable\s*(?:chest\s*)?(?:fly|crossover)|planche|maltese|bench\s*dips?/.test(exerciseName)) {
     muscles.add('chest');
     synergistMuscles.add('shoulders');
     synergistMuscles.add('triceps');
   }
-  if (/pull[\s-]*up|chin[\s-]*up|row(?:s)?\b|pulldown|lat\s*pulldown|pullover|front\s*lever|back\s*lever|muscle[\s-]*up|dead\s*hang/.test(name) && !/upright\s*row/.test(name)) {
+
+  // Ring and parallel-bar support holds create meaningful shoulder and
+  // elbow-extensor loading even though their names do not contain a press.
+  // Count the main joint demands so these skill sets cannot evade weekly volume caps.
+  if (/(?:ring|parallel[\s-]*bar|dip[\s-]*bar).*support\s*hold|support\s*hold.*(?:ring|parallel[\s-]*bar|dip[\s-]*bar)/.test(exerciseName)) {
+    muscles.add('shoulders');
+    muscles.add('triceps');
+    synergistMuscles.add('core');
+  }
+
+  // Back / vertical and horizontal pulling, including lever and scapular work.
+  if (/pull[\s-]*ups?|chin[\s-]*ups?|rows?\b|pulldown|lat\s*pull|pullover|front\s*lever|back\s*lever|muscle[\s-]*up|scapular\s*pull|dead\s*hang|inverted\s*row|australian\s*pull/.test(exerciseName) && !/upright\s*row/.test(exerciseName)) {
     muscles.add('back');
     synergistMuscles.add('biceps');
     synergistMuscles.add('traps');
   }
-  if (/overhead\s*(?:barbell\s*|dumbbell\s*)?press|shoulder\s*press|arnold\s*press|military\s*press|pike\s*push|handstand|hspu|90[\s-]*degree|lateral\s*raise|rear\s*delt|upright\s*row|push\s*press|human\s*flag|face\s*pull|y[\s-]*t[\s-]*w/.test(name)) {
+
+  // Shoulder / overhead pressing and deltoid-dominant work.
+  if (/overhead\s*(?:barbell\s*|dumbbell\s*|machine\s*)?press|shoulder\s*press|arnold\s*press|military\s*press|pike\s*(?:push|hold)|wall[\s-]*walk|handstand|\bhspu\b|90[\s-]*degree|lateral\s*raise|front\s*raise|rear[\s-]*delt|reverse\s*(?:pec\s*deck|fly)|upright\s*row|push\s*press|human\s*flag|face\s*pull|y[\s-]*t[\s-]*w|planche/.test(exerciseName)) {
     muscles.add('shoulders');
-    if (/press|pike|handstand|hspu|90[\s-]*degree/.test(name)) {
-      synergistMuscles.add('triceps');
-    }
-    if (/face\s*pull|upright\s*row|y[\s-]*t[\s-]*w/.test(name)) {
-      synergistMuscles.add('traps');
-    }
+    if (/press|pike|handstand|hspu|90[\s-]*degree|planche/.test(exerciseName)) synergistMuscles.add('triceps');
+    if (/face\s*pull|upright\s*row|y[\s-]*t[\s-]*w/.test(exerciseName)) synergistMuscles.add('traps');
   }
-  if (/shrug|face\s*pull|rack\s*pull|farmer|band\s*pull[\s-]*apart/.test(name)) {
+
+  if (/shrug|face\s*pull|rack\s*pull|farmer|suitcase\s*carry|band\s*pull[\s-]*apart|trap[\s-]*raise/.test(exerciseName)) {
     muscles.add('traps');
   }
-  if (/squat|lunge|leg\s*extension|step[\s-]*up|pistol|shrimp\s*squat/.test(name)) {
+
+  // Quadriceps-dominant movements include machines and unilateral patterns.
+  if (/squat|lunge|leg\s*press|leg\s*extension|step[\s-]*up|pistol|shrimp\s*squat|sissy\s*squat|split\s*squat|wall\s*sit/.test(exerciseName)) {
     muscles.add('quads');
     synergistMuscles.add('posterior_legs');
   }
-  if (/deadlift|\brdl\b|leg\s*curl|nordic|hamstring|glute\s*bridge|hip\s*thrust|good\s*morning/.test(name)) {
+
+  // Hamstrings, glutes and hip extensors.
+  if (/deadlift|\brdl\b|romanian\s*deadlift|leg\s*curl|hamstring|nordic|glute(?:\s*bridge|\s*kickback|\s*extension)|hip\s*thrust|good\s*morning|back\s*extension|reverse\s*hyper|hip\s*extension|cable\s*pull[\s-]*through|45[\s-]*degree\s*back\s*extension|kettlebell\s*swing|swing\s*hinge/.test(exerciseName)) {
     muscles.add('posterior_legs');
   }
-  if (/calf|calves|soleus|tibialis/.test(name)) {
-    muscles.add('calves');
+
+  if (/calf|calves|soleus|tibialis/.test(exerciseName)) muscles.add('calves');
+
+  // Forearm and wrist capacity is a distinct local stimulus: count loaded
+  // tendon/grip work instead of letting it disappear from volume accounting.
+  if (/forearm|wrist\s*(?:flexion|extension|deviation|conditioning|strength|roller|curl)|knuckle|grip\s*(?:hold|crush|trainer|carry)|pronation|supination|pinch\s*(?:grip|hold)/.test(exerciseName)) {
+    muscles.add('forearms');
   }
-  if ((/bicep|curl(?:s)?\b/.test(name)) && !/leg\s*curl|hamstring\s*curl|nordic/.test(name)) {
+
+  if (/(?:bicep|brachialis).*curl|hammer\s*curl|preacher\s*curl|reverse\s*curl|\bcurl(?:s)?\b/.test(exerciseName) && !/leg\s*curl|hamstring\s*curl|nordic|wrist\s*curl|wrist\s*roller/.test(exerciseName)) {
     muscles.add('biceps');
   }
-  if (/tricep|pushdown|skull\s*crusher|skullcrusher|close[\s-]*grip|kickback/.test(name)) {
+  if (/tricep|pushdown|skull\s*crusher|skullcrusher|close[\s-]*grip\s*(?:bench|push)|kickback|overhead\s*extension/.test(exerciseName)) {
     muscles.add('triceps');
   }
-  if (/hollow\s*body|l[\s-]*sit|v[\s-]*sit|leg\s*raise|knee\s*raise|plank|toes[\s-]*to[\s-]*bar|dragon\s*flag|crunch|ab\s*wheel|woodchopper|dead\s*bug|pallof|copenhagen|arch\s*body|superman/.test(name)) {
+
+  if (/hollow\s*body|l[\s-]*sit|v[\s-]*sit|leg\s*raise|knee\s*raise|knee[\s-]*to[\s-]*chest|to[\s-]*chest|plank|toes[\s-]*to[\s-]*bar|dragon\s*flag|human\s*flag|crunch|ab\s*wheel|woodchopper|dead\s*bug|pallof|copenhagen|arch\s*body|superman|russian\s*twist|carry|compression|frog\s*stand|crow|bear\s*crawl|single[\s-]*leg\s*balance|anti[\s-]*(?:extension|rotation)|bird[\s-]*dog/.test(exerciseName)) {
     muscles.add('core');
   }
-
-  for (const m of muscles) {
-    synergistMuscles.delete(m);
+  if (/frog\s*stand|crow|bear\s*crawl|turkish\s*get[\s-]*up|single[\s-]*leg\s*balance/.test(exerciseName)) {
+    muscles.add('shoulders');
+    synergistMuscles.add('triceps');
   }
 
+  // Olympic/ballistic and unilateral compound work.
+  if (/clean\s*(?:and|&)\s*jerk|power\s*clean|hang\s*clean|snatch|thruster|turkish\s*get[\s-]*up|man\s*maker/.test(exerciseName)) {
+    muscles.add('quads');
+    muscles.add('shoulders');
+    muscles.add('posterior_legs');
+    synergistMuscles.add('core');
+    synergistMuscles.add('traps');
+  }
+  if (/battle\s*ropes?|sled\s*(?:push|pull)|burpees?|jumping\s*jacks?|jump\s*squat|box\s*jump|broad\s*jump|pogo\s*jumps?/.test(exerciseName)) {
+    muscles.add('quads');
+    muscles.add('calves');
+    synergistMuscles.add('core');
+    if (/battle\s*ropes?/.test(exerciseName)) {
+      muscles.add('shoulders');
+      synergistMuscles.add('triceps');
+    }
+  }
+
+  for (const m of muscles) synergistMuscles.delete(m);
+
   const isHeavyAxialSpine =
-    /\b(?:back\s*squat|front\s*squat|deadlift|sumo\s*deadlift|conventional\s*deadlift|romanian\s*deadlift|\brdl\b|good\s*morning|pendlay\s*row|barbell\s*bent[\s-]*over\s*row|barbell\s*row|t-?bar\s*row|overhead\s+barbell\s+press|standing\s+overhead\s+(?:barbell\s+)?press|military\s+press|weighted\s+pistol)\b/.test(
-      name
-    ) && !/chest[\s-]*supported|single[\s-]*arm|cable|dumbbell\s*romanian/.test(name);
+    /\b(?:back\s*squat|front\s*squat|deadlift|sumo\s*deadlift|conventional\s*deadlift|romanian\s*deadlift|\brdl\b|good\s*morning|pendlay\s*row|barbell\s*bent[\s-]*over\s*row|barbell\s*row|t-?bar\s*row|overhead\s+barbell\s+press|standing\s+overhead\s+(?:barbell\s+)?press|military\s+press|weighted\s+pistol)\b/.test(exerciseName) &&
+    !/chest[\s-]*supported|single[\s-]*arm|cable|dumbbell\s*romanian/.test(exerciseName);
 
   const isHighTendonOrCnsSkill =
     !isMobilityOrPrehabOrCore &&
-    /\b(?:planche|front\s*lever|back\s*lever|iron\s*cross|maltese|victorian|human\s+flag|muscle[\s-]*up|pelican\s+curl|90[\s-]*degree|back\s*squat|deadlift)\b/.test(
-      name
-    );
+    /\b(?:planche|front\s*lever|back\s*lever|iron\s*cross|maltese|victorian|human\s+flag|muscle[\s-]*up|pelican\s+curl|90[\s-]*degree|back\s*squat|deadlift)\b/.test(exerciseName);
 
   return {
     isCardioOrZone2,
     isMobilityOrPrehabOrCore,
     isPureStretchOrCardio,
-    isHardResistance: !isMobilityOrPrehabOrCore && muscles.size > 0,
+    // Count meaningful direct work, including core and prehab loading, toward
+    // the weekly ceiling. Pure mobility and aerobic work are excluded.
+    isHardResistance: !isPureStretchOrCardio && muscles.size > 0,
     isHeavyAxialSpine,
     isHighTendonOrCnsSkill,
+    isUnclassifiedResistanceCandidate: !isPureStretchOrCardio && muscles.size === 0 && !/breath(?:ing)?|foam\s*roll|warm[\s-]?up|cool[\s-]?down|relaxation|meditation|rest\s*day|easy\s*walk/.test(exerciseName),
     muscles: Array.from(muscles),
     synergistMuscles: Array.from(synergistMuscles),
   };
@@ -4902,12 +6068,17 @@ export function enforceRecoveryAndStimulusBalance(microcycle, options = {}) {
     weekNum === 12 ||
     /deload|taper/i.test(String(microcycle?.week_type || ''));
 
-  const maxRestCeiling = volumeTarget.targetMinutes >= 105 ? 240 : 180;
+  const maxRestCeiling = getSessionRestCeiling(volumeTarget.targetMinutes);
 
   let days = microcycle.days.map((d) => ({
     ...d,
     exercises: Array.isArray(d?.exercises) ? d.exercises.map((e) => ({ ...e })) : [],
   }));
+  const isProtectedGoalSkillExercise = (exercise) => Boolean(
+    exercise?.goal_skill ||
+    exercise?.goal_skill_prerequisite ||
+    exercise?.goal_skill_prerequisite_for
+  );
 
   // 1. Circular 7-day High-CNS Streak Breaker & Low-CNS Recovery Protection
   //    Guarantees <= 3 consecutive high-CNS primary days anywhere in the circular week (including Sun -> Mon!)
@@ -5155,7 +6326,7 @@ export function enforceRecoveryAndStimulusBalance(microcycle, options = {}) {
   days = days.map((day) => {
     if (day?.is_rest_day || !Array.isArray(day?.exercises) || day.exercises.length <= 2) return day;
     let tendonSkillSeen = 0;
-    const cappedExercises = day.exercises.map((ex) => {
+    const cappedExercises = day.exercises.map((ex, idx) => {
       const meta = classifyExercisePattern(ex);
       if (meta.isHighTendonOrCnsSkill) {
         tendonSkillSeen++;
@@ -5163,8 +6334,8 @@ export function enforceRecoveryAndStimulusBalance(microcycle, options = {}) {
           return {
             ...ex,
             sets: Math.min(2, Number(ex.sets) || 2),
-            rest_seconds: Math.min(maxRestCeiling, Math.max(120, Number(ex.rest_seconds) || 120)),
-            notes: `${ex?.notes ? `${ex.notes} • ` : ''}Light technical quality cap (2-3 RIR) to protect tendons across multi-skill session.`,
+            rest_seconds: Math.min(getExerciseRestCeiling(ex, idx, volumeTarget.targetMinutes), Math.max(120, Number(ex.rest_seconds) || 120)),
+            notes: `${ex?.notes ? `${ex.notes} • ` : ''}Light technical quality cap (${isDeloadOrTaper ? '4-5 RIR' : '2-3 RIR'}) to protect tendons across multi-skill session.`,
           };
         }
       }
@@ -5173,8 +6344,8 @@ export function enforceRecoveryAndStimulusBalance(microcycle, options = {}) {
     return { ...day, exercises: cappedExercises };
   });
 
-  // 4. Per-session & weekly MRV ceilings (HARD 23 sets/week/muscle cap + level/age/fatigue/deload scaled)
-  const HARD_WEEKLY_MUSCLE_CAP = 23;
+  // 4. Per-session & weekly MRV ceilings (HARD 20 sets/week/muscle cap + level/age/fatigue/deload scaled)
+  const HARD_WEEKLY_MUSCLE_CAP = 20;
   const MRV_BY_LEVEL = {
     beginner: { perMuscle: 10, weeklyTotal: 44 },
     intermediate: { perMuscle: 15, weeklyTotal: 72 },
@@ -5245,8 +6416,8 @@ export function enforceRecoveryAndStimulusBalance(microcycle, options = {}) {
         sets: Math.min(isDeloadOrTaper ? Math.max(2, maxExSets - 1) : maxExSets, curSets),
         rest_seconds:
           volumeTarget.targetMinutes > 35
-            ? Math.min(maxRestCeiling, Math.max(curRest, minAdequateRest))
-            : Math.min(maxRestCeiling, curRest),
+            ? Math.min(getExerciseRestCeiling(ex, idx, volumeTarget.targetMinutes), Math.max(curRest, minAdequateRest))
+            : Math.min(getExerciseRestCeiling(ex, idx, volumeTarget.targetMinutes), curRest),
       };
     });
 
@@ -5281,7 +6452,10 @@ export function enforceRecoveryAndStimulusBalance(microcycle, options = {}) {
       if (!trimmed) {
         let droppedIdx = -1;
         for (let i = exercises.length - 1; i >= 3; i--) {
-          if (classifyExercisePattern(exercises[i]).isHardResistance) {
+          if (
+            classifyExercisePattern(exercises[i]).isHardResistance &&
+            !isProtectedGoalSkillExercise(exercises[i])
+          ) {
             droppedIdx = i;
             break;
           }
@@ -5289,6 +6463,9 @@ export function enforceRecoveryAndStimulusBalance(microcycle, options = {}) {
         if (droppedIdx >= 0) {
           exercises.splice(droppedIdx, 1);
         } else {
+          // Do not silently erase a stated skill pathway to satisfy a session
+          // set cap. The downstream quality gate will reject an impossible
+          // combination rather than publish a program missing its user's goal.
           break;
         }
       }
@@ -5329,7 +6506,7 @@ export function enforceRecoveryAndStimulusBalance(microcycle, options = {}) {
     return { ...day, exercises };
   });
 
-  // 4b. Hard Weekly <=23 Sets Per Muscle Group Enforcement + Level MRV & Weekly Total Ceilings
+  // 4b. Hard Weekly <=20 Sets Per Muscle Group Enforcement + Level MRV & Weekly Total Ceilings
   //     Counts ALL non-rest days (including low_cns days), ALL muscle groups (including core/arms/traps/calves),
   //     direct sets, conservative synergist overlap, AND exact MuscleHeatmap weighted splits.
   const HEATMAP_CAPS = Object.fromEntries(
@@ -5361,7 +6538,8 @@ export function enforceRecoveryAndStimulusBalance(microcycle, options = {}) {
         const heatmapClass = classifyHeatmapExercise(ex?.name || '');
         const heatmapSets = Math.max(1, Number(ex?.sets) || 3);
 
-        if (heatmapClass?.split) {
+        const explicitlyKnownCore = /hollow|l[\s-]*sit|v[\s-]*sit|leg\s*raise|knee\s*raise|plank|toes[\s-]*to[\s-]*bar|dragon\s*flag|crunch|ab\s*wheel|woodchopper|dead\s*bug|pallof|copenhagen|arch\s*body|superman|russian\s*twist|carry|compression/i.test(String(ex?.name || ''));
+        if (heatmapClass?.split && (meta.muscles.length > 0 || explicitlyKnownCore)) {
           for (const [mId, weight] of Object.entries(heatmapClass.split)) {
             const eff = Math.round(heatmapSets * weight * 10) / 10;
             heatmapByMuscle[mId] = Math.round(((heatmapByMuscle[mId] || 0) + eff) * 10) / 10;
@@ -5458,7 +6636,10 @@ export function enforceRecoveryAndStimulusBalance(microcycle, options = {}) {
       }
     }
 
-    // Pass 2: if every matching exercise is already at 1 set, splice lowest-priority offender (never leaving 0 sets!)
+    // Pass 2: remove the lowest-priority matching exercise only after set
+    // trimming is exhausted. Never remove the sole named-goal skill target or
+    // its explicitly tagged prerequisite; a quality-gate rejection is safer
+    // than silently deleting the user's requested training pathway.
     if (!reduced) {
       for (const minIdxKeep of [2, 1, 0]) {
         if (reduced) break;
@@ -5468,7 +6649,8 @@ export function enforceRecoveryAndStimulusBalance(microcycle, options = {}) {
           if (day?.is_rest_day || !day?.exercises?.length) continue;
           for (let eIdx = day.exercises.length - 1; eIdx >= minIdxKeep; eIdx--) {
             if (eIdx === 0 && day.exercises.length <= 1) continue;
-            if (!matchesTarget(day.exercises[eIdx])) continue;
+            const candidate = day.exercises[eIdx];
+            if (!matchesTarget(candidate) || isProtectedGoalSkillExercise(candidate)) continue;
             days[dIdx].exercises.splice(eIdx, 1);
             reduced = true;
             break;
@@ -5507,6 +6689,7 @@ export function applyPostWorkoutAdaptation({
   workoutDays = null,
   currentDayIndex = -1,
   sessionMinutes = null,
+  exercisePerformance = [],
 }) {
   if (!currentProgram?.microcycles || !Array.isArray(currentProgram.microcycles)) {
     return currentProgram;
@@ -5602,6 +6785,7 @@ export function applyPostWorkoutAdaptation({
           highFatigue,
           maxSetsPerCompound: scheduleFatigue.maxSetsPerCompound,
           maxSetsPerAccessory: scheduleFatigue.maxSetsPerAccessory,
+          lockPrescription: true,
         });
 
         return {
@@ -5642,7 +6826,7 @@ export function applyPostWorkoutAdaptation({
       return sanitized?.days?.[0] || updatedDay;
     });
 
-    return enforceRecoveryAndStimulusBalance(
+    const balanced = enforceRecoveryAndStimulusBalance(
       {
         ...microcycle,
         days: updatedDays,
@@ -5663,11 +6847,41 @@ export function applyPostWorkoutAdaptation({
         weekConfig,
       }
     );
+    const durationFitted = fitMicrocycleToSessionDuration(balanced, {
+      trainingType,
+      fitnessGoals,
+      weightGoals,
+      goalDescription: currentProgram?.goal,
+      requirements,
+      equipment,
+      currentSkills,
+      workoutDays: resolvedWorkoutDays,
+      sessionMinutes: effectiveSessionMinutes,
+    });
+    return finalizeMicrocycleWithQualityGate(durationFitted, {
+      trainingType,
+      fitnessGoals,
+      weightGoals,
+      goalDescription: currentProgram?.goal,
+      requirements,
+      equipment,
+      currentSkills,
+      workoutDays: resolvedWorkoutDays,
+      sessionMinutes: effectiveSessionMinutes,
+      weekNumber: weekNum,
+      weekConfig,
+    });
   });
 
   const currentHistory = Array.isArray(currentProgram.adaptation_history)
     ? currentProgram.adaptation_history
     : [];
+
+  const finalizedMicrocycles = updatedMicrocycles.map((microcycle) => {
+    const weekNumber = Number(microcycle?.week_number);
+    if (![4, 8, 12].includes(weekNumber)) return microcycle;
+    return applyDeloadPrescription(microcycle, { trainingType, weekNumber });
+  });
 
   const newHistoryEntry = {
     date: new Date().toISOString(),
@@ -5678,6 +6892,7 @@ export function applyPostWorkoutAdaptation({
     trajectory,
     projected_outlook: projectedOutlook,
     type: 'post_workout_checkin',
+    exercise_performance: Array.isArray(exercisePerformance) ? exercisePerformance : [],
   };
 
   const lastAdaptedInfo = {
@@ -5692,7 +6907,7 @@ export function applyPostWorkoutAdaptation({
 
   return {
     ...currentProgram,
-    microcycles: updatedMicrocycles,
+    microcycles: finalizedMicrocycles,
     last_adapted_by_kael: lastAdaptedInfo,
     adaptation_history: [newHistoryEntry, ...currentHistory],
   };
@@ -5716,6 +6931,7 @@ export function evaluateLiveWorkoutPerformance({
   completedExercises = [],
   elapsedSeconds = 0,
   scheduleFatigue = null,
+  priorExercisePerformance = [],
 }) {
   const safePlanned = Array.isArray(plannedExercises) ? plannedExercises : [];
   const safeCompleted = Array.isArray(completedExercises) ? completedExercises : [];
@@ -5726,74 +6942,160 @@ export function evaluateLiveWorkoutPerformance({
   let underperformedCount = 0;
   let hardCount = 0;
 
-  const adjustedExercises = safePlanned.map((ex, idx) => {
-    const logged =
-      safeCompleted[idx] ||
-      safeCompleted.find((c) => String(c?.name || '').toLowerCase() === String(ex?.name || '').toLowerCase()) ||
-      {};
+  let verifiedPlannedSets = 0;
+  let unverifiedCount = 0;
+  let pendingConfirmationCount = 0;
+  const performanceRecords = [];
+  const performanceTimestamp = new Date().toISOString();
+  const priorPerformance = Array.isArray(priorExercisePerformance) ? priorExercisePerformance : [];
 
+  const adjustedExercises = safePlanned.map((ex, idx) => {
     const plannedSets = Math.max(1, Number(ex?.sets) || 3);
-    const setsCompleted = Math.max(0, Number(logged?.sets_completed ?? plannedSets));
+    const plannedName = String(ex?.name || '').trim().toLowerCase();
+    const namedLog = safeCompleted.find((candidate) =>
+      String(candidate?.name || '').trim().toLowerCase() === plannedName
+    );
+    const positionalLog = safeCompleted[idx];
+    const logged = namedLog || (
+      positionalLog && (!positionalLog.name || String(positionalLog.name).trim().toLowerCase() === plannedName)
+        ? positionalLog
+        : null
+    );
+    const hasSetCount = logged && logged.sets_completed !== undefined && logged.sets_completed !== null && logged.sets_completed !== '';
+    const hasRepsValue = logged && logged.reps_achieved !== undefined && logged.reps_achieved !== null && String(logged.reps_achieved).trim() !== '';
+    const hasEffortValue = logged && logged.effort !== undefined && logged.effort !== null && String(logged.effort).trim() !== '';
+    const hasWeightValue = logged && logged.weight_achieved !== undefined && logged.weight_achieved !== null && logged.weight_achieved !== '';
+    const hasVerifiedEntry = Boolean(hasSetCount || hasRepsValue || hasEffortValue || hasWeightValue);
+    const nextEx = { ...ex };
+
+    // A missing exercise log is not evidence that the athlete completed the
+    // prescription. Hold its target steady rather than rewarding unrecorded work.
+    if (!hasVerifiedEntry) {
+      unverifiedCount++;
+      performanceRecords.push({
+        name: ex?.name || '',
+        sets_planned: plannedSets,
+        sets_completed: null,
+        reps_planned: String(ex?.reps || ''),
+        reps_achieved: null,
+        effort: null,
+        qualifies_for_progression: false,
+        completed_at: performanceTimestamp,
+      });
+      return { ...nextEx, _adaptationStatus: 'unverified' };
+    }
+
+    const setsCompleted = hasSetCount
+      ? Math.max(0, Math.min(plannedSets, Number(logged.sets_completed) || 0))
+      : 0;
     totalPlannedSets += plannedSets;
     totalCompletedSets += setsCompleted;
+    verifiedPlannedSets += plannedSets;
+
+    // A zero-set entry records a skipped exercise, but does not reveal whether
+    // the planned variation was too difficult. Do not infer failure or regress it.
+    if (setsCompleted === 0) {
+      unverifiedCount++;
+      performanceRecords.push({
+        name: ex?.name || '',
+        sets_planned: plannedSets,
+        sets_completed: 0,
+        reps_planned: String(ex?.reps || ''),
+        reps_achieved: hasRepsValue ? String(logged.reps_achieved) : null,
+        effort: hasEffortValue ? String(logged.effort).toLowerCase() : null,
+        qualifies_for_progression: false,
+        completed_at: performanceTimestamp,
+      });
+      return { ...nextEx, _adaptationStatus: 'unverified' };
+    }
 
     const plannedRepMeta = parseRepRange(ex?.reps || '8-10');
-    const achievedNums = parseAchievedNumbers(logged?.reps_achieved);
-    const isCustomLoggedReps =
-      logged?.reps_achieved !== undefined &&
-      String(logged.reps_achieved).trim() !== '' &&
-      String(logged.reps_achieved).trim() !== String(ex?.reps || '').trim();
+    const achievedText = hasRepsValue ? String(logged.reps_achieved).trim() : '';
+    const achievedNums = parseAchievedNumbers(achievedText);
+    const plannedText = String(ex?.reps || '').trim();
+    const isExactRepResult = Boolean(
+      achievedText &&
+      achievedText.toLowerCase() !== plannedText.toLowerCase() &&
+      achievedNums.length > 0
+    );
+    const avgAchieved = isExactRepResult
+      ? achievedNums.reduce((sum, value) => sum + value, 0) / achievedNums.length
+      : null;
     const loggedWeight = Number(logged?.weight_achieved);
     const hasLoggedWeight = Number.isFinite(loggedWeight) && loggedWeight > 0;
     const effort = String(logged?.effort || '').toLowerCase().trim();
     if (effort === 'hard') hardCount++;
 
-    let exerciseStatus = 'steady';
-    const nextEx = { ...ex };
+    const normalizedName = plannedName;
+    const previousForExercise = priorPerformance
+      .filter((record) => String(record?.name || '').trim().toLowerCase() === normalizedName)
+      .sort((a, b) => Date.parse(b?.completed_at || 0) - Date.parse(a?.completed_at || 0))[0] || null;
 
+    // The logger captures one representative actual-rep value per exercise.
+    // Require all prescribed sets, an explicit top-of-range result, and an
+    // Easy effort rating. A second separate qualifying exposure is required
+    // before an automatic increase is applied.
+    const hasSimpleMeasurableTarget = Boolean(
+      plannedText && plannedRepMeta.max !== null && (!/[/,;]/.test(plannedText) || Boolean(ex?.goal_skill))
+    );
+    const currentQualifiesForProgression = Boolean(
+      hasSetCount &&
+      setsCompleted === plannedSets &&
+      hasRepsValue &&
+      isExactRepResult &&
+      hasSimpleMeasurableTarget &&
+      achievedNums.length > 0 &&
+      Math.min(...achievedNums) >= plannedRepMeta.max &&
+      effort === 'easy'
+    );
+    const priorExposureAt = Date.parse(previousForExercise?.completed_at || '');
+    const currentExposureAt = Date.parse(performanceTimestamp);
+    const isSeparateExposure = Boolean(
+      Number.isFinite(priorExposureAt) &&
+      Number.isFinite(currentExposureAt) &&
+      currentExposureAt - priorExposureAt >= 12 * 60 * 60 * 1000
+    );
+    const priorQualifiesForProgression = Boolean(
+      previousForExercise?.qualifies_for_progression === true &&
+      Number(previousForExercise?.sets_completed) >= Number(previousForExercise?.sets_planned) &&
+      String(previousForExercise?.effort || '').toLowerCase() === 'easy' &&
+      isSeparateExposure
+    );
+
+    performanceRecords.push({
+      name: ex?.name || '',
+      sets_planned: plannedSets,
+      sets_completed: setsCompleted,
+      reps_planned: plannedText,
+      reps_achieved: hasRepsValue ? achievedText : null,
+      effort: effort || null,
+      qualifies_for_progression: currentQualifiesForProgression,
+      completed_at: performanceTimestamp,
+    });
+
+    let exerciseStatus = 'steady';
     if (setsCompleted < plannedSets) {
       exerciseStatus = 'easier';
       underperformedCount++;
-    } else if (isCustomLoggedReps && achievedNums.length > 0 && plannedRepMeta.min !== null) {
-      const avgAchieved =
-        achievedNums.reduce((sum, n) => sum + n, 0) / achievedNums.length;
-      if (avgAchieved >= plannedRepMeta.max + 1 && effort !== 'hard') {
-        exerciseStatus = 'harder';
-        outperformedCount++;
-      } else if (avgAchieved >= plannedRepMeta.max && effort !== 'hard') {
-        // Hit top of rep bracket cleanly -> ready for upward overload
-        exerciseStatus = 'harder';
-        outperformedCount++;
-      } else if (avgAchieved < plannedRepMeta.min) {
-        exerciseStatus = 'easier';
-        underperformedCount++;
-      } else if (effort === 'easy' && avgAchieved >= plannedRepMeta.min) {
-        exerciseStatus = 'harder';
-        outperformedCount++;
-      } else if (effort === 'hard' && avgAchieved <= plannedRepMeta.min) {
-        exerciseStatus = 'easier';
-        underperformedCount++;
-      } else if (effort === 'hard') {
-        exerciseStatus = 'hard_hold';
-      }
-    } else if (effort === 'easy' && setsCompleted >= plannedSets) {
-      exerciseStatus = 'harder';
-      outperformedCount++;
-    } else if (effort === 'hard' && setsCompleted <= plannedSets) {
+    } else if (isExactRepResult && plannedRepMeta.min !== null && avgAchieved !== null && avgAchieved < plannedRepMeta.min) {
       exerciseStatus = 'easier';
       underperformedCount++;
+    } else if (currentQualifiesForProgression && priorQualifiesForProgression) {
+      exerciseStatus = 'harder';
+      outperformedCount++;
+    } else if (currentQualifiesForProgression) {
+      exerciseStatus = 'pending_confirmation';
+      pendingConfirmationCount++;
     } else if (effort === 'hard') {
       exerciseStatus = 'hard_hold';
     }
-
-    const setCap =
-      scheduleFatigue?.isEveryDay
-        ? idx < 2
-          ? scheduleFatigue.maxSetsPerCompound || 4
-          : scheduleFatigue.maxSetsPerAccessory || 3
-        : idx < 2
-          ? scheduleFatigue?.maxSetsPerCompound || 4
-          : scheduleFatigue?.maxSetsPerAccessory || 3;
+    const setCap = scheduleFatigue?.isEveryDay
+      ? idx < 2
+        ? scheduleFatigue.maxSetsPerCompound || 4
+        : scheduleFatigue.maxSetsPerAccessory || 3
+      : idx < 2
+        ? scheduleFatigue?.maxSetsPerCompound || 4
+        : scheduleFatigue?.maxSetsPerAccessory || 3;
 
     const cleanPreviousNotes = String(ex?.notes || '')
       .replace(/\s*•?\s*Live adaptation:[^•]*/gi, '')
@@ -5801,17 +7103,35 @@ export function evaluateLiveWorkoutPerformance({
 
     if (exerciseStatus === 'harder') {
       const currentMax = plannedRepMeta.max ?? 10;
-      if (!plannedRepMeta.unit && currentMax >= 15 && plannedSets < setCap && !scheduleFatigue?.isEveryDay && !scheduleFatigue?.isBeginner) {
+      if (ex?.goal_skill && ex?.goal_skill_next_exercise?.name) {
+        const calibratedNext = ex.goal_skill_next_exercise;
+        Object.assign(nextEx, calibratedNext);
+        nextEx.goal_skill_current_stage = Number(ex.goal_skill_next_stage ?? ex.goal_skill_current_stage ?? 0);
+        nextEx.goal_skill_next_exercise = ex.goal_skill_after_next_exercise || null;
+        nextEx.goal_skill_after_next_exercise = null;
+        nextEx.goal_skill_next_stage = nextEx.goal_skill_next_exercise
+          ? nextEx.goal_skill_current_stage + 1
+          : null;
+        nextEx.goal_skill_next_progression = nextEx.goal_skill_next_exercise?.name || null;
+        nextEx.goal_skill_advancement_rule = nextEx.goal_skill_next_progression
+          ? `After two separate successful exposures to this variation (all sets at the top of range, clean technique, no pain, easy effort), progress to ${nextEx.goal_skill_next_progression}.`
+          : 'This calibrated stage is the highest available variation in the current progression ladder; continue improving clean performance without forcing a harder variation.';
+        nextEx.notes = `${String(calibratedNext.notes || cleanPreviousNotes || '').trim()} • Live adaptation: Advanced one movement-specific skill stage after two verified, separate, easy top-of-range exposures. Do not progress again until the new variation is logged successfully.`;
+      } else if (!plannedRepMeta.unit && currentMax >= 15 && plannedSets < setCap && !scheduleFatigue?.isEveryDay && !scheduleFatigue?.isBeginner) {
         nextEx.sets = plannedSets + 1;
         nextEx.reps = bumpRepString(ex?.reps, 1, 5);
       } else {
-        nextEx.reps = bumpRepString(ex?.reps, 2, 10);
+        nextEx.reps = bumpRepString(ex?.reps, 1, 5);
         nextEx.sets = Math.min(setCap, plannedSets);
       }
       const loadHint = hasLoggedWeight
-        ? ` Consider +2.5–5 load progression above ${loggedWeight}.`
+        ? ` Consider the smallest available load increase above ${loggedWeight} only if the next exposure remains easy.`
         : '';
-      nextEx.notes = `${cleanPreviousNotes ? `${cleanPreviousNotes} • ` : ''}Live adaptation: Increased target after strong performance.${loadHint}`;
+      nextEx.notes = `${cleanPreviousNotes ? `${cleanPreviousNotes} • ` : ''}Live adaptation: Small progression after all sets were completed and effort was rated easy.${loadHint}`;
+    } else if (exerciseStatus === 'pending_confirmation') {
+      nextEx.sets = Math.min(setCap, plannedSets);
+      nextEx.reps = ex?.reps;
+      nextEx.notes = `${cleanPreviousNotes ? `${cleanPreviousNotes} • ` : ''}Live adaptation: First verified easy top-of-range exposure recorded; repeat the same clean performance on a separate session before progression.`;
     } else if (exerciseStatus === 'easier') {
       const missedMultipleSets = plannedSets - setsCompleted >= 2 || (plannedSets >= 3 && setsCompleted <= plannedSets - 1);
       if (missedMultipleSets && plannedSets > 2) {
@@ -5821,38 +7141,36 @@ export function evaluateLiveWorkoutPerformance({
         nextEx.sets = Math.min(setCap, plannedSets);
         nextEx.reps = bumpRepString(ex?.reps, -1, -5);
       }
-      nextEx.rest_seconds = Math.min(240, (Number(ex?.rest_seconds) || 75) + 15);
-      nextEx.notes = `${cleanPreviousNotes ? `${cleanPreviousNotes} • ` : ''}Live adaptation: Scaled target down slightly to rebuild clean reps with full recovery.`;
+      nextEx.rest_seconds = Math.min(480, (Number(ex?.rest_seconds) || 75) + 15);
+      nextEx.notes = `${cleanPreviousNotes ? `${cleanPreviousNotes} • ` : ''}Live adaptation: Scaled target down slightly after incomplete work or reps below the minimum; stop if pain is present.`;
     } else if (exerciseStatus === 'hard_hold') {
       nextEx.sets = Math.min(setCap, plannedSets);
       nextEx.reps = ex?.reps;
-      nextEx.rest_seconds = Math.min(240, (Number(ex?.rest_seconds) || 75) + 15);
+      nextEx.rest_seconds = Math.min(480, (Number(ex?.rest_seconds) || 75) + 15);
       nextEx.notes = `${cleanPreviousNotes ? `${cleanPreviousNotes} • ` : ''}Live adaptation: Effort rated hard — held reps steady and added +15s rest to protect recovery.`;
     } else {
-      // Matched all prescribed sets cleanly -> apply steady progressive overload step
+      // No evidence that the prescription was easy enough to progress.
+      // Hold the dose; never add reps just because a workout was submitted.
       nextEx.sets = Math.min(setCap, plannedSets);
-      nextEx.reps = bumpRepString(ex?.reps, 1, 5);
-      if (hasLoggedWeight) {
-        nextEx.notes = `${cleanPreviousNotes ? `${cleanPreviousNotes} • ` : ''}Live adaptation: Last logged @ ${loggedWeight} — push +1 clean rep.`;
-      }
+      nextEx.reps = ex?.reps;
     }
 
     return {
       ...nextEx,
-      _adaptationStatus: exerciseStatus === 'hard_hold' ? 'steady' : exerciseStatus,
+      _adaptationStatus: exerciseStatus,
     };
   });
 
   const completionRatio =
-    totalPlannedSets > 0 ? totalCompletedSets / totalPlannedSets : 1;
+    verifiedPlannedSets > 0 ? totalCompletedSets / verifiedPlannedSets : null;
 
   let trajectory = 'steady';
   let direction = 'steady';
-
+  const verifiedExerciseCount = Math.max(0, safePlanned.length - unverifiedCount);
   if (
-    completionRatio < 0.85 ||
+    (completionRatio !== null && completionRatio < 0.85) ||
     underperformedCount > outperformedCount ||
-    (safePlanned.length > 0 && hardCount / safePlanned.length >= 0.5)
+    (verifiedExerciseCount > 0 && hardCount / verifiedExerciseCount >= 0.5)
   ) {
     trajectory = 'recovering';
     direction = 'easier';
@@ -5879,17 +7197,27 @@ export function evaluateLiveWorkoutPerformance({
   let projectedOutlook = '';
 
   if (direction === 'harder') {
-    summary = `Next session intensified (+reps/load overload across ${outperformedCount} strong movement${outperformedCount === 1 ? '' : 's'}).`;
-    coachResponse = 'You outperformed or mastered your prescribed targets today — your next session is dialed up to push progressive overload without overtraining.';
-    projectedOutlook = 'Accelerating strength curve: increased target overload locked into upcoming weeks.';
+    summary = `Small next-session progression earned on ${outperformedCount} movement${outperformedCount === 1 ? '' : 's'} after verified easy performance.`;
+    coachResponse = 'A small progression was applied only where the logged sets were completed and effort was rated easy. Other movements remain at their current targets.';
+    projectedOutlook = 'Selective progression based on verified workout performance; unverified movements are held steady.';
   } else if (direction === 'easier') {
-    summary = `Next session scaled easier (-sets/-reps & +15s rest) after ${totalCompletedSets}/${totalPlannedSets} completed sets (${durationMinutes}m).`;
-    coachResponse = 'Smart autoregulation: your next session is dialed back slightly so you hit crisp reps without grinding into fatigue.';
-    projectedOutlook = 'Recovery-adjusted curve: rebuilding clean technical momentum before ramping load back up.';
+    summary = `Next session scaled conservatively after ${totalCompletedSets}/${totalPlannedSets} verified planned sets (${durationMinutes}m).`;
+    coachResponse = 'The recorded work suggests that the current target needs a small adjustment. The goal is to restore clean, repeatable performance without grinding.';
+    projectedOutlook = 'Recovery-adjusted trajectory; rebuild consistent performance before progressing load or difficulty.';
+  } else if (verifiedPlannedSets === 0) {
+    summary = 'Insufficient exercise-level performance data — current targets held steady; no automatic progression applied.';
+    coachResponse = 'There is not enough verified set, rep, and effort data to justify increasing or reducing your targets. The current prescription is held steady until performance is recorded.';
+    projectedOutlook = 'Progression decision deferred until reliable workout performance data is available.';
   } else {
-    summary = `All ${totalCompletedSets}/${totalPlannedSets} sets locked in cleanly — next session nudged +1 rep progressive overload.`;
-    coachResponse = 'Consistent execution today. Your next session bumps targets slightly to guarantee steady week-to-week overload.';
-    projectedOutlook = 'Steady progressive overload trajectory maintained across upcoming sessions.';
+    summary = pendingConfirmationCount > 0
+      ? `Verified work recorded: ${totalCompletedSets}/${totalPlannedSets} planned sets. ${pendingConfirmationCount} movement${pendingConfirmationCount === 1 ? ' has' : 's have'} one easy top-of-range exposure and must repeat it on a separate session before progression.`
+      : `Verified work recorded: ${totalCompletedSets}/${totalPlannedSets} planned sets. Targets held steady where progression was not clearly earned.`;
+    coachResponse = unverifiedCount > 0
+      ? 'Some movements did not have complete performance records. Their targets were held steady rather than assuming they were completed.'
+      : pendingConfirmationCount > 0
+        ? 'The first easy, top-of-range exposure is recorded. Repeat the same clean performance in another session before the target increases.'
+        : 'The logged performance does not yet justify another increase. Targets are held steady until repeatable clean performance is demonstrated.';
+    projectedOutlook = 'Steady, evidence-led progression; no unverified performance has been treated as success.';
   }
 
   return {
@@ -5898,6 +7226,10 @@ export function evaluateLiveWorkoutPerformance({
     completionRatio,
     totalPlannedSets,
     totalCompletedSets,
+    verifiedPlannedSets,
+    unverifiedCount,
+    pendingConfirmationCount,
+    performanceRecords,
     adjustedExercises: cleanAdjustedExercises,
     changes,
     summary,
@@ -5935,11 +7267,16 @@ export function applyLivePerformanceAdaptation({
     age: currentProgram?.macrocycle?.athlete_profile?.age || user?.age,
   });
 
+  const priorExercisePerformance = (Array.isArray(currentProgram?.adaptation_history)
+    ? currentProgram.adaptation_history
+    : []).flatMap((entry) => Array.isArray(entry?.exercise_performance) ? entry.exercise_performance : []);
+
   const evaluation = evaluateLiveWorkoutPerformance({
     plannedExercises,
     completedExercises,
     elapsedSeconds,
     scheduleFatigue,
+    priorExercisePerformance,
   });
 
   if (!currentProgram?.microcycles || !Array.isArray(currentProgram.microcycles)) {
@@ -5967,6 +7304,7 @@ export function applyLivePerformanceAdaptation({
     currentSkills: user?.current_skills || '',
     workoutDays,
     sessionMinutes: effectiveSessionMinutes,
+    exercisePerformance: evaluation.performanceRecords,
   });
 
   const targetWeekday = extractWeekdayFromDayName(dayName || '');
@@ -6010,4 +7348,3 @@ export function applyLivePerformanceAdaptation({
     nextSessionPreview,
   };
 }
-
