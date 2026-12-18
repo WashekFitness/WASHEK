@@ -505,7 +505,17 @@ export default function AppSettingsModal({ triggerClassName, iconClassName } = {
   const [deletingAccount, setDeletingAccount] = useState(false);
   const [exportingData, setExportingData] = useState(false);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [deleteReauthRequired, setDeleteReauthRequired] = useState(false);
+  const [deleteConfirmPassword, setDeleteConfirmPassword] = useState('');
+  const [deleteReauthError, setDeleteReauthError] = useState('');
   const [loggingOut, setLoggingOut] = useState(false);
+
+  const closeConfirmDelete = () => {
+    setConfirmDeleteOpen(false);
+    setDeleteReauthRequired(false);
+    setDeleteConfirmPassword('');
+    setDeleteReauthError('');
+  };
 
   // Training program regeneration state
   const [confirmRegenerateOpen, setConfirmRegenerateOpen] = useState(false);
@@ -695,25 +705,53 @@ export default function AppSettingsModal({ triggerClassName, iconClassName } = {
   };
 
 
-  const handleDeleteAccount = async () => {
+  const handleDeleteAccount = async (event) => {
+    if (event?.preventDefault) {
+      event.preventDefault();
+    }
     if (deletingAccount) {
       return;
     }
 
+    if (deleteReauthRequired && !deleteConfirmPassword.trim()) {
+      setDeleteReauthError('Please enter your account password to verify your session.');
+      return;
+    }
+
     setDeletingAccount(true);
+    setDeleteReauthError('');
 
     try {
       if (deleteAccount) {
-        await deleteAccount();
+        await deleteAccount(
+          deleteReauthRequired ? { password: deleteConfirmPassword } : undefined
+        );
       } else {
         await logout();
       }
 
-      setConfirmDeleteOpen(false);
+      closeConfirmDelete();
       closeModal();
 
       window.location.assign('/login');
     } catch (error) {
+      if (
+        error?.reauthRequired ||
+        error?.code === 'auth/reauth-required' ||
+        error?.code === 'auth/invalid-password' ||
+        error?.code === 'auth/reauth-failed'
+      ) {
+        setDeleteReauthRequired(true);
+        if (error?.code === 'auth/invalid-password' || error?.code === 'auth/reauth-failed') {
+          setDeleteReauthError(
+            error?.message || 'Incorrect password. Please check your password and try again.'
+          );
+        } else {
+          setDeleteReauthError('');
+        }
+        return;
+      }
+
       console.error(
         '[SETTINGS] Account deletion failed:',
         error
@@ -1777,7 +1815,7 @@ export default function AppSettingsModal({ triggerClassName, iconClassName } = {
             <div
               className="absolute inset-0 bg-black/70"
               onClick={() => {
-                if (!deletingAccount) setConfirmDeleteOpen(false);
+                if (!deletingAccount) closeConfirmDelete();
               }}
             />
 
@@ -1798,7 +1836,7 @@ export default function AppSettingsModal({ triggerClassName, iconClassName } = {
                 </div>
                 <button
                   type="button"
-                  onClick={() => setConfirmDeleteOpen(false)}
+                  onClick={closeConfirmDelete}
                   disabled={deletingAccount}
                   aria-label="Close dialog"
                   className="w-8 h-8 rounded-xl bg-muted hover:bg-muted/80 flex items-center justify-center shrink-0 transition-colors"
@@ -1820,25 +1858,78 @@ export default function AppSettingsModal({ triggerClassName, iconClassName } = {
                 </p>
               </div>
 
-              <div className="flex flex-col sm:flex-row gap-2 pt-2">
-                <Button
-                  type="button"
-                  variant="outline"
-                  onClick={() => setConfirmDeleteOpen(false)}
-                  disabled={deletingAccount}
-                  className="w-full sm:w-1/2 h-11 rounded-xl text-xs font-semibold order-2 sm:order-1"
-                >
-                  Cancel
-                </Button>
-                <Button
-                  type="button"
-                  onClick={handleDeleteAccount}
-                  disabled={deletingAccount}
-                  className="w-full sm:w-1/2 h-11 rounded-xl text-xs font-semibold bg-destructive text-destructive-foreground hover:bg-destructive/90 order-1 sm:order-2"
-                >
-                  {deletingAccount ? 'Deleting...' : 'Delete & Cancel Subscription'}
-                </Button>
-              </div>
+              <form onSubmit={handleDeleteAccount} className="space-y-3">
+                {deleteReauthRequired && (
+                  <div className="p-3.5 rounded-2xl bg-muted/60 border border-border space-y-2.5">
+                    <div className="space-y-0.5">
+                      <p className="text-xs font-semibold text-foreground flex items-center gap-1.5">
+                        <Lock className="w-3.5 h-3.5 text-primary" />
+                        Confirm your password to continue
+                      </p>
+                      <p className="text-[11px] text-muted-foreground leading-normal">
+                        Your cloud session needs a quick security check before permanently deleting your account.
+                      </p>
+                    </div>
+                    <Input
+                      type="password"
+                      placeholder="Enter your password"
+                      value={deleteConfirmPassword}
+                      onChange={(e) => {
+                        setDeleteConfirmPassword(e.target.value);
+                        if (deleteReauthError) setDeleteReauthError('');
+                      }}
+                      autoComplete="current-password"
+                      autoFocus
+                      disabled={deletingAccount}
+                      className="h-10 text-xs"
+                    />
+                    {deleteReauthError && (
+                      <p className="text-[11px] font-medium text-destructive">
+                        {deleteReauthError}
+                      </p>
+                    )}
+                    <div className="flex items-center justify-between gap-2 pt-0.5">
+                      <span className="text-[11px] text-muted-foreground">
+                        Signed in with Google?
+                      </span>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          closeConfirmDelete();
+                          await handleLogout();
+                        }}
+                        disabled={deletingAccount}
+                        className="text-[11px] font-semibold text-primary hover:underline"
+                      >
+                        Sign out &amp; re-sign in
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <div className="flex flex-col sm:flex-row gap-2 pt-1">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={closeConfirmDelete}
+                    disabled={deletingAccount}
+                    className="w-full sm:w-1/2 h-11 rounded-xl text-xs font-semibold order-2 sm:order-1"
+                  >
+                    Cancel
+                  </Button>
+                  <Button
+                    type="submit"
+                    disabled={deletingAccount}
+                    className="w-full sm:w-1/2 h-11 rounded-xl text-xs font-semibold bg-destructive text-destructive-foreground hover:bg-destructive/90 order-1 sm:order-2"
+                  >
+                    {deletingAccount
+                      ? 'Deleting...'
+                      : deleteReauthRequired
+                        ? 'Verify & Delete Account'
+                        : 'Delete & Cancel Subscription'}
+                  </Button>
+                </div>
+              </form>
             </section>
           </div>,
           document.body

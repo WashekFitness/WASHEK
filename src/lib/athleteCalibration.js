@@ -423,7 +423,7 @@ export function parseAthleteSkillAndStrengthCalibration(options = {}) {
   // Detect goals requested anywhere in goals/description/currentSkills
   const wantsFrontLever = /front[\s-]*lever/.test(goalIntentText);
   const wantsBackLever = /back[\s-]*lever|skin\s*the\s*cat/.test(goalIntentText);
-  const wantsPlanche = /planche/.test(goalIntentText);
+  const wantsPlanche = /planche|maltese/.test(goalIntentText);
   const wantsHandstand = /handstand|\bhspu\b|press\s*to\s*handstand|90[\s-]*degree/.test(goalIntentText);
   const wantsMuscleUp = /muscle[\s-]*up|one[\s-]*arm\s*pull|\boap\b/.test(goalIntentText);
   const wantsHumanFlag = /human[\s-]*flag/.test(goalIntentText);

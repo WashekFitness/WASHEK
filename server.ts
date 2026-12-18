@@ -3288,22 +3288,59 @@ app.post('/api/stripe/confirm-redirect', async (req, res) => {
 // Full permanent account deletion endpoint with automatic Stripe subscription cancellation and Supabase Auth deletion
 app.post('/api/user/delete-account', async (req, res) => {
   try {
-    const { userId, email, refreshToken, serverSessionToken, edgeDeleted, subscriptionId: bodySubId } = req.body || {};
+    const {
+      userId,
+      email,
+      refreshToken,
+      refreshTokens,
+      serverSessionToken,
+      edgeDeleted,
+      subscriptionId: bodySubId,
+      password,
+    } = req.body || {};
     const cleanEmail = email ? String(email).trim().toLowerCase() : '';
     const cleanId = userId ? String(userId).trim() : '';
+    const reauthPassword =
+      typeof password === 'string' && password.length > 0 && password.length <= 512 ? password : '';
 
     const authHeader = req.headers.authorization ? String(req.headers.authorization) : '';
     const rawToken = authHeader.startsWith('Bearer ') ? authHeader.replace(/^Bearer\s+/i, '').trim() : '';
-    const clientRefreshToken =
-      (typeof refreshToken === 'string' && refreshToken.trim()) ||
-      (typeof req.headers['x-washek-refresh-token'] === 'string'
+    const headerRefreshToken =
+      typeof req.headers['x-washek-refresh-token'] === 'string'
         ? req.headers['x-washek-refresh-token'].trim()
-        : '');
+        : '';
+    const bodyRefreshList = Array.isArray(refreshTokens)
+      ? refreshTokens
+          .filter((item: unknown): item is string => typeof item === 'string' && item.trim().length > 0)
+          .map((item: string) => item.trim())
+          .slice(0, 5)
+      : [];
     const clientSrvToken =
       (typeof serverSessionToken === 'string' && serverSessionToken.trim()) ||
       (typeof req.headers['x-washek-server-session'] === 'string'
         ? req.headers['x-washek-server-session'].trim()
         : '');
+
+    let pendingCheckoutRefresh = '';
+    const pendingMatch = getFreshPendingCheckoutEntry(cleanId, cleanEmail);
+    if (
+      pendingMatch?.refreshToken &&
+      (!clientSrvToken || !pendingMatch.serverSessionToken || pendingMatch.serverSessionToken === clientSrvToken)
+    ) {
+      pendingCheckoutRefresh = pendingMatch.refreshToken;
+    }
+
+    const candidateRefreshTokens = Array.from(
+      new Set(
+        [
+          typeof refreshToken === 'string' ? refreshToken.trim() : '',
+          headerRefreshToken,
+          ...bodyRefreshList,
+          pendingCheckoutRefresh,
+        ].filter(Boolean)
+      )
+    ).slice(0, 6);
+    const clientRefreshToken = candidateRefreshTokens[0] || '';
 
     const isJwt =
       Boolean(rawToken) &&
@@ -3327,10 +3364,11 @@ app.post('/api/user/delete-account', async (req, res) => {
     }
 
     let recoveredSession: any = null;
-    if (!verifiedLiveUser) {
+    if (!verifiedLiveUser && candidateRefreshTokens.length > 0) {
       const recovery = await tryRecoverSupabaseSession({
         authToken: rawToken,
         refreshToken: clientRefreshToken,
+        refreshTokens: candidateRefreshTokens,
         serverSessionToken: clientSrvToken,
         cookieHeader: req.headers.cookie,
         targetEmail: cleanEmail,
@@ -3359,13 +3397,13 @@ app.post('/api/user/delete-account', async (req, res) => {
       !verifiedLiveUser && isJwt
         ? await verifyExpiredSupabaseJwt(rawToken, cleanEmail || undefined)
         : null;
-    const verifiedCallerUid =
+    let verifiedCallerUid =
       verifiedLiveUser?.id ||
       recoveredSession?.user?.id ||
       expiredJwtProof?.userId ||
       srvProof?.userId ||
       '';
-    const verifiedCallerEmail = (
+    let verifiedCallerEmail = (
       verifiedLiveUser?.email ||
       recoveredSession?.user?.email ||
       expiredJwtProof?.email ||
@@ -3389,6 +3427,51 @@ app.post('/api/user/delete-account', async (req, res) => {
     }
     if (cleanEmail && verifiedCallerEmail && cleanEmail !== verifiedCallerEmail) {
       return res.status(403).json({ success: false, error: 'Account email does not match signed-in session.' });
+    }
+
+    // If caller is authenticated via server session / expired JWT and supplied their password to re-verify,
+    // authenticate strictly against the verified caller's email to mint a fresh live Supabase JWT.
+    if (!verifiedLiveUser && !liveJwt && reauthPassword && verifiedCallerEmail) {
+      try {
+        const { data: reauthData, error: reauthErr } = await createStatelessSupabase().auth.signInWithPassword({
+          email: verifiedCallerEmail,
+          password: reauthPassword,
+        });
+        if (!reauthErr && reauthData?.session?.access_token && reauthData?.user?.id) {
+          const reauthEmail = String(reauthData.user.email || '').toLowerCase().trim();
+          if (reauthEmail && reauthEmail !== verifiedCallerEmail) {
+            return res.status(403).json({
+              success: false,
+              supabaseDeleted: false,
+              error: 'Verified account email does not match signed-in session.',
+            });
+          }
+          verifiedLiveUser = reauthData.user;
+          liveJwt = reauthData.session.access_token;
+          verifiedCallerUid = reauthData.user.id;
+          verifiedCallerEmail = reauthEmail || verifiedCallerEmail;
+        } else {
+          const errMsg = String(reauthErr?.message || '');
+          const isBadPassword = /invalid login credentials|invalid grant|invalid email/i.test(errMsg);
+          return res.status(isBadPassword ? 401 : 502).json({
+            success: false,
+            supabaseDeleted: false,
+            reauthRequired: true,
+            code: isBadPassword ? 'auth/invalid-password' : 'auth/reauth-failed',
+            error: isBadPassword
+              ? 'Incorrect password. Please double-check your password and try again.'
+              : 'Unable to verify your password right now. Please try again.',
+          });
+        }
+      } catch {
+        return res.status(502).json({
+          success: false,
+          supabaseDeleted: false,
+          reauthRequired: true,
+          code: 'auth/reauth-failed',
+          error: 'Unable to reach authentication service to verify your password. Please try again.',
+        });
+      }
     }
 
     const targetEmail = verifiedCallerEmail || cleanEmail;
@@ -3450,6 +3533,25 @@ app.post('/api/user/delete-account', async (req, res) => {
           // ignore listUsers fallback failure
         }
       }
+    }
+
+    // If Express lacks service-role privileges AND we do not have a live verified Supabase JWT,
+    // require inline password confirmation BEFORE modifying subscriptions, storage, or DB rows.
+    if (!adminClient && !liveJwt && !edgeDeleted && !supabaseUserConfirmedAbsent) {
+      console.warn('[API] delete-account requires fresh Supabase session verification:', {
+        targetUuid,
+        targetEmail,
+        hasAdminClient: false,
+        hasLiveJwt: false,
+      });
+      return res.status(409).json({
+        success: false,
+        supabaseDeleted: false,
+        reauthRequired: true,
+        code: 'auth/reauth-required',
+        error:
+          'Please confirm your password to verify your cloud session and permanently delete your account.',
+      });
     }
 
     // 1. Discover and immediately cancel ALL active Stripe subscriptions for this user BEFORE modifying/deleting any data
@@ -3872,19 +3974,31 @@ app.post('/api/user/delete-account', async (req, res) => {
     }
 
     if (!supabaseAuthDeleted) {
-      console.error('[API] delete-account could not remove user from Supabase Auth:', {
-        targetUuid,
-        targetEmail,
-        hasAdminClient: Boolean(adminClient),
-        hasLiveJwt: Boolean(liveJwt),
-        supabaseDeleteError,
-      });
-      return res.status(adminClient || liveJwt ? 500 : 409).json({
+      const effectiveDeleteError =
+        supabaseDeleteError ||
+        (adminClient || liveJwt
+          ? 'Supabase could not confirm permanent deletion of your account. Please try again.'
+          : 'Please confirm your password to verify your cloud session and permanently delete your account.');
+      const needsReauth = !adminClient && !liveJwt;
+      if (needsReauth) {
+        console.warn('[API] delete-account requires re-authentication:', {
+          targetUuid,
+          targetEmail,
+        });
+      } else {
+        console.error('[API] delete-account could not remove user from Supabase Auth:', {
+          targetUuid,
+          targetEmail,
+          hasAdminClient: Boolean(adminClient),
+          hasLiveJwt: Boolean(liveJwt),
+          supabaseDeleteError: effectiveDeleteError,
+        });
+      }
+      return res.status(needsReauth ? 409 : 500).json({
         success: false,
         supabaseDeleted: false,
-        error:
-          supabaseDeleteError ||
-          'Unable to permanently delete your account from Supabase because your cloud session could not be verified. Please sign out, sign back in with your email and password, and try again.',
+        ...(needsReauth ? { reauthRequired: true, code: 'auth/reauth-required' } : {}),
+        error: effectiveDeleteError,
       });
     }
 
@@ -4449,21 +4563,33 @@ async function verifyExpiredSupabaseJwt(token: string, expectedEmail?: string): 
 async function tryRecoverSupabaseSession(opts: {
   authToken?: string;
   refreshToken?: string;
+  refreshTokens?: string[];
   serverSessionToken?: string;
   cookieHeader?: string;
   targetEmail?: string;
 }): Promise<{ session: any | null; syncNeeded: boolean }> {
   // Recover live Supabase session strictly via a valid Supabase refresh_token
-  if (opts.refreshToken) {
+  const candidates = Array.from(
+    new Set(
+      [
+        ...(Array.isArray(opts.refreshTokens) ? opts.refreshTokens : []),
+        opts.refreshToken || '',
+      ]
+        .map((t) => String(t || '').trim())
+        .filter(Boolean)
+    )
+  ).slice(0, 6);
+
+  for (const candidateRefresh of candidates) {
     try {
       const { data: refreshed, error: refreshErr } = await createStatelessSupabase().auth.refreshSession({
-        refresh_token: opts.refreshToken,
+        refresh_token: candidateRefresh,
       });
       if (!refreshErr && refreshed?.session?.access_token) {
         return { session: refreshed.session, syncNeeded: false };
       }
     } catch {
-      // fall through
+      // try next candidate refresh token
     }
   }
 

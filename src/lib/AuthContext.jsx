@@ -1752,48 +1752,17 @@ export const AuthProvider = ({ children }) => {
     }
   }, []);
 
-  const deleteAccount = useCallback(async () => {
+  const deleteAccount = useCallback(async (options = {}) => {
+    const reauthPassword =
+      typeof options?.password === 'string' && options.password.length > 0 ? options.password : '';
     setIsLoadingAuth(true);
     try {
       let uid = user?.id || '';
       let email = user?.email || '';
-      let accessToken = '';
-      let refreshToken = '';
       let srvToken = '';
       let cachedUser = null;
-
-      try {
-        const nativeSess = readNativeSupabaseStorageSession();
-        accessToken =
-          localStorage.getItem('washek_auth_token') ||
-          nativeSess?.access_token ||
-          '';
-        refreshToken =
-          localStorage.getItem('washek_refresh_token') ||
-          nativeSess?.refresh_token ||
-          '';
-        srvToken = localStorage.getItem('washek_srv_session') || '';
-        const rawUser = localStorage.getItem('washek_user');
-        if (rawUser) cachedUser = JSON.parse(rawUser);
-      } catch {
-        // ignore storage read error
-      }
-
-      try {
-        const { data: sessionData } = await supabase.auth.getSession();
-        if (sessionData?.session?.access_token) {
-          accessToken = sessionData.session.access_token;
-        }
-        if (sessionData?.session?.refresh_token) {
-          refreshToken = sessionData.session.refresh_token;
-        }
-        if (sessionData?.session?.user) {
-          uid = sessionData.session.user.id || uid;
-          email = sessionData.session.user.email || email;
-        }
-      } catch {
-        // ignore
-      }
+      const candidateAccessTokens = [];
+      const candidateRefreshTokens = [];
 
       const isJwtShape = (tok) =>
         Boolean(
@@ -1803,18 +1772,140 @@ export const AuthProvider = ({ children }) => {
             String(tok).split('.').length === 3
         );
 
-      // Refresh expired/missing live JWT if a refresh token exists so Edge Functions can authorize Stripe cancellation
-      if (refreshToken && !isJwtShape(accessToken)) {
+      const decodeJwtExpMs = (tok) => {
+        if (!isJwtShape(tok)) return 0;
         try {
-          const refreshed = await refreshSupabaseSessionLocked(refreshToken);
-          if (refreshed?.access_token) {
-            accessToken = refreshed.access_token;
-            refreshToken = refreshed.refresh_token || refreshToken;
-            uid = refreshed.user?.id || uid;
-            email = refreshed.user?.email || email;
-          }
+          const payloadB64 = String(tok).split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+          const padded = payloadB64.padEnd(payloadB64.length + ((4 - (payloadB64.length % 4)) % 4), '=');
+          const payload = JSON.parse(atob(padded));
+          const exp = Number(payload?.exp || 0);
+          return Number.isFinite(exp) && exp > 0 ? exp * 1000 : 0;
         } catch {
-          // ignore refresh fallback error
+          return 0;
+        }
+      };
+
+      const isJwtExpiredOrExpiring = (tok, bufferMs = 60_000) => {
+        if (!isJwtShape(tok)) return true;
+        const expMs = decodeJwtExpMs(tok);
+        if (!expMs) return true;
+        return expMs <= Date.now() + bufferMs;
+      };
+
+      const addAccessCandidate = (tok) => {
+        const clean = typeof tok === 'string' ? tok.trim() : '';
+        if (clean && isJwtShape(clean) && !candidateAccessTokens.includes(clean)) {
+          candidateAccessTokens.push(clean);
+        }
+      };
+      const addRefreshCandidate = (tok) => {
+        const clean = typeof tok === 'string' ? tok.trim() : '';
+        if (clean && !candidateRefreshTokens.includes(clean)) {
+          candidateRefreshTokens.push(clean);
+        }
+      };
+
+      try {
+        const { data: sessionData } = await supabase.auth.getSession();
+        if (sessionData?.session?.access_token) {
+          addAccessCandidate(sessionData.session.access_token);
+        }
+        if (sessionData?.session?.refresh_token) {
+          addRefreshCandidate(sessionData.session.refresh_token);
+        }
+        if (sessionData?.session?.user) {
+          uid = sessionData.session.user.id || uid;
+          email = sessionData.session.user.email || email;
+        }
+      } catch {
+        // ignore
+      }
+
+      try {
+        const nativeSess = readNativeSupabaseStorageSession();
+        if (nativeSess?.access_token) addAccessCandidate(nativeSess.access_token);
+        if (nativeSess?.refresh_token) addRefreshCandidate(nativeSess.refresh_token);
+        if (nativeSess?.user) {
+          uid = uid || nativeSess.user.id || '';
+          email = email || nativeSess.user.email || '';
+        }
+        addAccessCandidate(localStorage.getItem('washek_auth_token') || '');
+        addRefreshCandidate(localStorage.getItem('washek_refresh_token') || '');
+        srvToken = localStorage.getItem('washek_srv_session') || '';
+        const rawUser = localStorage.getItem('washek_user');
+        if (rawUser) {
+          cachedUser = JSON.parse(rawUser);
+          uid = uid || cachedUser?.id || '';
+          email = email || cachedUser?.email || '';
+        }
+      } catch {
+        // ignore storage read error
+      }
+
+      // Prefer whichever candidate JWT has the latest expiration timestamp
+      let accessToken =
+        candidateAccessTokens.sort((a, b) => decodeJwtExpMs(b) - decodeJwtExpMs(a))[0] || '';
+      let refreshToken = candidateRefreshTokens[0] || '';
+
+      // Proactively refresh missing OR expired/expiring JWTs before invoking Edge Functions or backend delete
+      if (isJwtExpiredOrExpiring(accessToken, 60_000)) {
+        if (candidateRefreshTokens.length > 0) {
+          for (const candidateRefresh of candidateRefreshTokens) {
+            try {
+              const refreshed = await refreshSupabaseSessionLocked(candidateRefresh);
+              if (refreshed?.access_token && !isJwtExpiredOrExpiring(refreshed.access_token, 15_000)) {
+                accessToken = refreshed.access_token;
+                refreshToken = refreshed.refresh_token || candidateRefresh;
+                addRefreshCandidate(refreshToken);
+                uid = refreshed.user?.id || uid;
+                email = refreshed.user?.email || email;
+                break;
+              }
+            } catch {
+              // try next refresh token candidate
+            }
+          }
+        }
+
+        // If still expired/missing, ask server bridge to recover a live Supabase session
+        if (isJwtExpiredOrExpiring(accessToken, 15_000) && (srvToken || refreshToken || isJwtShape(accessToken))) {
+          try {
+            const bridgeRes = await fetch('/api/auth/refresh-supabase-session', {
+              method: 'POST',
+              credentials: 'include',
+              headers: {
+                'Content-Type': 'application/json',
+                ...(isJwtShape(accessToken) ? { Authorization: `Bearer ${accessToken}` } : {}),
+                ...(srvToken ? { 'x-washek-server-session': srvToken } : {}),
+              },
+              body: JSON.stringify({
+                email: email || undefined,
+                userId: uid || undefined,
+                refreshToken: refreshToken || undefined,
+              }),
+            });
+            const bridgeData = await bridgeRes.json().catch(() => null);
+            if (bridgeData?.serverSessionToken) {
+              srvToken = bridgeData.serverSessionToken;
+              try {
+                localStorage.setItem('washek_srv_session', srvToken);
+              } catch {
+                // ignore
+              }
+            }
+            if (bridgeRes.ok && bridgeData?.session?.access_token && !isJwtExpiredOrExpiring(bridgeData.session.access_token, 15_000)) {
+              accessToken = bridgeData.session.access_token;
+              if (bridgeData.session.refresh_token) {
+                refreshToken = bridgeData.session.refresh_token;
+                addRefreshCandidate(refreshToken);
+              }
+              uid = bridgeData.session.user?.id || bridgeData.user?.id || uid;
+              email = bridgeData.session.user?.email || bridgeData.user?.email || email;
+              syncClientSessionSafely(bridgeData.session).catch(() => null);
+            }
+          } catch {
+            // non-fatal bridge recovery attempt
+          }
         }
       }
 
@@ -1846,10 +1937,10 @@ export const AuthProvider = ({ children }) => {
         (localPlan !== 'free' && isActiveSubscriptionStatus(localStatus)) ||
         Boolean(localSubId);
 
-      // 1. Pre-cancel any Stripe subscription via Supabase Edge Function first while JWT & profile are intact
+      // 1. Pre-cancel any Stripe subscription via Supabase Edge Function first when we have a live JWT
       let edgeCancelSucceeded = false;
       let edgeCancelError = '';
-      if (isJwtShape(accessToken)) {
+      if (!isJwtExpiredOrExpiring(accessToken, 10_000)) {
         const tryEdgeCancel = async (tok) =>
           supabase.functions.invoke('cancel-subscription', {
             body: {
@@ -1864,15 +1955,17 @@ export const AuthProvider = ({ children }) => {
 
         try {
           let { data: cancelData, error: cancelErr } = await tryEdgeCancel(accessToken);
-          if (
-            refreshToken &&
-            ((cancelErr && /401|unauthorized|jwt|token/i.test(String(cancelErr.message || ''))) ||
-              (cancelData?.success === false && /401|unauthorized|jwt|token/i.test(String(cancelData?.error || ''))))
-          ) {
+          const cancelHttpStatus = cancelErr?.context?.status;
+          const looksLikeAuthReject =
+            cancelHttpStatus === 401 ||
+            /401|unauthorized|jwt|token|non-2xx/i.test(String(cancelErr?.message || '')) ||
+            (cancelData?.success === false && /401|unauthorized|jwt|token/i.test(String(cancelData?.error || '')));
+          if (refreshToken && looksLikeAuthReject) {
             const refreshed = await refreshSupabaseSessionLocked(refreshToken).catch(() => null);
             if (refreshed?.access_token) {
               accessToken = refreshed.access_token;
               refreshToken = refreshed.refresh_token || refreshToken;
+              addRefreshCandidate(refreshToken);
               ({ data: cancelData, error: cancelErr } = await tryEdgeCancel(accessToken));
             }
           }
@@ -1906,8 +1999,10 @@ export const AuthProvider = ({ children }) => {
             userId: uid,
             email,
             refreshToken,
+            refreshTokens: candidateRefreshTokens,
             serverSessionToken: srvToken,
             subscriptionId: localSubId || undefined,
+            ...(reauthPassword ? { password: reauthPassword } : {}),
           }),
         });
         serverData = await res.json().catch(() => null);
@@ -1924,10 +2019,28 @@ export const AuthProvider = ({ children }) => {
         );
       }
 
+      // If the server explicitly requested password re-verification (or rejected an incorrect password),
+      // surface that structured prompt cleanly so the user can confirm inline without signing out.
+      if (
+        !serverOk &&
+        (serverData?.reauthRequired === true ||
+          serverData?.code === 'auth/reauth-required' ||
+          serverData?.code === 'auth/invalid-password' ||
+          serverData?.code === 'auth/reauth-failed')
+      ) {
+        const reauthErr = new Error(
+          serverData?.error ||
+            'Please confirm your password to verify your cloud session and permanently delete your account.'
+        );
+        reauthErr.code = serverData?.code || 'auth/reauth-required';
+        reauthErr.reauthRequired = true;
+        throw reauthErr;
+      }
+
       let edgeSucceeded = false;
       let edgeErrorMsg = '';
 
-      if (!serverOk && isJwtShape(accessToken)) {
+      if (!serverOk && !isJwtExpiredOrExpiring(accessToken, 10_000)) {
         // Before calling the fallback delete-account Edge Function, ensure any active paid subscription is canceled
         if (!edgeCancelSucceeded && hasLikelyPaidSub) {
           try {
@@ -1993,11 +2106,14 @@ export const AuthProvider = ({ children }) => {
       }
 
       if (!serverOk && !edgeSucceeded) {
-        throw new Error(
+        const failErr = new Error(
           serverData?.error ||
             edgeErrorMsg ||
-            'Unable to delete your account from Supabase. Please sign out, sign back in, and try again.'
+            'Unable to delete your account from Supabase. Please confirm your password or sign back in and try again.'
         );
+        if (serverData?.code) failErr.code = serverData.code;
+        if (serverData?.reauthRequired) failErr.reauthRequired = true;
+        throw failErr;
       }
 
       // Mark explicit sign-out and clear all client state + IndexedDB AFTER Supabase deletion succeeds

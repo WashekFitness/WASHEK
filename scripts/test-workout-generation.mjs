@@ -406,6 +406,34 @@ test('shoulder, elbow, hip, and ankle injury flags reject conflicting advanced s
   }
 });
 
+test('multi-sentence natural-language hybrid goals map planche/maltese and muscle focus without false quality-gate blocks', () => {
+  const goalDescription =
+    'I want to increase my full planche hold and presses. I also want to learn the maltese and improve the skills I have currently at the same time. I would mainly focus on legs, side delts, and back. So all the weaknesses of calisthenics will be fixed with weightlifting. The goal is to learn those skills.';
+  const { weeks } = generate({
+    trainingType: 'hybrid',
+    level: 'advanced',
+    sessionMinutes: 60,
+    workoutDays: 4,
+    equipment: 'full gym, rings, parallettes, pull-up bar, dip bars',
+    fitnessGoals: ['learn_skills', 'gain_muscle'],
+    weightGoals: ['muscle_growth', 'aesthetics'],
+    goalDescription,
+    currentSkills: 'full planche hold 5 seconds, handstand',
+  });
+  assert.equal(weeks.length, 12);
+  assert.ok(weeks[0].goal_coverage.specific_skills.some((skill) => skill.goal === 'planche'));
+  assert.throws(() => buildScientificBaselineWeekOne({
+    trainingType: 'hybrid',
+    level: 'advanced',
+    sessionMinutes: 60,
+    workoutDays: 4,
+    equipment: 'full gym, rings, parallettes',
+    fitnessGoals: ['learn_skills'],
+    goalDescription,
+    requirements: 'I have wrist pain/injury',
+  }), 'wrist injury conflict must still block planche/maltese written goals');
+});
+
 console.log('\nRESULT');
 console.log(JSON.stringify({ ...summary, total: summary.passed + summary.failed, matrix_profiles: matrixCount, short_skill_profiles: shortSkillCount, canonical_goal_enums: canonicalGoalCount, specific_skill_profiles: specificSkillCount }, null, 2));
 if (summary.failed > 0) process.exitCode = 1;
