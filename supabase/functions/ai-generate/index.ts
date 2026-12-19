@@ -470,9 +470,10 @@ async function callGeminiDirect(params: {
 
   // Default Gemini safetySettings are left untouched (active at default protective thresholds).
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 45000);
+  const timer = setTimeout(() => controller.abort(), 55000);
 
   let response: Response;
+  let activeModel = model;
   try {
     response = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`,
@@ -495,46 +496,106 @@ async function callGeminiDirect(params: {
   let raw = await response.json().catch(() => null);
   if (!response.ok && model !== 'gemini-3.5-flash-lite') {
     // Fallback to gemini-3.5-flash-lite cleanly without dropping safety protections
-    const fbRes = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${encodeURIComponent(apiKey)}`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'User-Agent': 'aistudio-build',
-        },
-        body: JSON.stringify(payload),
-      }
-    );
+    activeModel = 'gemini-3.5-flash-lite';
+    const fbController = new AbortController();
+    const fbTimer = setTimeout(() => fbController.abort(), 45000);
+    let fbRes: Response;
+    try {
+      fbRes = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${encodeURIComponent(apiKey)}`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'User-Agent': 'aistudio-build',
+          },
+          body: JSON.stringify(payload),
+          signal: fbController.signal,
+        }
+      );
+    } finally {
+      clearTimeout(fbTimer);
+    }
     raw = await fbRes.json().catch(() => null);
     if (!fbRes.ok) {
       throw new Error(raw?.error?.message || `Gemini request failed (${fbRes.status}).`);
     }
-    const fbParts = raw?.candidates?.[0]?.content?.parts || [];
-    const fbText = Array.isArray(fbParts)
-      ? fbParts
-          .filter((p: any) => !p?.thought && typeof p?.text === 'string')
-          .map((p: any) => p.text)
-          .join('')
-          .trim()
-      : '';
-    return { outputText: fbText, model: 'gemini-3.5-flash-lite', usage: raw?.usageMetadata || null };
-  }
-
-  if (!response.ok) {
+  } else if (!response.ok) {
     throw new Error(raw?.error?.message || `Gemini request failed (${response.status}).`);
   }
 
-  const candidateParts = raw?.candidates?.[0]?.content?.parts || [];
-  const outputText = Array.isArray(candidateParts)
-    ? candidateParts
-        .filter((p: any) => !p?.thought && typeof p?.text === 'string')
-        .map((p: any) => p.text)
-        .join('')
-        .trim()
-    : '';
+  const extractPartsText = (resObj: any) => {
+    const candidateParts = resObj?.candidates?.[0]?.content?.parts || [];
+    return Array.isArray(candidateParts)
+      ? candidateParts
+          .filter((p: any) => !p?.thought && typeof p?.text === 'string')
+          .map((p: any) => p.text)
+          .join('')
+      : '';
+  };
 
-  return { outputText, model, usage: raw?.usageMetadata || null };
+  let outputText = extractPartsText(raw).trim();
+  let finishReason = String(raw?.candidates?.[0]?.finishReason || '').toUpperCase();
+
+  if (type === 'kael' && outputText && finishReason === 'MAX_TOKENS') {
+    const contController = new AbortController();
+    const contTimer = setTimeout(() => contController.abort(), 35000);
+    try {
+      const contPayload: Record<string, unknown> = {
+        contents: [
+          { role: 'user', parts },
+          { role: 'model', parts: [{ text: outputText }] },
+          {
+            role: 'user',
+            parts: [
+              {
+                text:
+                  'Continue your previous message seamlessly from the exact point where it stopped. ' +
+                  'Do not repeat any text already written, do not add any intro or apology, and finish your complete thought cleanly.',
+              },
+            ],
+          },
+        ],
+        generationConfig,
+        ...(systemInstruction
+          ? { systemInstruction: { parts: [{ text: systemInstruction }] } }
+          : {}),
+      };
+      const contRes = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${activeModel}:generateContent?key=${encodeURIComponent(apiKey)}`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'User-Agent': 'aistudio-build',
+          },
+          body: JSON.stringify(contPayload),
+          signal: contController.signal,
+        }
+      );
+      if (contRes.ok) {
+        const contRaw = await contRes.json().catch(() => null);
+        const contText = extractPartsText(contRaw);
+        if (contText.trim()) {
+          const needsSpace = /[,;:]$/.test(outputText) && /^[A-Za-z0-9]/.test(contText);
+          outputText = `${outputText}${needsSpace ? ' ' : ''}${contText}`.trim();
+          finishReason = String(contRaw?.candidates?.[0]?.finishReason || '').toUpperCase();
+        }
+      }
+    } catch {
+      // Keep partial text cleanly if continuation times out
+    } finally {
+      clearTimeout(contTimer);
+    }
+  }
+
+  return {
+    outputText,
+    model: activeModel,
+    usage: raw?.usageMetadata || null,
+    finishReason: finishReason || null,
+    incomplete: finishReason === 'MAX_TOKENS',
+  };
 }
 
 Deno.serve(async (req) => {
@@ -694,6 +755,9 @@ Deno.serve(async (req) => {
         model: result.model,
         usage: result.usage,
         quota: kaelQuota,
+        ...(type === 'kael'
+          ? { finishReason: result.finishReason || null, incomplete: Boolean(result.incomplete) }
+          : {}),
       },
       200
     );

@@ -1309,9 +1309,10 @@ export const kaelStore = {
     );
   },
 
-  async finalizeAssistantMessage(chatId, assistantId, responseText, userPromptText) {
+  async finalizeAssistantMessage(chatId, assistantId, responseText, userPromptText, options = {}) {
     activeInFlightAssistantIds.delete(assistantId);
     const finalizedAt = new Date().toISOString();
+    const isIncomplete = Boolean(options?.incomplete);
     let finalAssistantRecord = null;
     const deletedIds = readDeletedChatIds(state.userKey);
     const isChatDeleted = deletedIds.has(chatId);
@@ -1346,6 +1347,8 @@ export const kaelStore = {
               content: responseText,
               isStreaming: false,
               isError: false,
+              incomplete: isIncomplete,
+              retryPrompt: isIncomplete ? userPromptText : (m.retryPrompt || null),
               created_at: m.created_at || finalizedAt,
               created_date: m.created_date || finalizedAt,
               _localOnly: false,
@@ -1579,16 +1582,21 @@ export const kaelStore = {
           throw aiErr;
         }
 
-        const responseText =
-          streamedSoFar ||
-          (typeof result === 'string'
+        const resultText =
+          typeof result === 'string'
             ? result
             : result?.result ||
               result?.content ||
               result?.response ||
               result?.text ||
               result?.message ||
-              '');
+              '';
+
+        const responseText =
+          resultText && resultText.length >= streamedSoFar.length
+            ? resultText
+            : (streamedSoFar || resultText);
+        const isIncomplete = Boolean(result?.incomplete);
 
         if (!responseText) {
           throw new Error('Kael returned an empty response.');
@@ -1663,7 +1671,8 @@ export const kaelStore = {
           currentChatId,
           temporaryId,
           responseText,
-          trimmed
+          trimmed,
+          { incomplete: isIncomplete }
         );
 
         const isStillOnKaelRoute =

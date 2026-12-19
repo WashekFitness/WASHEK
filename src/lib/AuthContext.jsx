@@ -1753,8 +1753,15 @@ export const AuthProvider = ({ children }) => {
   }, []);
 
   const deleteAccount = useCallback(async (options = {}) => {
-    const reauthPassword =
+    const confirmPassword =
       typeof options?.password === 'string' && options.password.length > 0 ? options.password : '';
+    if (!confirmPassword) {
+      const missingPwErr = new Error('Please enter your current password to permanently delete your account.');
+      missingPwErr.code = 'auth/password-required';
+      missingPwErr.reauthRequired = true;
+      throw missingPwErr;
+    }
+
     setIsLoadingAuth(true);
     try {
       let uid = user?.id || '';
@@ -1783,13 +1790,6 @@ export const AuthProvider = ({ children }) => {
         } catch {
           return 0;
         }
-      };
-
-      const isJwtExpiredOrExpiring = (tok, bufferMs = 60_000) => {
-        if (!isJwtShape(tok)) return true;
-        const expMs = decodeJwtExpMs(tok);
-        if (!expMs) return true;
-        return expMs <= Date.now() + bufferMs;
       };
 
       const addAccessCandidate = (tok) => {
@@ -1843,142 +1843,14 @@ export const AuthProvider = ({ children }) => {
       }
 
       // Prefer whichever candidate JWT has the latest expiration timestamp
-      let accessToken =
+      const accessToken =
         candidateAccessTokens.sort((a, b) => decodeJwtExpMs(b) - decodeJwtExpMs(a))[0] || '';
-      let refreshToken = candidateRefreshTokens[0] || '';
-
-      // Proactively refresh missing OR expired/expiring JWTs before invoking Edge Functions or backend delete
-      if (isJwtExpiredOrExpiring(accessToken, 60_000)) {
-        if (candidateRefreshTokens.length > 0) {
-          for (const candidateRefresh of candidateRefreshTokens) {
-            try {
-              const refreshed = await refreshSupabaseSessionLocked(candidateRefresh);
-              if (refreshed?.access_token && !isJwtExpiredOrExpiring(refreshed.access_token, 15_000)) {
-                accessToken = refreshed.access_token;
-                refreshToken = refreshed.refresh_token || candidateRefresh;
-                addRefreshCandidate(refreshToken);
-                uid = refreshed.user?.id || uid;
-                email = refreshed.user?.email || email;
-                break;
-              }
-            } catch {
-              // try next refresh token candidate
-            }
-          }
-        }
-
-        // If still expired/missing, ask server bridge to recover a live Supabase session
-        if (isJwtExpiredOrExpiring(accessToken, 15_000) && (srvToken || refreshToken || isJwtShape(accessToken))) {
-          try {
-            const bridgeRes = await fetch('/api/auth/refresh-supabase-session', {
-              method: 'POST',
-              credentials: 'include',
-              headers: {
-                'Content-Type': 'application/json',
-                ...(isJwtShape(accessToken) ? { Authorization: `Bearer ${accessToken}` } : {}),
-                ...(srvToken ? { 'x-washek-server-session': srvToken } : {}),
-              },
-              body: JSON.stringify({
-                email: email || undefined,
-                userId: uid || undefined,
-                refreshToken: refreshToken || undefined,
-              }),
-            });
-            const bridgeData = await bridgeRes.json().catch(() => null);
-            if (bridgeData?.serverSessionToken) {
-              srvToken = bridgeData.serverSessionToken;
-              try {
-                localStorage.setItem('washek_srv_session', srvToken);
-              } catch {
-                // ignore
-              }
-            }
-            if (bridgeRes.ok && bridgeData?.session?.access_token && !isJwtExpiredOrExpiring(bridgeData.session.access_token, 15_000)) {
-              accessToken = bridgeData.session.access_token;
-              if (bridgeData.session.refresh_token) {
-                refreshToken = bridgeData.session.refresh_token;
-                addRefreshCandidate(refreshToken);
-              }
-              uid = bridgeData.session.user?.id || bridgeData.user?.id || uid;
-              email = bridgeData.session.user?.email || bridgeData.user?.email || email;
-              syncClientSessionSafely(bridgeData.session).catch(() => null);
-            }
-          } catch {
-            // non-fatal bridge recovery attempt
-          }
-        }
-      }
-
-      if (!uid || !email) {
-        try {
-          const { data } = await supabase.auth.getUser();
-          if (data?.user) {
-            uid = data.user.id || uid;
-            email = data.user.email || email;
-          }
-        } catch {
-          // ignore
-        }
-      }
+      const refreshToken = candidateRefreshTokens[0] || '';
 
       const localSubId =
         user?.stripe_subscription_id ||
         cachedUser?.stripe_subscription_id ||
         '';
-      const localPlan = normalizePlan(
-        user?.subscription_plan || cachedUser?.subscription_plan || 'free'
-      );
-      const localStatus = String(
-        user?.subscription_status || cachedUser?.subscription_status || ''
-      )
-        .toLowerCase()
-        .trim();
-      const hasLikelyPaidSub =
-        (localPlan !== 'free' && isActiveSubscriptionStatus(localStatus)) ||
-        Boolean(localSubId);
-
-      // 1. Pre-cancel any Stripe subscription via Supabase Edge Function first when we have a live JWT
-      let edgeCancelSucceeded = false;
-      let edgeCancelError = '';
-      if (!isJwtExpiredOrExpiring(accessToken, 10_000)) {
-        const tryEdgeCancel = async (tok) =>
-          supabase.functions.invoke('cancel-subscription', {
-            body: {
-              userId: uid || undefined,
-              email: email || undefined,
-              subscriptionId: localSubId || undefined,
-            },
-            headers: {
-              Authorization: `Bearer ${tok}`,
-            },
-          });
-
-        try {
-          let { data: cancelData, error: cancelErr } = await tryEdgeCancel(accessToken);
-          const cancelHttpStatus = cancelErr?.context?.status;
-          const looksLikeAuthReject =
-            cancelHttpStatus === 401 ||
-            /401|unauthorized|jwt|token|non-2xx/i.test(String(cancelErr?.message || '')) ||
-            (cancelData?.success === false && /401|unauthorized|jwt|token/i.test(String(cancelData?.error || '')));
-          if (refreshToken && looksLikeAuthReject) {
-            const refreshed = await refreshSupabaseSessionLocked(refreshToken).catch(() => null);
-            if (refreshed?.access_token) {
-              accessToken = refreshed.access_token;
-              refreshToken = refreshed.refresh_token || refreshToken;
-              addRefreshCandidate(refreshToken);
-              ({ data: cancelData, error: cancelErr } = await tryEdgeCancel(accessToken));
-            }
-          }
-
-          if (!cancelErr && cancelData?.success !== false) {
-            edgeCancelSucceeded = true;
-          } else {
-            edgeCancelError = cancelData?.error || cancelErr?.message || '';
-          }
-        } catch (preCancelErr) {
-          edgeCancelError = preCancelErr?.message || '';
-        }
-      }
 
       const buildHeaders = (tok) => ({
         'Content-Type': 'application/json',
@@ -1987,129 +1859,29 @@ export const AuthProvider = ({ children }) => {
         ...(refreshToken ? { 'x-washek-refresh-token': refreshToken } : {}),
       });
 
-      let serverOk = false;
-      let serverData = null;
+      // Server strictly verifies the password FIRST before canceling Stripe subscriptions,
+      // wiping private storage, deleting database rows, or removing the Supabase Auth user.
+      const res = await fetch('/api/user/delete-account', {
+        method: 'POST',
+        credentials: 'include',
+        headers: buildHeaders(accessToken),
+        body: JSON.stringify({
+          userId: uid,
+          email,
+          refreshToken,
+          refreshTokens: candidateRefreshTokens,
+          serverSessionToken: srvToken,
+          subscriptionId: localSubId || undefined,
+          password: confirmPassword,
+        }),
+      });
+      const serverData = await res.json().catch(() => null);
+      const serverOk = res.ok && serverData?.success === true && serverData?.supabaseDeleted !== false;
 
-      try {
-        const res = await fetch('/api/user/delete-account', {
-          method: 'POST',
-          credentials: 'include',
-          headers: buildHeaders(accessToken),
-          body: JSON.stringify({
-            userId: uid,
-            email,
-            refreshToken,
-            refreshTokens: candidateRefreshTokens,
-            serverSessionToken: srvToken,
-            subscriptionId: localSubId || undefined,
-            ...(reauthPassword ? { password: reauthPassword } : {}),
-          }),
-        });
-        serverData = await res.json().catch(() => null);
-        serverOk = res.ok && serverData?.success === true && serverData?.supabaseDeleted !== false;
-      } catch (srvErr) {
-        console.debug('[AUTH] Server delete account note:', srvErr);
-      }
-
-      // Never fall back to deleting the Auth user if the backend explicitly blocked deletion because Stripe cancel failed
-      if (!serverOk && serverData?.subscriptionCanceled === false) {
-        throw new Error(
-          serverData?.error ||
-            'Unable to cancel your active Stripe subscription before deleting your account. Please cancel your subscription first under Profile -> Manage Plan.'
-        );
-      }
-
-      // If the server explicitly requested password re-verification (or rejected an incorrect password),
-      // surface that structured prompt cleanly so the user can confirm inline without signing out.
-      if (
-        !serverOk &&
-        (serverData?.reauthRequired === true ||
-          serverData?.code === 'auth/reauth-required' ||
-          serverData?.code === 'auth/invalid-password' ||
-          serverData?.code === 'auth/reauth-failed')
-      ) {
-        const reauthErr = new Error(
-          serverData?.error ||
-            'Please confirm your password to verify your cloud session and permanently delete your account.'
-        );
-        reauthErr.code = serverData?.code || 'auth/reauth-required';
-        reauthErr.reauthRequired = true;
-        throw reauthErr;
-      }
-
-      let edgeSucceeded = false;
-      let edgeErrorMsg = '';
-
-      if (!serverOk && !isJwtExpiredOrExpiring(accessToken, 10_000)) {
-        // Before calling the fallback delete-account Edge Function, ensure any active paid subscription is canceled
-        if (!edgeCancelSucceeded && hasLikelyPaidSub) {
-          try {
-            const cancelProxyRes = await fetch('/api/cancel-subscription', {
-              method: 'POST',
-              credentials: 'include',
-              headers: buildHeaders(accessToken),
-              body: JSON.stringify({
-                userId: uid || undefined,
-                email: email || undefined,
-                subscriptionId: localSubId || undefined,
-                refreshToken: refreshToken || undefined,
-              }),
-            });
-            const cancelProxyData = await cancelProxyRes.json().catch(() => null);
-            if (cancelProxyRes.ok && cancelProxyData?.success) {
-              edgeCancelSucceeded = true;
-            }
-          } catch {
-            // handled by check below
-          }
-
-          if (!edgeCancelSucceeded) {
-            throw new Error(
-              edgeCancelError ||
-                'Unable to cancel your active Stripe subscription before deleting your account. Please cancel your subscription under Profile -> Manage Plan and try again.'
-            );
-          }
-        }
-
-        // Purge all user Supabase Storage uploads (progress photos, avatars, form lab media) BEFORE invoking
-        // the Edge delete-account function so the JWT & RLS still grant access to delete Storage objects.
-        await supabaseApi.storage.purgeUserFiles?.([uid, email]).catch(() => {});
-
-        try {
-          const { data: edgeData, error: edgeErr } = await supabase.functions.invoke('delete-account', {
-            headers: {
-              Authorization: `Bearer ${accessToken}`,
-            },
-          });
-          if (!edgeErr && edgeData?.success !== false) {
-            edgeSucceeded = true;
-            // Finalize server vault/cookie/table cleanup now that Supabase Edge deletion succeeded
-            await fetch('/api/user/delete-account', {
-              method: 'POST',
-              credentials: 'include',
-              headers: buildHeaders(accessToken),
-              body: JSON.stringify({
-                userId: uid,
-                email,
-                refreshToken,
-                serverSessionToken: srvToken,
-                subscriptionId: localSubId || undefined,
-                edgeDeleted: true,
-              }),
-            }).catch(() => {});
-          } else {
-            edgeErrorMsg = edgeData?.error || edgeErr?.message || '';
-          }
-        } catch (edgeErr) {
-          edgeErrorMsg = edgeErr?.message || '';
-        }
-      }
-
-      if (!serverOk && !edgeSucceeded) {
+      if (!serverOk) {
         const failErr = new Error(
           serverData?.error ||
-            edgeErrorMsg ||
-            'Unable to delete your account from Supabase. Please confirm your password or sign back in and try again.'
+            'Unable to delete your account right now. Please check your password and try again.'
         );
         if (serverData?.code) failErr.code = serverData.code;
         if (serverData?.reauthRequired) failErr.reauthRequired = true;

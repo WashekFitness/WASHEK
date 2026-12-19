@@ -21,6 +21,8 @@ import {
   HeartPulse,
   Compass,
   Download,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 
 import { useQuery } from '@tanstack/react-query';
@@ -505,16 +507,23 @@ export default function AppSettingsModal({ triggerClassName, iconClassName } = {
   const [deletingAccount, setDeletingAccount] = useState(false);
   const [exportingData, setExportingData] = useState(false);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
-  const [deleteReauthRequired, setDeleteReauthRequired] = useState(false);
   const [deleteConfirmPassword, setDeleteConfirmPassword] = useState('');
-  const [deleteReauthError, setDeleteReauthError] = useState('');
+  const [showDeletePassword, setShowDeletePassword] = useState(false);
+  const [deletePasswordError, setDeletePasswordError] = useState('');
   const [loggingOut, setLoggingOut] = useState(false);
+
+  const openConfirmDelete = () => {
+    setDeleteConfirmPassword('');
+    setShowDeletePassword(false);
+    setDeletePasswordError('');
+    setConfirmDeleteOpen(true);
+  };
 
   const closeConfirmDelete = () => {
     setConfirmDeleteOpen(false);
-    setDeleteReauthRequired(false);
     setDeleteConfirmPassword('');
-    setDeleteReauthError('');
+    setShowDeletePassword(false);
+    setDeletePasswordError('');
   };
 
   // Training program regeneration state
@@ -713,42 +722,38 @@ export default function AppSettingsModal({ triggerClassName, iconClassName } = {
       return;
     }
 
-    if (deleteReauthRequired && !deleteConfirmPassword.trim()) {
-      setDeleteReauthError('Please enter your account password to verify your session.');
+    if (!deleteConfirmPassword) {
+      setDeletePasswordError('Please enter your current password to delete your account.');
       return;
     }
 
     setDeletingAccount(true);
-    setDeleteReauthError('');
+    setDeletePasswordError('');
 
     try {
-      if (deleteAccount) {
-        await deleteAccount(
-          deleteReauthRequired ? { password: deleteConfirmPassword } : undefined
-        );
-      } else {
-        await logout();
+      if (!deleteAccount) {
+        throw new Error('Account deletion is unavailable right now. Please try again.');
       }
+
+      await deleteAccount({ password: deleteConfirmPassword });
 
       closeConfirmDelete();
       closeModal();
 
       window.location.assign('/login');
     } catch (error) {
+      const code = error?.code || '';
       if (
         error?.reauthRequired ||
-        error?.code === 'auth/reauth-required' ||
-        error?.code === 'auth/invalid-password' ||
-        error?.code === 'auth/reauth-failed'
+        code === 'auth/password-required' ||
+        code === 'auth/invalid-password' ||
+        code === 'auth/reauth-required' ||
+        code === 'auth/reauth-failed' ||
+        code === 'auth/rate-limited'
       ) {
-        setDeleteReauthRequired(true);
-        if (error?.code === 'auth/invalid-password' || error?.code === 'auth/reauth-failed') {
-          setDeleteReauthError(
-            error?.message || 'Incorrect password. Please check your password and try again.'
-          );
-        } else {
-          setDeleteReauthError('');
-        }
+        setDeletePasswordError(
+          error?.message || 'Incorrect password. Your account was not deleted. Please try again.'
+        );
         return;
       }
 
@@ -757,6 +762,9 @@ export default function AppSettingsModal({ triggerClassName, iconClassName } = {
         error
       );
 
+      setDeletePasswordError(
+        error?.message || 'Failed to delete your account. Please try again.'
+      );
       toast.error(
         error?.message ||
           'Failed to delete your account. Please try again.'
@@ -1531,7 +1539,7 @@ export default function AppSettingsModal({ triggerClassName, iconClassName } = {
 
                     <button
                       type="button"
-                      onClick={() => setConfirmDeleteOpen(true)}
+                      onClick={openConfirmDelete}
                       disabled={deletingAccount}
                       className="
                         w-full
@@ -1859,53 +1867,61 @@ export default function AppSettingsModal({ triggerClassName, iconClassName } = {
               </div>
 
               <form onSubmit={handleDeleteAccount} className="space-y-3">
-                {deleteReauthRequired && (
-                  <div className="p-3.5 rounded-2xl bg-muted/60 border border-border space-y-2.5">
-                    <div className="space-y-0.5">
-                      <p className="text-xs font-semibold text-foreground flex items-center gap-1.5">
-                        <Lock className="w-3.5 h-3.5 text-primary" />
-                        Confirm your password to continue
-                      </p>
-                      <p className="text-[11px] text-muted-foreground leading-normal">
-                        Your cloud session needs a quick security check before permanently deleting your account.
-                      </p>
-                    </div>
+                <div className="p-3.5 rounded-2xl bg-muted/60 border border-border space-y-2.5">
+                  <div className="space-y-0.5">
+                    <label
+                      htmlFor="delete-account-password"
+                      className="text-xs font-semibold text-foreground flex items-center gap-1.5"
+                    >
+                      <Lock className="w-3.5 h-3.5 text-primary" />
+                      Confirm your password to delete
+                    </label>
+                    <p className="text-[11px] text-muted-foreground leading-normal">
+                      {user?.email
+                        ? `Enter the password for ${user.email} to confirm this permanent action.`
+                        : 'Enter your current account password to confirm this permanent action.'}
+                    </p>
+                  </div>
+                  <div className="relative">
                     <Input
-                      type="password"
+                      id="delete-account-password"
+                      type={showDeletePassword ? 'text' : 'password'}
                       placeholder="Enter your password"
                       value={deleteConfirmPassword}
                       onChange={(e) => {
                         setDeleteConfirmPassword(e.target.value);
-                        if (deleteReauthError) setDeleteReauthError('');
+                        if (deletePasswordError) setDeletePasswordError('');
                       }}
                       autoComplete="current-password"
                       autoFocus
+                      required
                       disabled={deletingAccount}
-                      className="h-10 text-xs"
+                      aria-invalid={Boolean(deletePasswordError)}
+                      className="h-10 pr-10 text-xs"
                     />
-                    {deleteReauthError && (
-                      <p className="text-[11px] font-medium text-destructive">
-                        {deleteReauthError}
-                      </p>
-                    )}
-                    <div className="flex items-center justify-between gap-2 pt-0.5">
-                      <span className="text-[11px] text-muted-foreground">
-                        Signed in with Google?
-                      </span>
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          closeConfirmDelete();
-                          await handleLogout();
-                        }}
-                        disabled={deletingAccount}
-                        className="text-[11px] font-semibold text-primary hover:underline"
-                      >
-                        Sign out &amp; re-sign in
-                      </button>
-                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowDeletePassword((prev) => !prev)}
+                      disabled={deletingAccount}
+                      aria-label={showDeletePassword ? 'Hide password' : 'Show password'}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground transition-colors"
+                    >
+                      {showDeletePassword ? (
+                        <EyeOff className="w-4 h-4" />
+                      ) : (
+                        <Eye className="w-4 h-4" />
+                      )}
+                    </button>
                   </div>
-                )}
+                  {deletePasswordError && (
+                    <p
+                      role="alert"
+                      className="text-[11px] font-medium text-destructive leading-snug"
+                    >
+                      {deletePasswordError}
+                    </p>
+                  )}
+                </div>
 
                 <div className="flex flex-col sm:flex-row gap-2 pt-1">
                   <Button
@@ -1919,14 +1935,10 @@ export default function AppSettingsModal({ triggerClassName, iconClassName } = {
                   </Button>
                   <Button
                     type="submit"
-                    disabled={deletingAccount}
-                    className="w-full sm:w-1/2 h-11 rounded-xl text-xs font-semibold bg-destructive text-destructive-foreground hover:bg-destructive/90 order-1 sm:order-2"
+                    disabled={deletingAccount || !deleteConfirmPassword}
+                    className="w-full sm:w-1/2 h-11 rounded-xl text-xs font-semibold bg-destructive text-destructive-foreground hover:bg-destructive/90 order-1 sm:order-2 disabled:opacity-50"
                   >
-                    {deletingAccount
-                      ? 'Deleting...'
-                      : deleteReauthRequired
-                        ? 'Verify & Delete Account'
-                        : 'Delete & Cancel Subscription'}
+                    {deletingAccount ? 'Verifying & Deleting...' : 'Delete Account'}
                   </Button>
                 </div>
               </form>

@@ -65,6 +65,24 @@ export default function MessageBubble({
           </div>
         )}
 
+        {!isUser && !msg?.isStreaming && !msg?.isError && msg?.incomplete && onRetry && (
+          <div className="flex items-center gap-2 pt-0.5">
+            <span className="text-[11px] text-muted-foreground">Response paused early</span>
+            <button
+              type="button"
+              onClick={() =>
+                onRetry(
+                  'Please continue your previous response from the exact point where you stopped, without repeating what you already said.'
+                )
+              }
+              className="inline-flex items-center gap-1.5 px-3 min-h-[32px] rounded-xl text-xs font-semibold bg-primary/10 hover:bg-primary/20 text-primary border border-primary/30 hover:border-primary/50 transition-colors active:scale-[0.98]"
+            >
+              <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+              <span>Continue</span>
+            </button>
+          </div>
+        )}
+
         {visibleActions.length > 0 && onAction && (
           <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
             {visibleActions.map((act) => {

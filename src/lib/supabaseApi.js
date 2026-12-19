@@ -3700,18 +3700,19 @@ async function streamAI({
 
   const streamController = new AbortController();
   const isHeavyStreamType = ['microcycle', 'structure', 'form_analysis', 'progress_photo'].includes(String(type || ''));
+  const isKaelStream = String(type || '') === 'kael';
   let abortReason = null;
   let streamHardTimer = setTimeout(() => {
     abortReason = 'hard';
     streamController.abort();
-  }, isHeavyStreamType ? 95000 : 80000);
+  }, isKaelStream ? 130000 : isHeavyStreamType ? 95000 : 80000);
   let stallTimer = null;
   const resetStallTimer = () => {
     if (stallTimer) clearTimeout(stallTimer);
     stallTimer = setTimeout(() => {
       abortReason = 'stall';
       streamController.abort();
-    }, 35000);
+    }, isKaelStream ? 45000 : 35000);
   };
   let lastStreamFailure = null;
   let partialStreamText = '';
@@ -3847,6 +3848,9 @@ async function streamAI({
       let quota = null;
       let buffer = '';
       let fatalStreamError = null;
+      let receivedDone = false;
+      let streamIncomplete = false;
+      let streamFinishReason = null;
 
       const processSseLine = (rawLine) => {
         const trimmed = String(rawLine || '').trim();
@@ -3861,11 +3865,26 @@ async function streamAI({
           fatalStreamError = parsedChunk;
           return;
         }
+        if (parsedChunk?.done === true) {
+          receivedDone = true;
+          if (parsedChunk?.incomplete) {
+            streamIncomplete = true;
+          }
+          if (parsedChunk?.finishReason) {
+            streamFinishReason = parsedChunk.finishReason;
+          }
+        }
         if (parsedChunk?.chunk) {
           fullText = parsedChunk.full || (fullText + parsedChunk.chunk);
           partialStreamText = fullText;
           if (typeof onChunk === 'function') {
             onChunk(parsedChunk.chunk, fullText);
+          }
+        } else if (parsedChunk?.done === true && typeof parsedChunk.full === 'string' && parsedChunk.full.length >= fullText.length) {
+          fullText = parsedChunk.full;
+          partialStreamText = fullText;
+          if (typeof onChunk === 'function') {
+            onChunk('', fullText);
           }
         }
         if (parsedChunk?.quota) {
@@ -3916,10 +3935,13 @@ async function streamAI({
           return lastStreamFailure;
         }
       } else if (fullText.trim()) {
+        const isIncomplete = streamIncomplete || (isKaelStream && !receivedDone);
         return {
           content: fullText.trim(),
           quota,
           result: fullText.trim(),
+          incomplete: isIncomplete,
+          finishReason: streamFinishReason,
         };
       }
     }
@@ -3930,6 +3952,7 @@ async function streamAI({
         content: partialStreamText.trim(),
         quota: null,
         result: partialStreamText.trim(),
+        incomplete: true,
       };
     }
     if (streamErr?.name === 'AbortError') {
@@ -3974,6 +3997,8 @@ async function streamAI({
     content: text,
     result: text,
     quota: fallback?.quota,
+    incomplete: Boolean(fallback?.incomplete),
+    finishReason: fallback?.finishReason || null,
   };
 }
 
@@ -4191,6 +4216,8 @@ async function invokeAI({
                 : data.result?.content || data.result?.response || data.result?.text || data.result,
             quota: data.quota,
             result: data.result,
+            incomplete: Boolean(data.incomplete),
+            finishReason: data.finishReason || null,
             ...(typeof data.result === 'object' && data.result !== null ? data.result : {}),
           };
         }
@@ -4294,6 +4321,19 @@ async function invokeAI({
           __ai_error: true,
           message: 'AI generation returned no result.',
           details: data,
+        };
+      }
+
+      if (type === 'kael') {
+        return {
+          content:
+            typeof result === 'string'
+              ? result
+              : result?.content || result?.response || result?.text || result,
+          result,
+          quota: data?.quota || null,
+          incomplete: Boolean(data?.incomplete),
+          finishReason: data?.finishReason || null,
         };
       }
 

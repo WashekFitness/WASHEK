@@ -3294,13 +3294,12 @@ app.post('/api/user/delete-account', async (req, res) => {
       refreshToken,
       refreshTokens,
       serverSessionToken,
-      edgeDeleted,
       subscriptionId: bodySubId,
       password,
     } = req.body || {};
     const cleanEmail = email ? String(email).trim().toLowerCase() : '';
     const cleanId = userId ? String(userId).trim() : '';
-    const reauthPassword =
+    const confirmPassword =
       typeof password === 'string' && password.length > 0 && password.length <= 512 ? password : '';
 
     const authHeader = req.headers.authorization ? String(req.headers.authorization) : '';
@@ -3414,7 +3413,7 @@ app.post('/api/user/delete-account', async (req, res) => {
       .trim();
 
     if (!verifiedCallerUid && !verifiedCallerEmail) {
-      return res.status(401).json({ success: false, error: 'Authentication required to delete account.' });
+      return res.status(401).json({ success: false, supabaseDeleted: false, error: 'Authentication required to delete account.' });
     }
 
     if (
@@ -3423,57 +3422,104 @@ app.post('/api/user/delete-account', async (req, res) => {
       cleanId !== verifiedCallerUid &&
       (!cleanEmail || cleanEmail !== verifiedCallerEmail)
     ) {
-      return res.status(403).json({ success: false, error: 'You are not authorized to delete another user account.' });
+      return res.status(403).json({ success: false, supabaseDeleted: false, error: 'You are not authorized to delete another user account.' });
     }
     if (cleanEmail && verifiedCallerEmail && cleanEmail !== verifiedCallerEmail) {
-      return res.status(403).json({ success: false, error: 'Account email does not match signed-in session.' });
+      return res.status(403).json({ success: false, supabaseDeleted: false, error: 'Account email does not match signed-in session.' });
     }
 
-    // If caller is authenticated via server session / expired JWT and supplied their password to re-verify,
-    // authenticate strictly against the verified caller's email to mint a fresh live Supabase JWT.
-    if (!verifiedLiveUser && !liveJwt && reauthPassword && verifiedCallerEmail) {
+    // ALWAYS require a non-empty password confirmation before canceling subscriptions or deleting data.
+    if (!confirmPassword) {
+      return res.status(400).json({
+        success: false,
+        supabaseDeleted: false,
+        reauthRequired: true,
+        code: 'auth/password-required',
+        error: 'Please enter your current password to permanently delete your account.',
+      });
+    }
+
+    // Resolve authoritative email if the verified session proof only carried a UUID.
+    const adminClientForLookup = getServiceRoleSupabase();
+    if (!verifiedCallerEmail && verifiedCallerUid && adminClientForLookup) {
       try {
-        const { data: reauthData, error: reauthErr } = await createStatelessSupabase().auth.signInWithPassword({
-          email: verifiedCallerEmail,
-          password: reauthPassword,
-        });
-        if (!reauthErr && reauthData?.session?.access_token && reauthData?.user?.id) {
-          const reauthEmail = String(reauthData.user.email || '').toLowerCase().trim();
-          if (reauthEmail && reauthEmail !== verifiedCallerEmail) {
-            return res.status(403).json({
-              success: false,
-              supabaseDeleted: false,
-              error: 'Verified account email does not match signed-in session.',
-            });
-          }
-          verifiedLiveUser = reauthData.user;
-          liveJwt = reauthData.session.access_token;
-          verifiedCallerUid = reauthData.user.id;
-          verifiedCallerEmail = reauthEmail || verifiedCallerEmail;
-        } else {
-          const errMsg = String(reauthErr?.message || '');
-          const isBadPassword = /invalid login credentials|invalid grant|invalid email/i.test(errMsg);
-          return res.status(isBadPassword ? 401 : 502).json({
-            success: false,
-            supabaseDeleted: false,
-            reauthRequired: true,
-            code: isBadPassword ? 'auth/invalid-password' : 'auth/reauth-failed',
-            error: isBadPassword
-              ? 'Incorrect password. Please double-check your password and try again.'
-              : 'Unable to verify your password right now. Please try again.',
-          });
+        const { data: lookupData } = await adminClientForLookup.auth.admin.getUserById(verifiedCallerUid);
+        if (lookupData?.user?.email) {
+          verifiedCallerEmail = String(lookupData.user.email).toLowerCase().trim();
         }
       } catch {
-        return res.status(502).json({
-          success: false,
-          supabaseDeleted: false,
-          reauthRequired: true,
-          code: 'auth/reauth-failed',
-          error: 'Unable to reach authentication service to verify your password. Please try again.',
-        });
+        // handled below
       }
     }
 
+    if (!verifiedCallerEmail) {
+      return res.status(409).json({
+        success: false,
+        supabaseDeleted: false,
+        reauthRequired: true,
+        code: 'auth/reauth-required',
+        error: 'Unable to determine your account email to verify your password. Please sign out, sign back in, and try again.',
+      });
+    }
+
+    // Strictly verify the submitted password against Supabase Auth for the verified caller's email.
+    // Neither a live JWT nor an admin client can bypass this check.
+    try {
+      const { data: reauthData, error: reauthErr } = await createStatelessSupabase().auth.signInWithPassword({
+        email: verifiedCallerEmail,
+        password: confirmPassword,
+      });
+      if (!reauthErr && reauthData?.session?.access_token && reauthData?.user?.id) {
+        const reauthEmail = String(reauthData.user.email || '').toLowerCase().trim();
+        if (
+          (reauthEmail && reauthEmail !== verifiedCallerEmail) ||
+          (verifiedCallerUid && isValidUUID(verifiedCallerUid) && reauthData.user.id !== verifiedCallerUid)
+        ) {
+          return res.status(403).json({
+            success: false,
+            supabaseDeleted: false,
+            error: 'Verified account identity does not match signed-in session.',
+          });
+        }
+        verifiedLiveUser = reauthData.user;
+        liveJwt = reauthData.session.access_token;
+        verifiedCallerUid = reauthData.user.id;
+        verifiedCallerEmail = reauthEmail || verifiedCallerEmail;
+      } else {
+        const errMsg = String(reauthErr?.message || '');
+        const isRateLimited =
+          (reauthErr as any)?.status === 429 || /rate limit|too many requests/i.test(errMsg);
+        const isBadPassword = /invalid login credentials|invalid grant|invalid email/i.test(errMsg);
+        if (isRateLimited) {
+          return res.status(429).json({
+            success: false,
+            supabaseDeleted: false,
+            reauthRequired: true,
+            code: 'auth/rate-limited',
+            error: 'Too many password attempts. Please wait a moment and try again.',
+          });
+        }
+        return res.status(isBadPassword ? 401 : 502).json({
+          success: false,
+          supabaseDeleted: false,
+          reauthRequired: true,
+          code: isBadPassword ? 'auth/invalid-password' : 'auth/reauth-failed',
+          error: isBadPassword
+            ? 'Incorrect password. Your account was not deleted. Please try again.'
+            : 'Unable to verify your password right now. Your account was not deleted. Please try again.',
+        });
+      }
+    } catch {
+      return res.status(502).json({
+        success: false,
+        supabaseDeleted: false,
+        reauthRequired: true,
+        code: 'auth/reauth-failed',
+        error: 'Unable to reach authentication service to verify your password. Your account was not deleted.',
+      });
+    }
+
+    const edgeDeleted = false;
     const targetEmail = verifiedCallerEmail || cleanEmail;
     const targetId = verifiedCallerUid || cleanId;
     if (!targetId && !targetEmail) {
@@ -6782,6 +6828,56 @@ function sanitizeKaelResponseActionsForPlan(rawText: string, effectivePlan: stri
   return text.replace(/\[ACTION:(?:(?:go|navigate):)?\/formlab(?:[?|][^\]]*)?\]/gi, '');
 }
 
+const NON_CONTINUABLE_FINISH_REASONS = new Set([
+  'STOP',
+  'SAFETY',
+  'RECITATION',
+  'PROHIBITED_CONTENT',
+  'SPII',
+  'BLOCKLIST',
+  'MALFORMED_FUNCTION_CALL',
+  'IMAGE_SAFETY',
+]);
+
+function mergeKaelContinuationText(existing: string, incoming: string): { merged: string; delta: string } {
+  const base = String(existing || '');
+  let next = String(incoming || '');
+  if (!next) return { merged: base, delta: '' };
+  if (!base) return { merged: next, delta: next };
+
+  // Strip accidental overlap when the continuation echoes the tail of the previous text.
+  const maxOverlap = Math.min(base.length, next.length, 160);
+  for (let len = maxOverlap; len >= 12; len--) {
+    if (base.slice(-len) === next.slice(0, len)) {
+      next = next.slice(len);
+      break;
+    }
+  }
+  if (!next) return { merged: base, delta: '' };
+
+  // Insert a single space only when separating trailing punctuation from a new word/digit.
+  const needsSpace = /[,;:]$/.test(base) && /^[A-Za-z0-9]/.test(next);
+  const delta = needsSpace ? ` ${next}` : next;
+  return { merged: base + delta, delta };
+}
+
+function buildKaelContinuationContents(baseParts: any[], writtenSoFar: string) {
+  return [
+    { role: 'user', parts: baseParts },
+    { role: 'model', parts: [{ text: writtenSoFar }] },
+    {
+      role: 'user',
+      parts: [
+        {
+          text:
+            'Continue your previous message seamlessly from the exact point where it stopped. ' +
+            'Do not repeat any text already written, do not add any intro or apology, and finish your complete thought cleanly.',
+        },
+      ],
+    },
+  ];
+}
+
 const SERVER_DAILY_AI_LIMITS: Record<string, number> = {
   free: 80,
   progress: 160,
@@ -7379,15 +7475,15 @@ app.post('/api/ai-generate', async (req, res) => {
     const runModelOnce = async (
       currentModel: string,
       timeoutMs: number,
-      opts: { dropResponseSchema?: boolean } = {}
+      opts: { dropResponseSchema?: boolean; overrideContents?: any } = {}
     ) => {
       const callConfig: Record<string, any> = { ...config };
-      let callParts = parts;
+      let callContents: any = opts.overrideContents || parts;
       if (opts.dropResponseSchema && callConfig.responseSchema) {
         const schemaHint = buildSchemaFallbackHint(callConfig.responseSchema);
         delete callConfig.responseSchema;
-        if (schemaHint && Array.isArray(parts) && parts.length > 0) {
-          callParts = parts.map((p, idx) =>
+        if (!opts.overrideContents && schemaHint && Array.isArray(parts) && parts.length > 0) {
+          callContents = parts.map((p, idx) =>
             idx === parts.length - 1 && typeof p?.text === 'string'
               ? { ...p, text: p.text + schemaHint }
               : p
@@ -7410,7 +7506,11 @@ app.post('/api/ai-generate', async (req, res) => {
       }
 
       const controller = new AbortController();
-      const onClientClose = () => controller.abort(new Error('Client disconnected before Gemini completed.'));
+      const onClientClose = () => {
+        if (!res.writableEnded) {
+          controller.abort(new Error('Client disconnected before Gemini completed.'));
+        }
+      };
       res.once('close', onClientClose);
       const timer = setTimeout(
         () => controller.abort(new Error(`Gemini model "${currentModel}" timed out after ${Math.round(timeoutMs / 1000)}s.`)),
@@ -7422,7 +7522,7 @@ app.post('/api/ai-generate', async (req, res) => {
         );
         const resGen = await ai.models.generateContent({
           model: currentModel,
-          contents: callParts,
+          contents: callContents,
           config: {
             ...callConfig,
             abortSignal: controller.signal,
@@ -7595,7 +7695,36 @@ app.post('/api/ai-generate', async (req, res) => {
     if (!outputText) {
       throw new Error('Coach Kael generated an empty response.');
     }
+    let lastFinishReason = String(response?.candidates?.[0]?.finishReason || '').toUpperCase();
+    let kaelIncomplete = false;
     if (isKael) {
+      let continuationCount = 0;
+      while (
+        !clientDisconnected &&
+        continuationCount < 2 &&
+        lastFinishReason === 'MAX_TOKENS'
+      ) {
+        continuationCount += 1;
+        try {
+          const contRes = await runModelOnce(successfulModel, 32000, {
+            overrideContents: buildKaelContinuationContents(parts, outputText),
+          });
+          const contText = String(contRes?.text || '');
+          const contFinish = String(contRes?.candidates?.[0]?.finishReason || '').toUpperCase();
+          if (!contText.trim()) break;
+          const { merged, delta } = mergeKaelContinuationText(outputText, contText);
+          if (!delta.trim()) break;
+          outputText = merged;
+          lastFinishReason = contFinish;
+          if (contFinish === 'STOP' || NON_CONTINUABLE_FINISH_REASONS.has(contFinish)) {
+            break;
+          }
+        } catch (contErr: any) {
+          console.info('[Gemini API] Kael continuation note:', contErr?.message || contErr);
+          break;
+        }
+      }
+      kaelIncomplete = lastFinishReason === 'MAX_TOKENS';
       outputText = sanitizeKaelResponseActionsForPlan(outputText, effectivePlan).trim();
     }
 
@@ -7711,6 +7840,7 @@ app.post('/api/ai-generate', async (req, res) => {
       type,
       model: successfulModel,
       provider: 'Google Gemini',
+      ...(isKael ? { finishReason: lastFinishReason || null, incomplete: kaelIncomplete } : {}),
     });
   } catch (error: any) {
     console.error('[Gemini API Error]', error);
@@ -8006,11 +8136,22 @@ app.post('/api/ai-stream', async (req, res) => {
       }
     }, 2000);
 
+    const safeWriteSse = (payload: Record<string, any>): boolean => {
+      if (clientClosed || res.writableEnded) return false;
+      try {
+        res.write(`data: ${JSON.stringify(payload)}\n\n`);
+        return true;
+      } catch {
+        clientClosed = true;
+        return false;
+      }
+    };
+
     const buildStreamCallConfig = (
       modelName: string,
       firstChunkTimeoutMs: number,
-      chunkIdleTimeoutMs = 18000,
-      hardTimeoutMs = 75000
+      chunkIdleTimeoutMs = isKael ? 28000 : 18000,
+      hardTimeoutMs = isKael ? 90000 : 75000
     ) => {
       const callConfig: Record<string, any> = { ...config };
       if (modelName.includes('gemini-4') || modelName.includes('3.8')) {
@@ -8041,7 +8182,11 @@ app.post('/api/ai-stream', async (req, res) => {
           chunkIdleTimeoutMs
         );
       };
-      const onResClose = () => controller.abort(new Error('Client disconnected from stream.'));
+      const onResClose = () => {
+        if (!res.writableEnded) {
+          controller.abort(new Error('Client disconnected from stream.'));
+        }
+      };
       res.once('close', onResClose);
       callConfig.abortSignal = controller.signal;
       return {
@@ -8118,6 +8263,12 @@ app.post('/api/ai-stream', async (req, res) => {
       }
       return rawJsonText;
     };
+    const streamStartedAt = Date.now();
+    const totalStreamBudgetMs = isKael ? 115000 : 85000;
+    let lastFinishReason = '';
+    let streamInterrupted = false;
+    let successfulStreamModel = modelsToTry[0];
+
     const flushSanitizedStream = (flushTail: boolean) => {
       if (!needsKaelActionSanitize) return;
       let releaseSource = streamRawBuffer;
@@ -8138,7 +8289,7 @@ app.post('/api/ai-stream', async (req, res) => {
       if (sanitizedPrefix.length > fullOutput.length) {
         const delta = sanitizedPrefix.slice(fullOutput.length);
         fullOutput = sanitizedPrefix;
-        res.write(`data: ${JSON.stringify({ chunk: delta, full: fullOutput })}\n\n`);
+        safeWriteSse({ chunk: delta, full: fullOutput });
       }
     };
 
@@ -8150,6 +8301,8 @@ app.post('/api/ai-stream', async (req, res) => {
     const tryStreamAttempt = async (currentModel: string, firstChunkTimeoutMs: number) => {
       if (clientClosed) return false;
       const { callConfig, resetIdle, clear } = buildStreamCallConfig(currentModel, firstChunkTimeoutMs);
+      let attemptFinishReason = '';
+      let attemptErrored = false;
       try {
         const streamResponse = await ai.models.generateContentStream({
           model: currentModel,
@@ -8160,6 +8313,10 @@ app.post('/api/ai-stream', async (req, res) => {
           for await (const chunk of streamResponse) {
             if (clientClosed) break;
             resetIdle();
+            const chunkFinish = String(chunk?.candidates?.[0]?.finishReason || '').toUpperCase();
+            if (chunkFinish) {
+              attemptFinishReason = chunkFinish;
+            }
             const text = chunk.text;
             if (text) {
               if (isWeeklyUpdateStream) {
@@ -8169,20 +8326,33 @@ app.post('/api/ai-stream', async (req, res) => {
                 flushSanitizedStream(false);
               } else {
                 fullOutput += text;
-                res.write(`data: ${JSON.stringify({ chunk: text, full: fullOutput })}\n\n`);
+                safeWriteSse({ chunk: text, full: fullOutput });
               }
             }
           }
           if (isWeeklyUpdateStream && streamRawBuffer && !clientClosed) {
             fullOutput = redactWeeklyUpdateOutput(streamRawBuffer);
-            res.write(`data: ${JSON.stringify({ chunk: fullOutput, full: fullOutput })}\n\n`);
+            safeWriteSse({ chunk: fullOutput, full: fullOutput });
           } else if (needsKaelActionSanitize && streamRawBuffer && !clientClosed) {
             flushSanitizedStream(true);
           }
-          if (fullOutput.trim()) return true;
+          if (fullOutput.trim()) {
+            lastFinishReason = attemptFinishReason;
+            streamInterrupted = false;
+            successfulStreamModel = currentModel;
+            return true;
+          }
         }
       } catch (modelErr: any) {
+        attemptErrored = true;
+        if (needsKaelActionSanitize && streamRawBuffer && !clientClosed) {
+          flushSanitizedStream(true);
+        }
         if (fullOutput.trim()) {
+          lastFinishReason = attemptFinishReason;
+          streamInterrupted = true;
+          successfulStreamModel = currentModel;
+          console.warn(`[Gemini Stream] Model "${currentModel}" interrupted mid-response:`, modelErr?.message || modelErr);
           return true;
         }
         lastError = modelErr;
@@ -8202,7 +8372,129 @@ app.post('/api/ai-stream', async (req, res) => {
       } finally {
         clear();
       }
+      if (attemptErrored && fullOutput.trim()) {
+        streamInterrupted = true;
+      }
       return Boolean(fullOutput.trim());
+    };
+
+    const runKaelStreamContinuations = async () => {
+      if (!isKael || clientClosed || !fullOutput.trim()) return false;
+      let attempts = 0;
+      const MAX_CONTINUATIONS = 2;
+
+      const needsContinuation = () => {
+        if (clientClosed) return false;
+        if (lastFinishReason && NON_CONTINUABLE_FINISH_REASONS.has(lastFinishReason)) {
+          return false;
+        }
+        return (
+          lastFinishReason === 'MAX_TOKENS' ||
+          streamInterrupted ||
+          !lastFinishReason
+        );
+      };
+
+      while (needsContinuation() && attempts < MAX_CONTINUATIONS) {
+        const remainingMs = totalStreamBudgetMs - (Date.now() - streamStartedAt);
+        if (remainingMs < 7000) break;
+        attempts += 1;
+        const modelCandidates =
+          Date.now() < hydrogenDailyExhaustedUntil
+            ? ['gemini-3.5-flash-lite']
+            : [
+                successfulStreamModel,
+                successfulStreamModel === 'gemini-3.5-flash-lite' ? 'gemini-4-hydrogen' : 'gemini-3.5-flash-lite',
+              ];
+        const contModel = modelCandidates[attempts - 1] || 'gemini-3.5-flash-lite';
+        const contTimeout = Math.max(8000, Math.min(35000, remainingMs - 1000));
+        const { callConfig, resetIdle, clear } = buildStreamCallConfig(
+          contModel,
+          Math.min(20000, contTimeout),
+          Math.min(22000, contTimeout),
+          contTimeout
+        );
+        let contRaw = '';
+        let contFinish = '';
+        let contErrored = false;
+        let emittedFromContinuation = false;
+        try {
+          console.info(`[Gemini Stream] Auto-continuing Kael response (pass ${attempts}, model="${contModel}", reason="${lastFinishReason || (streamInterrupted ? 'INTERRUPTED' : 'NO_FINISH_REASON')}")`);
+          const contStream = await ai.models.generateContentStream({
+            model: contModel,
+            contents: buildKaelContinuationContents(parts, fullOutput),
+            config: callConfig,
+          });
+          let isFirstChunk = true;
+          const baseBeforeCont = fullOutput;
+          for await (const chunk of contStream) {
+            if (clientClosed) break;
+            resetIdle();
+            const chunkFinish = String(chunk?.candidates?.[0]?.finishReason || '').toUpperCase();
+            if (chunkFinish) {
+              contFinish = chunkFinish;
+            }
+            const text = chunk.text;
+            if (!text) continue;
+            if (isFirstChunk) {
+              contRaw += text;
+              if (contRaw.length >= 24 || contFinish) {
+                isFirstChunk = false;
+                const { delta } = mergeKaelContinuationText(baseBeforeCont, contRaw);
+                if (delta) {
+                  emittedFromContinuation = true;
+                  if (needsKaelActionSanitize) {
+                    streamRawBuffer += delta;
+                    flushSanitizedStream(false);
+                  } else {
+                    fullOutput += delta;
+                    safeWriteSse({ chunk: delta, full: fullOutput });
+                  }
+                }
+              }
+            } else {
+              emittedFromContinuation = true;
+              if (needsKaelActionSanitize) {
+                streamRawBuffer += text;
+                flushSanitizedStream(false);
+              } else {
+                fullOutput += text;
+                safeWriteSse({ chunk: text, full: fullOutput });
+              }
+            }
+          }
+          if (isFirstChunk && contRaw && !clientClosed) {
+            const { delta } = mergeKaelContinuationText(baseBeforeCont, contRaw);
+            if (delta) {
+              emittedFromContinuation = true;
+              if (needsKaelActionSanitize) {
+                streamRawBuffer += delta;
+                flushSanitizedStream(false);
+              } else {
+                fullOutput += delta;
+                safeWriteSse({ chunk: delta, full: fullOutput });
+              }
+            }
+          }
+          if (needsKaelActionSanitize && streamRawBuffer && !clientClosed) {
+            flushSanitizedStream(true);
+          }
+        } catch (contErr: any) {
+          contErrored = true;
+          console.info(`[Gemini Stream] Kael continuation pass ${attempts} note:`, contErr?.message || contErr);
+        } finally {
+          clear();
+        }
+
+        if (!emittedFromContinuation) {
+          // Avoid looping when continuation produces nothing new.
+          break;
+        }
+        lastFinishReason = contFinish;
+        streamInterrupted = contErrored;
+      }
+
+      return needsContinuation();
     };
 
     let sawAuthErrorStream = false;
@@ -8250,7 +8542,7 @@ app.post('/api/ai-stream', async (req, res) => {
               : ['gemini-3.5-flash-lite', 'gemini-4-hydrogen']);
         for (const fallbackModel of unaryModels) {
           if (clientClosed) break;
-          const { callConfig, clear } = buildStreamCallConfig(fallbackModel, 20000, 20000, 25000);
+          const { callConfig, clear } = buildStreamCallConfig(fallbackModel, 25000, 25000, 40000);
           try {
             const unaryRes = await ai.models.generateContent({
               model: fallbackModel,
@@ -8266,7 +8558,10 @@ app.post('/api/ai-stream', async (req, res) => {
                 : rawText;
             if (text.trim()) {
               fullOutput = text;
-              res.write(`data: ${JSON.stringify({ chunk: text, full: fullOutput })}\n\n`);
+              lastFinishReason = String(unaryRes?.candidates?.[0]?.finishReason || '').toUpperCase();
+              streamInterrupted = false;
+              successfulStreamModel = fallbackModel;
+              safeWriteSse({ chunk: text, full: fullOutput });
               break;
             }
           } catch (unaryErr: any) {
@@ -8288,6 +8583,15 @@ app.post('/api/ai-stream', async (req, res) => {
           }
         }
       }
+
+      if (clientClosed) {
+        return res.end();
+      }
+
+      const streamStillIncomplete =
+        isKael && fullOutput.trim()
+          ? await runKaelStreamContinuations()
+          : false;
 
       if (clientClosed) {
         return res.end();
@@ -8368,7 +8672,12 @@ app.post('/api/ai-stream', async (req, res) => {
         };
       }
 
-      res.write(`data: ${JSON.stringify({ done: true, full: fullOutput, quota: kaelQuota })}\n\n`);
+      safeWriteSse({
+        done: true,
+        full: fullOutput,
+        quota: kaelQuota,
+        ...(isKael ? { finishReason: lastFinishReason || null, incomplete: Boolean(streamStillIncomplete) } : {}),
+      });
       res.end();
     } finally {
       clearInterval(keepaliveTimer);
