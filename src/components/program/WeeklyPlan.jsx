@@ -45,6 +45,10 @@ import {
 import { supabaseApi } from '@/lib/supabaseApi';
 import { build12WeekMicrocycles, WEEK_CONFIGS } from '@/lib/periodizationEngine';
 import {
+  calculateWorkoutDisplayMinutes,
+  formatWorkoutDuration,
+} from '@/lib/workoutDuration';
+import {
   hasLearnSkillsGoal,
   isCalisthenicsSkillExercise,
 } from '@/lib/programExclusions';
@@ -168,20 +172,7 @@ function formatRest(seconds) {
 }
 
 function getEstimatedMinutes(exercises) {
-  if (!Array.isArray(exercises) || exercises.length === 0) {
-    return 0;
-  }
-
-  const totalSets = exercises.reduce(
-    (sum, exercise) =>
-      sum + (Number(exercise?.sets) || 1),
-    0
-  );
-
-  return Math.max(
-    10,
-    Math.round(totalSets * 2.5)
-  );
+  return calculateWorkoutDisplayMinutes(exercises);
 }
 
 function normalizeExerciseForComparison(exercise) {
@@ -1573,7 +1564,7 @@ export default function WeeklyPlan({
                       <div className="text-right flex-shrink-0">
                         <p className="text-xs text-muted-foreground flex items-center gap-1">
                           <Clock className="w-3 h-3" />
-                          ~{estimatedMinutes} min
+                          ~{formatWorkoutDuration(estimatedMinutes)}
                         </p>
                       </div>
                     </div>

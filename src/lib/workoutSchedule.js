@@ -372,22 +372,22 @@ export function computeSessionVolumeTarget({
   };
 
   if (targetMinutes >= 165) {
-    const hardCap = scaleHardCap(isEveryDay ? 16 : isHighFrequency ? 17 : 18);
+    const hardCap = scaleHardCap(isEveryDay ? 18 : isHighFrequency ? 19 : 20);
     return {
       targetMinutes,
       explicit,
       tier: 'marathon',
       minExercises: isEveryDay ? 6 : 7,
-      maxExercises: isEveryDay ? 8 : 9,
+      maxExercises: isEveryDay ? 8 : 11,
       minSets: scaleMinSets(13, hardCap),
       maxSets: hardCap,
       maxHardResistanceSets: hardCap,
       compoundSets: isBeginner ? 3 : isEveryDay ? 3 : 4,
       secondarySets: isBeginner ? 2 : 3,
       accessorySets: isBeginner ? 2 : 3,
-      compoundRestSeconds: 210,
-      secondaryRestSeconds: 150,
-      accessoryRestSeconds: 90,
+      compoundRestSeconds: 300,
+      secondaryRestSeconds: 180,
+      accessoryRestSeconds: 105,
       zone2Minutes: isEveryDay || isBeginner ? 45 : 35,
       recoveryExercises: 6,
       recoveryMinutes: isEveryDay ? 120 : 100,
@@ -396,22 +396,22 @@ export function computeSessionVolumeTarget({
   }
 
   if (targetMinutes >= 135) {
-    const hardCap = scaleHardCap(isEveryDay ? 15 : isHighFrequency ? 16 : 18);
+    const hardCap = scaleHardCap(isEveryDay ? 17 : isHighFrequency ? 18 : 19);
     return {
       targetMinutes,
       explicit,
       tier: 'ultra',
       minExercises: isEveryDay ? 6 : 7,
-      maxExercises: isEveryDay ? 8 : 9,
+      maxExercises: isEveryDay ? 8 : 10,
       minSets: scaleMinSets(13, hardCap),
       maxSets: hardCap,
       maxHardResistanceSets: hardCap,
       compoundSets: isBeginner ? 3 : isEveryDay ? 3 : 4,
       secondarySets: isBeginner ? 2 : 3,
       accessorySets: isBeginner ? 2 : 3,
-      compoundRestSeconds: 210,
-      secondaryRestSeconds: 150,
-      accessoryRestSeconds: 90,
+      compoundRestSeconds: 270,
+      secondaryRestSeconds: 180,
+      accessoryRestSeconds: 105,
       zone2Minutes: isEveryDay || isBeginner ? 35 : 25,
       recoveryExercises: 6,
       recoveryMinutes: 95,
@@ -420,21 +420,21 @@ export function computeSessionVolumeTarget({
   }
 
   if (targetMinutes >= 105) {
-    const hardCap = scaleHardCap(isEveryDay ? 15 : isHighFrequency ? 16 : 17);
+    const hardCap = scaleHardCap(isEveryDay ? 16 : isHighFrequency ? 17 : 18);
     return {
       targetMinutes,
       explicit,
       tier: 'extended',
       minExercises: isEveryDay ? 6 : 6,
-      maxExercises: isEveryDay ? 7 : 8,
+      maxExercises: isEveryDay ? 7 : 9,
       minSets: scaleMinSets(12, hardCap),
       maxSets: hardCap,
       maxHardResistanceSets: hardCap,
       compoundSets: isBeginner || isEveryDay ? 3 : 4,
       secondarySets: isBeginner ? 2 : 3,
       accessorySets: isBeginner ? 2 : 3,
-      compoundRestSeconds: 180,
-      secondaryRestSeconds: 135,
+      compoundRestSeconds: 240,
+      secondaryRestSeconds: 150,
       accessoryRestSeconds: 90,
       zone2Minutes: isEveryDay || isBeginner ? 25 : 20,
       recoveryExercises: 6,
@@ -450,7 +450,7 @@ export function computeSessionVolumeTarget({
       explicit,
       tier: 'long_90',
       minExercises: isEveryDay ? 5 : 6,
-      maxExercises: isEveryDay ? 7 : 8,
+      maxExercises: isEveryDay ? 7 : 9,
       minSets: scaleMinSets(12, hardCap),
       maxSets: hardCap,
       maxHardResistanceSets: hardCap,
@@ -458,7 +458,7 @@ export function computeSessionVolumeTarget({
       secondarySets: isBeginner ? 2 : 3,
       accessorySets: isBeginner ? 2 : 3,
       compoundRestSeconds: 180,
-      secondaryRestSeconds: 120,
+      secondaryRestSeconds: 135,
       accessoryRestSeconds: 90,
       zone2Minutes: isBeginner ? 20 : 15,
       recoveryExercises: 6,
@@ -481,8 +481,8 @@ export function computeSessionVolumeTarget({
       compoundSets: isBeginner || isEveryDay ? 3 : 4,
       secondarySets: isBeginner ? 2 : 3,
       accessorySets: isBeginner ? 2 : 3,
-      compoundRestSeconds: 150,
-      secondaryRestSeconds: 105,
+      compoundRestSeconds: 165,
+      secondaryRestSeconds: 120,
       accessoryRestSeconds: 75,
       zone2Minutes: isBeginner ? 15 : 10,
       recoveryExercises: 5,
@@ -505,8 +505,8 @@ export function computeSessionVolumeTarget({
       compoundSets: isBeginner || isEveryDay ? 3 : 4,
       secondarySets: isBeginner ? 2 : 3,
       accessorySets: isBeginner ? 2 : 3,
-      compoundRestSeconds: 135,
-      secondaryRestSeconds: 90,
+      compoundRestSeconds: 150,
+      secondaryRestSeconds: 105,
       accessoryRestSeconds: 60,
       zone2Minutes: 10,
       recoveryExercises: 4,
@@ -604,7 +604,7 @@ export function estimateDayDurationMinutes(day = {}) {
           ? 420
           : exercises.length >= 4
             ? 240
-            : 180;
+            : 240;
 
   exercises.forEach((ex, idx) => {
     const sets = Math.max(1, Number(ex?.sets) || 3);
@@ -627,7 +627,7 @@ export function estimateDayDurationMinutes(day = {}) {
 
     // Heavy primary compounds / skills require brief 1-2 ramp-up / feeler sets (~90-120s)
     const rampUpSec = idx < 3 && restSec >= 120 ? 105 : idx < 2 && restSec >= 105 ? 75 : 0;
-    const transitionSec = exercises.length <= 3 ? 35 : 55;
+    const transitionSec = exercises.length <= 3 ? 45 : 55;
 
     totalSeconds +=
       rampUpSec +

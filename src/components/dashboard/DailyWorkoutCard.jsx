@@ -11,6 +11,10 @@ import {
   setCachedLastWorkout,
 } from '@/lib/cacheStore';
 import { formatWorkoutTypeLabel } from '@/lib/expandMicrocycles';
+import {
+  calculateWorkoutDisplayMinutes,
+  formatWorkoutDuration,
+} from '@/lib/workoutDuration';
 
 function pickDisplayWorkout(currentWeekData, todayWeekday, userKey) {
   const days = Array.isArray(currentWeekData?.days) ? currentWeekData.days : [];
@@ -152,7 +156,7 @@ export default function DailyWorkoutCard({ program: propProgram, user, timeZone,
   }
 
   const exerciseCount = todayWorkout.exercises?.length || 0;
-  const estimatedTime = exerciseCount * 4;
+  const estimatedTime = calculateWorkoutDisplayMinutes(todayWorkout.exercises);
   const protocolEyebrow = isToday
     ? `Today's Protocol · ${today}`
     : scheduledWeekday
@@ -181,7 +185,9 @@ export default function DailyWorkoutCard({ program: propProgram, user, timeZone,
 
         <div className="flex items-center gap-1.5 text-xs font-semibold text-muted-foreground bg-muted/60 border border-border/60 dark:border-white/10 px-2.5 py-1 rounded-xl shrink-0">
           <Clock className="w-3.5 h-3.5 text-primary" />
-          <span className="tabular-nums font-mono">~{estimatedTime}m</span>
+          <span className="tabular-nums font-mono">
+            ~{formatWorkoutDuration(estimatedTime, { compact: true })}
+          </span>
         </div>
       </div>
 
