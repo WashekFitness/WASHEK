@@ -5248,12 +5248,20 @@ app.post('/api/auth/reset-password', async (req, res) => {
       });
     }
 
-    const host = req.get('host') || 'ais-dev-n5c2pei7fr3ymfikri2e7k-399289794516.us-east1.run.app';
+    const configuredAppUrl = String(process.env.APP_URL || '').trim().replace(/\/+$/, '');
+    const host = String(req.get('host') || '').trim();
     const proto =
       (req.protocol === 'http' && host.includes('run.app')) || req.headers['x-forwarded-proto'] === 'https'
         ? 'https'
         : req.protocol;
-    const origin = `${proto}://${host}`;
+    const origin = configuredAppUrl || (host ? `${proto}://${host}` : '');
+    if (!origin) {
+      return res.status(500).json({
+        success: false,
+        code: 'auth/missing-app-url',
+        error: 'Password reset URL is not configured.',
+      });
+    }
 
     const { error: sbResetErr } = await createStatelessSupabase().auth.resetPasswordForEmail(cleanEmail, {
       redirectTo: `${origin}/reset-password`,
