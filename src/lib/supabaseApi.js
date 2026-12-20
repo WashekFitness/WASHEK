@@ -3183,9 +3183,11 @@ async function deleteFile(value) {
   if (removedDirectly) return true;
 
   try {
+    const nativeRefresh = readNativeSupabaseStorageSession()?.refresh_token || '';
     const headers = await getAuthenticatedServerHeaders();
     const refreshTok =
-      typeof localStorage !== 'undefined' ? localStorage.getItem('washek_refresh_token') || '' : '';
+      nativeRefresh ||
+      (typeof localStorage !== 'undefined' ? localStorage.getItem('washek_refresh_token') || '' : '');
     const res = await fetch('/api/storage/delete', {
       method: 'POST',
       credentials: 'include',
@@ -3207,11 +3209,85 @@ async function deleteFile(value) {
   return false;
 }
 
-async function cleanupOldAvatars({ keepPath = null, previousPath = null } = {}) {
-  const cleanKeep = keepPath ? getStoragePath(keepPath) : null;
-  const cleanPrev = previousPath ? getStoragePath(previousPath) : null;
+const EPHEMERAL_STORAGE_FOLDERS = {
+  form_analysis: ['form-analysis', 'form_analyses', 'form-lab', 'formlab'],
+  food_scan: ['food-scan', 'food-scans', 'food-barcode', 'nutrition-scans'],
+};
 
-  if (cleanPrev && cleanPrev !== cleanKeep) {
+function isProgressPhotoPath(p) {
+  const lower = String(p || '').toLowerCase();
+  return (
+    lower.includes('/progress-photos/') ||
+    lower.includes('/progress_photos/') ||
+    lower.startsWith('progress-photos/') ||
+    lower.startsWith('progress_photos/')
+  );
+}
+
+async function removeStorageFolderRecursive(bucket, prefix, { keepPath = null, depth = 0, maxDepth = 4 } = {}) {
+  if (!bucket || !prefix || depth > maxDepth || isProgressPhotoPath(prefix)) return false;
+  const stripBucketPrefix = (p) => (p && p.startsWith(`${bucket}/`) ? p.slice(bucket.length + 1) : p);
+  const keepTarget = keepPath ? stripBucketPrefix(keepPath) : null;
+  let sweptAny = false;
+  let offset = 0;
+  const pageSize = 200;
+  const subFolders = [];
+  const victims = [];
+
+  while (true) {
+    try {
+      const { data: items, error } = await supabase.storage.from(bucket).list(prefix, { limit: pageSize, offset });
+      if (error || !Array.isArray(items) || items.length === 0) break;
+      for (const item of items) {
+        const name = String(item?.name || '').trim();
+        if (!name || name === '.' || name === '..' || name.includes('/')) continue;
+        const full = `${prefix}/${name}`;
+        if (isProgressPhotoPath(full)) continue;
+        if (!item?.id) {
+          subFolders.push(full);
+        } else if (!keepTarget || full !== keepTarget) {
+          victims.push(full);
+        }
+      }
+      if (items.length < pageSize) break;
+      offset += pageSize;
+    } catch {
+      break;
+    }
+  }
+
+  for (let i = 0; i < victims.length; i += 100) {
+    try {
+      const { error: remErr } = await supabase.storage.from(bucket).remove(victims.slice(i, i + 100));
+      if (!remErr) sweptAny = true;
+    } catch {
+      // ignore missing bucket/file
+    }
+  }
+
+  for (const sub of subFolders) {
+    const subSwept = await removeStorageFolderRecursive(bucket, sub, {
+      keepPath,
+      depth: depth + 1,
+      maxDepth,
+    });
+    if (subSwept) sweptAny = true;
+  }
+
+  return sweptAny;
+}
+
+async function cleanupOldAvatars({ keepPath = null, previousPath = null, previousPaths = [] } = {}) {
+  const cleanKeep = keepPath ? getStoragePath(keepPath) : null;
+  const allPrevPaths = Array.from(
+    new Set(
+      [previousPath, ...(Array.isArray(previousPaths) ? previousPaths : [])]
+        .map((p) => (p ? getStoragePath(p) : null))
+        .filter((p) => Boolean(p) && p !== cleanKeep && !isProgressPhotoPath(p))
+    )
+  );
+
+  for (const cleanPrev of allPrevPaths) {
     await deleteFile(cleanPrev).catch(() => false);
   }
 
@@ -3224,48 +3300,33 @@ async function cleanupOldAvatars({ keepPath = null, previousPath = null } = {}) 
     const activeSession = await ensureSupabaseSessionReady();
     const uid = activeSession?.user?.id;
     if (uid && !activeSession?._sdkNotSynced) {
-      const stripBucketPrefix = (p, bucket) => (p.startsWith(`${bucket}/`) ? p.slice(bucket.length + 1) : p);
-      const removeFolder = async (bucket, prefix) => {
-        try {
-          const { data: items, error } = await supabase.storage.from(bucket).list(prefix, { limit: 200 });
-          if (error || !Array.isArray(items) || items.length === 0) return;
-          const keepTarget = cleanKeep ? stripBucketPrefix(cleanKeep, bucket) : null;
-          const victims = items
-            .filter((item) => Boolean(item?.id && item?.name))
-            .map((item) => `${prefix}/${item.name}`)
-            .filter((full) => !keepTarget || full !== keepTarget);
-          if (victims.length > 0) {
-            const { error: remErr } = await supabase.storage.from(bucket).remove(victims);
-            if (!remErr) sweptDirectly = true;
-          } else {
-            sweptDirectly = true;
-          }
-        } catch {
-          // ignore missing bucket/folder
-        }
-      };
-
       for (const bucket of mediaBuckets) {
-        await removeFolder(bucket, `${uid}/avatars`);
+        const res = await removeStorageFolderRecursive(bucket, `${uid}/avatars`, { keepPath: cleanKeep });
+        if (res) sweptDirectly = true;
       }
-      await removeFolder('avatars', uid);
-      await removeFolder('avatars', `${uid}/avatars`);
+      const rootAvatarRes = await removeStorageFolderRecursive('avatars', uid, { keepPath: cleanKeep });
+      if (rootAvatarRes) sweptDirectly = true;
+      const nestedAvatarRes = await removeStorageFolderRecursive('avatars', `${uid}/avatars`, { keepPath: cleanKeep });
+      if (nestedAvatarRes) sweptDirectly = true;
     }
   } catch {
     // fall through to backend cleanup endpoint
   }
 
   try {
+    const nativeRefresh = readNativeSupabaseStorageSession()?.refresh_token || '';
     const headers = await getAuthenticatedServerHeaders();
     const refreshTok =
-      typeof localStorage !== 'undefined' ? localStorage.getItem('washek_refresh_token') || '' : '';
+      nativeRefresh ||
+      (typeof localStorage !== 'undefined' ? localStorage.getItem('washek_refresh_token') || '' : '');
     const res = await fetch('/api/storage/cleanup-avatars', {
       method: 'POST',
       credentials: 'include',
       headers,
       body: JSON.stringify({
         keepPath: cleanKeep || null,
-        previousPath: cleanPrev || null,
+        previousPath: allPrevPaths[0] || null,
+        previousPaths: allPrevPaths,
         ...(refreshTok ? { refreshToken: refreshTok } : {}),
       }),
     });
@@ -3276,6 +3337,134 @@ async function cleanupOldAvatars({ keepPath = null, previousPath = null } = {}) 
     if (res.ok && json?.success) return true;
   } catch {
     // non-fatal if offline or SDK sweep already succeeded
+  }
+
+  return sweptDirectly;
+}
+
+async function cleanupEphemeral(type, { paths = [], keepalive = false } = {}) {
+  const cleanType = String(type || '').trim().toLowerCase();
+  const folders = EPHEMERAL_STORAGE_FOLDERS[cleanType];
+  if (!folders) return false;
+
+  const cleanPaths = Array.from(
+    new Set(
+      (Array.isArray(paths) ? paths : [paths])
+        .map((p) => (p ? getStoragePath(p) : null))
+        .filter((p) => {
+          if (!p || isProgressPhotoPath(p)) return false;
+          const lower = p.toLowerCase();
+          if (lower.includes('/avatars/')) return false;
+          return folders.some((f) => lower.includes(`/${f}/`));
+        })
+    )
+  );
+
+  // For Form Analysis, clear any cached local form_analyses records right away
+  if (cleanType === 'form_analysis') {
+    try {
+      const uid =
+        readNativeSupabaseStorageSession()?.user?.id ||
+        (() => {
+          try {
+            return JSON.parse(localStorage.getItem('washek_user') || 'null')?.id || '';
+          } catch {
+            return '';
+          }
+        })();
+      const validId = uid ? ensureValidUuid(uid) : '';
+      if (validId) {
+        localStorage.removeItem(getEntityStorageKey('form_analyses', validId));
+      }
+      if (uid && uid !== validId) {
+        localStorage.removeItem(getEntityStorageKey('form_analyses', uid));
+      }
+    } catch {
+      // ignore local cache cleanup error
+    }
+  }
+
+  // On page leave/unmount (keepalive), fire the server request immediately so it finishes before teardown
+  const sendServerCleanup = async (activeToken = '', activeRefresh = '') => {
+    const nativeSession = readNativeSupabaseStorageSession();
+    const token = activeToken || nativeSession?.access_token || '';
+    const refreshTok =
+      activeRefresh ||
+      nativeSession?.refresh_token ||
+      (typeof localStorage !== 'undefined' ? localStorage.getItem('washek_refresh_token') || '' : '');
+
+    const headers = keepalive
+      ? {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'fetch',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        }
+      : await getAuthenticatedServerHeaders({}, token);
+
+    const res = await fetch('/api/storage/cleanup-ephemeral', {
+      method: 'POST',
+      credentials: 'include',
+      keepalive: Boolean(keepalive),
+      headers,
+      body: JSON.stringify({
+        type: cleanType,
+        paths: cleanPaths,
+        ...(refreshTok ? { refreshToken: refreshTok } : {}),
+      }),
+    });
+
+    if (keepalive) return res.ok;
+    const json = await res.json().catch(() => null);
+    if (json?.recoveredSession?.access_token) {
+      await applyRecoveredServerSession(json.recoveredSession);
+    }
+    return Boolean(res.ok && json?.success);
+  };
+
+  if (keepalive) {
+    try {
+      return await sendServerCleanup();
+    } catch {
+      return false;
+    }
+  }
+
+  let sweptDirectly = false;
+  let activeSession = null;
+  try {
+    activeSession = await ensureSupabaseSessionReady();
+    const uid = activeSession?.user?.id;
+    if (uid && !activeSession?._sdkNotSynced) {
+      const mediaBuckets = Array.from(
+        new Set([MEDIA_BUCKET, 'user-media', 'washek-media', 'media'].filter(Boolean))
+      );
+      for (const bucket of mediaBuckets) {
+        for (const folder of folders) {
+          const ok = await removeStorageFolderRecursive(bucket, `${uid}/${folder}`);
+          if (ok) sweptDirectly = true;
+        }
+      }
+      if (cleanType === 'form_analysis') {
+        try {
+          await supabase.from('form_analyses').delete().eq('user_id', uid);
+          sweptDirectly = true;
+        } catch {
+          // ignore if table absent or RLS blocks direct delete
+        }
+      }
+    }
+  } catch {
+    // fall through to backend cleanup
+  }
+
+  try {
+    const serverOk = await sendServerCleanup(
+      activeSession?.access_token || '',
+      activeSession?.refresh_token || ''
+    );
+    if (serverOk) return true;
+  } catch {
+    // non-fatal if offline
   }
 
   return sweptDirectly;
@@ -4640,8 +4829,10 @@ export const supabaseApi = {
               }
             }
             if (!metaUpdated) {
+              const nativeRefresh = readNativeSupabaseStorageSession()?.refresh_token || '';
               const headers = await getAuthenticatedServerHeaders({}, activeSession?.access_token || '');
               const refreshTok =
+                nativeRefresh ||
                 activeSession?.refresh_token ||
                 (typeof localStorage !== 'undefined' ? localStorage.getItem('washek_refresh_token') || '' : '');
               const metaRes = await fetch('/api/auth/update-metadata', {
@@ -5393,6 +5584,7 @@ export const supabaseApi = {
     uploadFile,
     deleteFile,
     cleanupOldAvatars,
+    cleanupEphemeral,
     purgeUserFiles,
     createSignedUrl,
     createSignedUrls,

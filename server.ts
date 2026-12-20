@@ -10063,11 +10063,141 @@ function getServerStoragePath(value: any): string | null {
   }
 }
 
+const KNOWN_MEDIA_BUCKETS = new Set(['user-media', 'washek-media', 'media', 'avatars']);
+
+function getKnownStorageBuckets(extraBuckets: string[] = []): string[] {
+  const envBucket = process.env.VITE_SUPABASE_MEDIA_BUCKET || process.env.SUPABASE_MEDIA_BUCKET || 'user-media';
+  return Array.from(new Set([envBucket, 'user-media', 'washek-media', 'media', 'avatars', ...extraBuckets].filter(Boolean)));
+}
+
+function stripKnownStorageBucketPrefix(cleanPath: string, extraBuckets: string[] = []): string {
+  let out = String(cleanPath || '').trim().replace(/^\/+/, '');
+  if (!out) return '';
+  const allBuckets = new Set([...Array.from(KNOWN_MEDIA_BUCKETS), ...getKnownStorageBuckets(extraBuckets)]);
+  const firstSlash = out.indexOf('/');
+  if (firstSlash > 0) {
+    const firstSeg = out.slice(0, firstSlash);
+    if (allBuckets.has(firstSeg)) {
+      out = out.slice(firstSlash + 1).replace(/^\/+/, '');
+    }
+  }
+  return out;
+}
+
 function isOwnedStoragePath(cleanPath: string, uid: string, rawUserId: string): boolean {
   if (!cleanPath || !uid) return false;
-  const firstSegment = cleanPath.split('/')[0];
+  const normalized = stripKnownStorageBucketPrefix(cleanPath);
+  if (!normalized || normalized.includes('..')) return false;
+  const firstSegment = normalized.split('/')[0];
   if (!firstSegment) return false;
   return firstSegment === uid || (Boolean(rawUserId) && firstSegment === rawUserId);
+}
+
+function isSafeProgressPhotoExclusion(cleanPath: string): boolean {
+  const lower = String(cleanPath || '').toLowerCase();
+  return lower.includes('/progress-photos/') || lower.includes('/progress_photos/') || lower.startsWith('progress-photos/') || lower.startsWith('progress_photos/');
+}
+
+async function listAndDeleteStoragePrefixRecursive(
+  db: any,
+  bucket: string,
+  folderPrefix: string,
+  options: { keepInBucket?: string | null; maxDepth?: number; depth?: number; excludeProgressPhotos?: boolean } = {}
+): Promise<{ removedCount: number; remainingCount: number }> {
+  const cleanPrefix = String(folderPrefix || '').trim().replace(/^\/+|\/+$/g, '');
+  if (!cleanPrefix || cleanPrefix.includes('..')) {
+    return { removedCount: 0, remainingCount: 0 };
+  }
+  if (options.excludeProgressPhotos && isSafeProgressPhotoExclusion(cleanPrefix)) {
+    return { removedCount: 0, remainingCount: 0 };
+  }
+  const depth = options.depth || 0;
+  const maxDepth = options.maxDepth ?? 4;
+  if (depth > maxDepth) {
+    return { removedCount: 0, remainingCount: 0 };
+  }
+
+  let removedCount = 0;
+  const toDelete: string[] = [];
+  const subFolders: string[] = [];
+  const pageSize = 200;
+  let offset = 0;
+
+  while (true) {
+    try {
+      const { data: items, error } = await db.storage.from(bucket).list(cleanPrefix, { limit: pageSize, offset });
+      if (error || !Array.isArray(items) || items.length === 0) break;
+      for (const item of items) {
+        const name = String(item?.name || '').trim();
+        if (!name || name === '.' || name === '..' || name.includes('/')) continue;
+        const fullPath = `${cleanPrefix}/${name}`;
+        if (options.excludeProgressPhotos && isSafeProgressPhotoExclusion(fullPath)) continue;
+        if (!item?.id) {
+          subFolders.push(fullPath);
+        } else if (!options.keepInBucket || fullPath !== options.keepInBucket) {
+          toDelete.push(fullPath);
+        }
+      }
+      if (items.length < pageSize) break;
+      offset += pageSize;
+    } catch {
+      break;
+    }
+  }
+
+  for (let i = 0; i < toDelete.length; i += 100) {
+    const chunk = toDelete.slice(i, i + 100);
+    try {
+      const { data: removed, error: remErr } = await db.storage.from(bucket).remove(chunk);
+      if (!remErr && Array.isArray(removed)) {
+        removedCount += removed.length;
+      }
+    } catch {
+      // ignore missing bucket/file
+    }
+  }
+
+  let remainingCount = 0;
+  for (const sub of subFolders) {
+    const subRes = await listAndDeleteStoragePrefixRecursive(db, bucket, sub, {
+      ...options,
+      depth: depth + 1,
+    });
+    removedCount += subRes.removedCount;
+    remainingCount += subRes.remainingCount;
+  }
+
+  // Verify and perform one retry pass for any files still listed in this prefix
+  if (toDelete.length > 0) {
+    try {
+      const { data: leftoverItems, error: verifyErr } = await db.storage.from(bucket).list(cleanPrefix, { limit: pageSize });
+      if (!verifyErr && Array.isArray(leftoverItems)) {
+        const leftovers = leftoverItems
+          .filter((item: any) => Boolean(item?.id && item?.name))
+          .map((item: any) => `${cleanPrefix}/${String(item.name).trim()}`)
+          .filter((fullPath: string) => (!options.keepInBucket || fullPath !== options.keepInBucket))
+          .filter((fullPath: string) => !(options.excludeProgressPhotos && isSafeProgressPhotoExclusion(fullPath)));
+        if (leftovers.length > 0) {
+          const { data: retryRemoved } = await db.storage.from(bucket).remove(leftovers.slice(0, 100));
+          if (Array.isArray(retryRemoved)) {
+            removedCount += retryRemoved.length;
+          }
+          const { data: afterRetry } = await db.storage.from(bucket).list(cleanPrefix, { limit: pageSize });
+          if (Array.isArray(afterRetry)) {
+            remainingCount += afterRetry
+              .filter((item: any) => Boolean(item?.id && item?.name))
+              .map((item: any) => `${cleanPrefix}/${String(item.name).trim()}`)
+              .filter((fullPath: string) => (!options.keepInBucket || fullPath !== options.keepInBucket))
+              .length;
+          }
+        }
+      }
+    } catch {
+      // ignore verify probe error
+    }
+  }
+
+  return { removedCount, remainingCount };
 }
 
 app.post('/api/storage/upload', async (req, res) => {
@@ -10351,7 +10481,13 @@ app.post('/api/storage/delete', async (req, res) => {
       ? req.body.paths
       : [req.body?.path || req.body?.value];
     const cleanPaths = Array.from(
-      new Set(rawList.map((v: any) => getServerStoragePath(v)).filter(Boolean))
+      new Set(
+        rawList
+          .map((v: any) => getServerStoragePath(v))
+          .filter(Boolean)
+          .map((p: any) => stripKnownStorageBucketPrefix(String(p)))
+          .filter(Boolean)
+      )
     ) as string[];
 
     if (cleanPaths.length === 0) {
@@ -10437,25 +10573,69 @@ app.post('/api/storage/cleanup-avatars', async (req, res) => {
     }
 
     const keepRaw = req.body?.keepPath ? getServerStoragePath(req.body.keepPath) : null;
-    const keepClean = keepRaw && isOwnedStoragePath(keepRaw, identity.uid, identity.rawUserId) ? keepRaw : null;
-    const previousRaw = req.body?.previousPath ? getServerStoragePath(req.body.previousPath) : null;
-    const previousClean =
-      previousRaw && isOwnedStoragePath(previousRaw, identity.uid, identity.rawUserId) ? previousRaw : null;
+    const keepNormalized = keepRaw ? stripKnownStorageBucketPrefix(keepRaw) : null;
+    const keepClean =
+      keepNormalized && isOwnedStoragePath(keepNormalized, identity.uid, identity.rawUserId) ? keepNormalized : null;
+
+    const rawPreviousCandidates: any[] = [];
+    if (req.body?.previousPath) rawPreviousCandidates.push(req.body.previousPath);
+    if (Array.isArray(req.body?.previousPaths)) rawPreviousCandidates.push(...req.body.previousPaths);
 
     const envBucket = process.env.VITE_SUPABASE_MEDIA_BUCKET || process.env.SUPABASE_MEDIA_BUCKET || 'user-media';
     const mediaBuckets = Array.from(new Set([envBucket, 'user-media', 'washek-media', 'media'].filter(Boolean)));
+    const allBuckets = Array.from(new Set([...mediaBuckets, 'avatars']));
     const ownerIds = Array.from(
       new Set([identity.uid, isValidUUID(identity.rawUserId) ? identity.rawUserId : ''].filter(Boolean))
+    );
+
+    // When deleting avatar (keepClean === null), also check any stale path still on profile or auth metadata
+    if (!keepClean) {
+      try {
+        const { data: prof } = await db
+          .from('profiles')
+          .select('avatar_url')
+          .eq('id', identity.uid)
+          .maybeSingle();
+        if (prof?.avatar_url) rawPreviousCandidates.push(prof.avatar_url);
+      } catch {
+        // ignore profile lookup error
+      }
+      if (identity.adminDb) {
+        try {
+          const { data: authData } = await identity.adminDb.auth.admin.getUserById(identity.uid);
+          const metaAvatar = authData?.user?.user_metadata?.avatar_url;
+          if (metaAvatar) rawPreviousCandidates.push(metaAvatar);
+        } catch {
+          // ignore auth lookup error
+        }
+      }
+    }
+
+    const previousPaths = Array.from(
+      new Set(
+        rawPreviousCandidates
+          .map((val) => getServerStoragePath(val))
+          .filter(Boolean)
+          .map((p) => stripKnownStorageBucketPrefix(String(p)))
+          .filter(
+            (p) =>
+              Boolean(p) &&
+              p !== keepClean &&
+              !isSafeProgressPhotoExclusion(p) &&
+              isOwnedStoragePath(p, identity.uid, identity.rawUserId)
+          )
+      )
     );
 
     const normalizeTargetForBucket = (p: string, bucket: string) =>
       p.startsWith(`${bucket}/`) ? p.slice(bucket.length + 1) : p;
 
     let removedCount = 0;
+    let remainingCount = 0;
 
-    // 1. Delete explicit previous avatar path across all media buckets + avatars bucket
-    if (previousClean && previousClean !== keepClean) {
-      for (const bucket of [...mediaBuckets, 'avatars']) {
+    // 1. Delete explicit previous avatar paths across all media buckets + avatars bucket
+    for (const previousClean of previousPaths) {
+      for (const bucket of allBuckets) {
         const target = normalizeTargetForBucket(previousClean, bucket);
         try {
           const { data: removed, error } = await db.storage.from(bucket).remove([target]);
@@ -10466,42 +10646,173 @@ app.post('/api/storage/cleanup-avatars', async (req, res) => {
       }
     }
 
-    // 2. Sweep any stale avatar objects inside ${uid}/avatars in mediaBuckets AND ${uid} in avatars bucket
-    const listAndDeleteFolder = async (bucket: string, folderPrefix: string) => {
-      try {
-        const { data: items, error } = await db.storage.from(bucket).list(folderPrefix, { limit: 200 });
-        if (error || !Array.isArray(items) || items.length === 0) return;
-        const keepInBucket = keepClean ? normalizeTargetForBucket(keepClean, bucket) : null;
-        const toDelete = items
-          .filter((item: any) => Boolean(item?.id && item?.name))
-          .map((item: any) => `${folderPrefix}/${item.name}`)
-          .filter((fullPath: string) => !keepInBucket || fullPath !== keepInBucket);
-        if (toDelete.length > 0) {
-          const { data: removed, error: remErr } = await db.storage.from(bucket).remove(toDelete);
-          if (!remErr && Array.isArray(removed)) {
-            removedCount += removed.length;
-          }
-        }
-      } catch {
-        // ignore missing bucket/folder
-      }
-    };
-
+    // 2. Recursively sweep paginated avatar objects inside ${ownerId}/avatars in mediaBuckets AND ${ownerId} in avatars bucket
     for (const ownerId of ownerIds) {
       for (const bucket of mediaBuckets) {
-        await listAndDeleteFolder(bucket, `${ownerId}/avatars`);
+        const keepInBucket = keepClean ? normalizeTargetForBucket(keepClean, bucket) : null;
+        const sweepRes = await listAndDeleteStoragePrefixRecursive(db, bucket, `${ownerId}/avatars`, {
+          keepInBucket,
+          excludeProgressPhotos: true,
+        });
+        removedCount += sweepRes.removedCount;
+        remainingCount += sweepRes.remainingCount;
       }
-      await listAndDeleteFolder('avatars', ownerId);
-      await listAndDeleteFolder('avatars', `${ownerId}/avatars`);
+      const keepInAvatars = keepClean ? normalizeTargetForBucket(keepClean, 'avatars') : null;
+      const avatarsRootRes = await listAndDeleteStoragePrefixRecursive(db, 'avatars', ownerId, {
+        keepInBucket: keepInAvatars,
+        excludeProgressPhotos: true,
+      });
+      removedCount += avatarsRootRes.removedCount;
+      remainingCount += avatarsRootRes.remainingCount;
     }
 
     return res.json({
       success: true,
       removedCount,
+      remainingCount,
       ...(identity.recoveredSession ? { recoveredSession: identity.recoveredSession } : {}),
     });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err?.message || 'Failed to clean up avatars.' });
+  }
+});
+
+const EPHEMERAL_CLEANUP_FOLDERS: Record<'form_analysis' | 'food_scan', string[]> = {
+  form_analysis: ['form-analysis', 'form_analyses', 'form-lab', 'formlab'],
+  food_scan: ['food-scan', 'food-scans', 'food-barcode', 'nutrition-scans'],
+};
+
+function isAllowedEphemeralPath(cleanPath: string, type: 'form_analysis' | 'food_scan'): boolean {
+  if (!cleanPath || isSafeProgressPhotoExclusion(cleanPath)) return false;
+  const parts = cleanPath.split('/').filter(Boolean);
+  if (parts.length < 2) return false;
+  const folder = parts[1].toLowerCase();
+  return EPHEMERAL_CLEANUP_FOLDERS[type].includes(folder);
+}
+
+app.post('/api/storage/cleanup-ephemeral', async (req, res) => {
+  try {
+    const identity = await resolveVerifiedServerIdentity(req);
+    if (!identity.verified || !identity.uid) {
+      return res.status(401).json({ success: false, error: 'Authentication required.' });
+    }
+    const db = identity.adminDb || identity.userClient;
+    if (!db) {
+      return res.status(401).json({
+        success: false,
+        code: 'SUPABASE_SESSION_EXPIRED',
+        error: 'Cloud storage is reconnecting. Please try again in a moment.',
+      });
+    }
+
+    const rawType = String(req.body?.type || '').trim().toLowerCase();
+    if (rawType !== 'form_analysis' && rawType !== 'food_scan') {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid cleanup type. Must be form_analysis or food_scan.',
+      });
+    }
+    const cleanupType = rawType as 'form_analysis' | 'food_scan';
+    const folders = EPHEMERAL_CLEANUP_FOLDERS[cleanupType];
+
+    const envBucket = process.env.VITE_SUPABASE_MEDIA_BUCKET || process.env.SUPABASE_MEDIA_BUCKET || 'user-media';
+    const mediaBuckets = Array.from(new Set([envBucket, 'user-media', 'washek-media', 'media'].filter(Boolean)));
+    const ownerIds = Array.from(
+      new Set([identity.uid, isValidUUID(identity.rawUserId) ? identity.rawUserId : ''].filter(Boolean))
+    );
+
+    const rawPaths = Array.isArray(req.body?.paths) ? req.body.paths : [];
+    const candidatePaths = new Set<string>();
+    for (const rawVal of rawPaths) {
+      const parsed = getServerStoragePath(rawVal);
+      if (!parsed) continue;
+      const clean = stripKnownStorageBucketPrefix(parsed);
+      if (
+        clean &&
+        !isSafeProgressPhotoExclusion(clean) &&
+        isOwnedStoragePath(clean, identity.uid, identity.rawUserId) &&
+        isAllowedEphemeralPath(clean, cleanupType)
+      ) {
+        candidatePaths.add(clean);
+      }
+    }
+
+    let removedStorageCount = 0;
+    let remainingStorageCount = 0;
+    let removedRowsCount = 0;
+
+    // For Form Analysis, collect any storage paths referenced in form_analyses rows and delete those rows
+    // (strictly scoped to the authenticated user; progress_photos is never touched).
+    if (cleanupType === 'form_analysis') {
+      try {
+        const { data: rows } = await db
+          .from('form_analyses')
+          .select('id, video_url')
+          .eq('user_id', identity.uid);
+        if (Array.isArray(rows) && rows.length > 0) {
+          for (const row of rows) {
+            const parsed = getServerStoragePath(row?.video_url);
+            if (!parsed) continue;
+            const clean = stripKnownStorageBucketPrefix(parsed);
+            if (
+              clean &&
+              !isSafeProgressPhotoExclusion(clean) &&
+              isOwnedStoragePath(clean, identity.uid, identity.rawUserId) &&
+              !clean.includes('/avatars/')
+            ) {
+              candidatePaths.add(clean);
+            }
+          }
+          const { data: deletedRows, error: delErr } = await db
+            .from('form_analyses')
+            .delete()
+            .eq('user_id', identity.uid)
+            .select('id');
+          if (!delErr && Array.isArray(deletedRows)) {
+            removedRowsCount = deletedRows.length;
+          }
+        }
+      } catch {
+        // ignore missing table/column error
+      }
+    }
+
+    // Delete explicit owned ephemeral paths across candidate media buckets
+    for (const cleanPath of candidatePaths) {
+      for (const bucket of mediaBuckets) {
+        const target = cleanPath.startsWith(`${bucket}/`) ? cleanPath.slice(bucket.length + 1) : cleanPath;
+        try {
+          const { data: removed, error } = await db.storage.from(bucket).remove([target]);
+          if (!error && Array.isArray(removed)) removedStorageCount += removed.length;
+        } catch {
+          // ignore missing bucket/file
+        }
+      }
+    }
+
+    // Recursively sweep owned ephemeral folders (never touches progress-photos or avatars)
+    for (const ownerId of ownerIds) {
+      for (const bucket of mediaBuckets) {
+        for (const folder of folders) {
+          const sweepRes = await listAndDeleteStoragePrefixRecursive(db, bucket, `${ownerId}/${folder}`, {
+            excludeProgressPhotos: true,
+          });
+          removedStorageCount += sweepRes.removedCount;
+          remainingStorageCount += sweepRes.remainingCount;
+        }
+      }
+    }
+
+    return res.json({
+      success: true,
+      type: cleanupType,
+      removedStorageCount,
+      removedRowsCount,
+      remainingStorageCount,
+      ...(identity.recoveredSession ? { recoveredSession: identity.recoveredSession } : {}),
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to clean up temporary files.' });
   }
 });
 

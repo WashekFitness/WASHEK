@@ -139,9 +139,6 @@ export default function FoodEditModal({
           meal_type:
             defaultMealType ||
             'snack',
-
-          image_url:
-            imageUrl,
         },
       ]
     );

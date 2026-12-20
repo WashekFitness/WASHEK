@@ -1,4 +1,4 @@
-import { useState, useRef } from 'react';
+import { useState, useRef, useEffect } from 'react';
 
 import {
   Camera,
@@ -797,6 +797,41 @@ export default function FoodScanner({
       null
     );
 
+  const hasScanRef = useRef(false);
+  const scanPathsRef = useRef([]);
+  const scanCleanupSentRef = useRef(false);
+
+  const triggerFoodScanCleanup = ({ keepalive = false } = {}) => {
+    const paths = Array.isArray(scanPathsRef.current) ? scanPathsRef.current : [];
+    if (!hasScanRef.current && paths.length === 0) return;
+    if (keepalive && scanCleanupSentRef.current) return;
+    if (keepalive) scanCleanupSentRef.current = true;
+    hasScanRef.current = false;
+    scanPathsRef.current = [];
+    supabaseApi.storage
+      .cleanupEphemeral?.('food_scan', {
+        paths,
+        keepalive,
+      })
+      ?.catch?.(() => false);
+  };
+
+  useEffect(() => {
+    supabaseApi.storage.cleanupEphemeral?.('food_scan')?.catch?.(() => false);
+
+    const handleLeave = () => {
+      if (hasScanRef.current || scanPathsRef.current.length > 0) {
+        triggerFoodScanCleanup({ keepalive: true });
+      }
+    };
+
+    window.addEventListener('pagehide', handleLeave);
+    return () => {
+      window.removeEventListener('pagehide', handleLeave);
+      handleLeave();
+    };
+  }, []);
+
 
   /*
    * ----------------------------------------------------------
@@ -1075,6 +1110,12 @@ export default function FoodScanner({
          * ------------------------------------------------------
  */
 
+        hasScanRef.current = true;
+        scanCleanupSentRef.current = false;
+        if (typeof imageUrl === 'string' && !imageUrl.startsWith('data:') && !imageUrl.startsWith('blob:')) {
+          scanPathsRef.current = [imageUrl];
+        }
+
         setPendingFoods(
           {
             foods: foods.map((f) => ({
@@ -1183,6 +1224,11 @@ export default function FoodScanner({
           const directFood = await lookupOpenFoodFactsBarcode(detectedBarcode);
           if (directFood) {
             saveFoodMemory([directFood]);
+            hasScanRef.current = true;
+            scanCleanupSentRef.current = false;
+            if (typeof imageUrl === 'string' && !imageUrl.startsWith('data:') && !imageUrl.startsWith('blob:')) {
+              scanPathsRef.current = [imageUrl];
+            }
             setPendingFoods({
               foods: [
                 {
@@ -1309,6 +1355,12 @@ export default function FoodScanner({
         );
 
 
+        hasScanRef.current = true;
+        scanCleanupSentRef.current = false;
+        if (typeof imageUrl === 'string' && !imageUrl.startsWith('data:') && !imageUrl.startsWith('blob:')) {
+          scanPathsRef.current = [imageUrl];
+        }
+
         setPendingFoods(
           {
             foods: foods.map((f) => ({
@@ -1424,6 +1476,8 @@ export default function FoodScanner({
       }
 
 
+      triggerFoodScanCleanup();
+
       setPendingFoods(
         null
       );
@@ -1442,6 +1496,8 @@ export default function FoodScanner({
 
   const handleCancel =
     () => {
+      triggerFoodScanCleanup();
+
       setPendingFoods(
         null
       );

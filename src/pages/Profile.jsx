@@ -248,12 +248,18 @@ export default function Profile() {
     } catch {
       cachedPreviousSrc = null;
     }
-    const previousAvatar =
-      user?.avatar_url ||
-      user?.photo_url ||
-      authUser?.avatar_url ||
-      authUser?.photo_url ||
-      (cachedPreviousSrc && cachedPreviousSrc !== 'pending' ? cachedPreviousSrc : null);
+    const previousAvatarCandidates = Array.from(
+      new Set(
+        [
+          user?.avatar_url,
+          user?.photo_url,
+          authUser?.avatar_url,
+          authUser?.photo_url,
+          cachedPreviousSrc && cachedPreviousSrc !== 'pending' ? cachedPreviousSrc : null,
+        ].filter(Boolean)
+      )
+    );
+    const previousAvatar = previousAvatarCandidates[0] || null;
 
     avatarUploadInFlightRef.current = true;
 
@@ -305,6 +311,7 @@ export default function Profile() {
         .cleanupOldAvatars?.({
           keepPath: nextAvatarField,
           previousPath: previousAvatar,
+          previousPaths: previousAvatarCandidates,
         })
         .catch(() => false);
 
@@ -326,12 +333,18 @@ export default function Profile() {
     } catch {
       cachedPreviousSrc = null;
     }
-    const previousAvatar =
-      user?.avatar_url ||
-      user?.photo_url ||
-      authUser?.avatar_url ||
-      authUser?.photo_url ||
-      (cachedPreviousSrc && cachedPreviousSrc !== 'pending' ? cachedPreviousSrc : null);
+    const previousAvatarCandidates = Array.from(
+      new Set(
+        [
+          user?.avatar_url,
+          user?.photo_url,
+          authUser?.avatar_url,
+          authUser?.photo_url,
+          cachedPreviousSrc && cachedPreviousSrc !== 'pending' ? cachedPreviousSrc : null,
+        ].filter(Boolean)
+      )
+    );
+    const previousAvatar = previousAvatarCandidates[0] || null;
 
     try {
       localStorage.setItem('washek_avatar_explicitly_removed', 'true');
@@ -357,20 +370,25 @@ export default function Profile() {
     setAvatarUrl(null);
     window.dispatchEvent(new CustomEvent('washek_avatar_changed', { detail: { avatarUrl: null } }));
 
-    if (user?.id) {
+    if (user?.id || authUser?.id) {
       try {
+        await supabaseApi.auth.updateMe({ avatar_url: null, photo_url: null });
         await supabaseApi.storage
           .cleanupOldAvatars?.({
             keepPath: null,
             previousPath: previousAvatar,
+            previousPaths: previousAvatarCandidates,
           })
           .catch(() => false);
-        await supabaseApi.auth.updateMe({ avatar_url: null, photo_url: null });
       } catch (err) {
         toast.error(err?.message || 'Could not remove profile picture in cloud.');
       }
-    } else if (previousAvatar && !String(previousAvatar).startsWith('data:') && !String(previousAvatar).startsWith('blob:')) {
-      await supabaseApi.storage.deleteFile?.(previousAvatar).catch(() => {});
+    } else if (previousAvatarCandidates.length > 0) {
+      await Promise.all(
+        previousAvatarCandidates
+          .filter((p) => !String(p).startsWith('data:') && !String(p).startsWith('blob:'))
+          .map((p) => supabaseApi.storage.deleteFile?.(p).catch(() => {}))
+      );
     }
   };
 

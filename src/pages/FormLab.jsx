@@ -815,6 +815,11 @@ export default function FormLab() {
   const containerRef =
     useRef(null);
 
+  const videoUrlRef = useRef(null);
+  const videoPathRef = useRef(null);
+  const hasResultRef = useRef(false);
+  const cleanupSentRef = useRef(false);
+
   const [
     searchParams,
     setSearchParams,
@@ -826,6 +831,55 @@ export default function FormLab() {
       'step'
     ) ||
     'select';
+
+  useEffect(() => {
+    videoUrlRef.current = videoUrl;
+  }, [videoUrl]);
+
+  useEffect(() => {
+    videoPathRef.current = videoPath;
+  }, [videoPath]);
+
+  useEffect(() => {
+    hasResultRef.current = Boolean(result);
+    if (result) {
+      cleanupSentRef.current = false;
+    }
+  }, [result]);
+
+  useEffect(() => {
+    // Sweep any orphaned Form Analysis files/rows from a previous interrupted session
+    supabaseApi.storage.cleanupEphemeral?.('form_analysis')?.catch?.(() => false);
+
+    const handleLeave = () => {
+      const currentPath = videoPathRef.current;
+      const hasRemotePath =
+        Boolean(currentPath) && !String(currentPath).startsWith('local/');
+      if ((hasResultRef.current || hasRemotePath) && !cleanupSentRef.current) {
+        cleanupSentRef.current = true;
+        supabaseApi.storage
+          .cleanupEphemeral?.('form_analysis', {
+            paths: hasRemotePath ? [currentPath] : [],
+            keepalive: true,
+          })
+          ?.catch?.(() => false);
+      }
+    };
+
+    window.addEventListener('pagehide', handleLeave);
+    return () => {
+      window.removeEventListener('pagehide', handleLeave);
+      const url = videoUrlRef.current;
+      if (url && String(url).startsWith('blob:')) {
+        try {
+          URL.revokeObjectURL(url);
+        } catch {
+          // ignore
+        }
+      }
+      handleLeave();
+    };
+  }, []);
 
   /*
    * Ensure page is scrolled to top and fully visible whenever
@@ -1676,6 +1730,17 @@ export default function FormLab() {
 
   const reset =
     () => {
+      const currentPath = videoPathRef.current || videoPath;
+      const hasRemotePath = Boolean(currentPath) && !String(currentPath).startsWith('local/');
+      if (hasResultRef.current || result || hasRemotePath) {
+        cleanupSentRef.current = true;
+        supabaseApi.storage
+          .cleanupEphemeral?.('form_analysis', {
+            paths: hasRemotePath ? [currentPath] : [],
+          })
+          ?.catch?.(() => false);
+      }
+
       if (videoUrl && videoUrl.startsWith('blob:')) {
         try {
           URL.revokeObjectURL(videoUrl);
@@ -2255,6 +2320,16 @@ export default function FormLab() {
                 variant="outline"
                 className="w-full h-11"
                 onClick={() => {
+                  const currentPath = videoPathRef.current || videoPath;
+                  const hasRemotePath = Boolean(currentPath) && !String(currentPath).startsWith('local/');
+                  if (hasResultRef.current || result || hasRemotePath) {
+                    cleanupSentRef.current = true;
+                    supabaseApi.storage
+                      .cleanupEphemeral?.('form_analysis', {
+                        paths: hasRemotePath ? [currentPath] : [],
+                      })
+                      ?.catch?.(() => false);
+                  }
 
                   setResult(
                     null
