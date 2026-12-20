@@ -123,7 +123,7 @@ export default function Terms() {
               <strong>Automatic Renewal Disclosure:</strong> Paid plans automatically renew each month at the displayed tier rate until canceled. By confirming checkout, you authorize Stripe and {LEGAL_CONFIG.entityName} to charge your chosen payment method on a recurring monthly basis.
             </li>
             <li>
-              <strong>7-Day Free Trial:</strong> Eligible first-time subscribers receive a 7-day free trial ($0 today), after which the regular monthly rate automatically charges unless canceled before the trial ends. One free trial per athlete; we may verify eligibility using account and billing records.
+              <strong>7-Day Free Trial:</strong> Eligible subscribers receive a 7-day free trial ($0 today) once per paid plan tier (Progress, Performance, and Elite — up to one 7-day trial per tier per athlete), after which the regular monthly rate automatically charges unless canceled before the trial ends. Previously used tiers remain ineligible for a second trial, and we verify eligibility using account and Stripe billing records.
             </li>
             <li>
               <strong>Monthly Coach Kael Quotas:</strong> Monthly message allowances scale by tier (Free: 100, Progress: 300, Performance: 800, Elite: 2,000) and reset on the 1st of each calendar month based on your configured timezone.

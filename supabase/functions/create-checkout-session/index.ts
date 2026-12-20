@@ -161,6 +161,10 @@ async function getAuthenticatedUser(
     return adminVerifiedUser
   }
 
+  if (adminError) {
+    console.warn('[CHECKOUT] supabaseAdmin.auth.getUser rejected token:', adminError.message)
+  }
+
   if (SUPABASE_ANON_KEY) {
     const supabaseUserClient = createClient(
       SUPABASE_URL,
@@ -186,9 +190,13 @@ async function getAuthenticatedUser(
     if (!error && user) {
       return user
     }
+    if (error) {
+      console.warn('[CHECKOUT] supabaseUserClient.auth.getUser rejected token:', error.message)
+    }
   }
 
-  throw new Error('Unauthorized')
+  const reason = adminError?.message || 'Unauthorized'
+  throw new Error(`Unauthorized: ${reason}`)
 }
 
 async function stripeRequest(
@@ -264,6 +272,9 @@ async function getProfile(userId: string) {
         'stripe_price_id',
         'has_used_trial',
         'trial_used',
+        'trial_used_progress',
+        'trial_used_performance',
+        'trial_used_elite',
         'subscription_cancelled_at',
         'subscription_grace_until',
         'subscription_updated_at',
@@ -273,7 +284,30 @@ async function getProfile(userId: string) {
     .maybeSingle()
 
   if (error) {
-    // Graceful fallback if optional trial columns are not yet present in profiles
+    // Graceful fallback if optional per-plan trial columns are not yet present in profiles
+    const { data: midData, error: midError } = await supabaseAdmin
+      .from('profiles')
+      .select(
+        [
+          'subscription_plan',
+          'subscription_status',
+          'stripe_subscription_id',
+          'stripe_customer_id',
+          'stripe_price_id',
+          'has_used_trial',
+          'trial_used',
+          'subscription_cancelled_at',
+          'subscription_grace_until',
+          'subscription_updated_at',
+        ].join(','),
+      )
+      .eq('id', userId)
+      .maybeSingle()
+
+    if (!midError) {
+      return midData
+    }
+
     const { data: baseData, error: baseError } = await supabaseAdmin
       .from('profiles')
       .select(
@@ -374,6 +408,110 @@ function getPlanFromPriceId(
   }
 
   return null
+}
+
+function trialFieldForPlan(plan: Plan): 'trial_used_progress' | 'trial_used_performance' | 'trial_used_elite' {
+  if (plan === 'performance') return 'trial_used_performance'
+  if (plan === 'elite') return 'trial_used_elite'
+  return 'trial_used_progress'
+}
+
+function resolvePlanSyncFromSub(sub: any): Plan | null {
+  const metaPlan = String(sub?.metadata?.plan || '').toLowerCase().trim()
+  if (VALID_PLANS.has(metaPlan)) {
+    return metaPlan as Plan
+  }
+  const priceObj = sub?.items?.data?.[0]?.price || null
+  const priceId = typeof priceObj === 'string' ? priceObj : priceObj?.id
+  const fromId = getPlanFromPriceId(priceId)
+  if (fromId) return fromId
+  const unitAmount = priceObj?.unit_amount
+  if (unitAmount === 999) return 'progress'
+  if (unitAmount === 1799) return 'performance'
+  if (unitAmount === 3499) return 'elite'
+  const prodObj = priceObj?.product
+  const text = `${typeof prodObj === 'object' && prodObj?.name ? prodObj.name : ''} ${priceObj?.nickname || ''} ${priceObj?.lookup_key || ''}`.toLowerCase()
+  if (text.includes('elite')) return 'elite'
+  if (text.includes('performance')) return 'performance'
+  if (text.includes('progress')) return 'progress'
+  return null
+}
+
+async function resolveTrialUsedByPlan(params: {
+  profile: any
+  customerId: string | null
+  email?: string | null
+}): Promise<Record<Plan, boolean>> {
+  const { profile, customerId, email } = params
+  const profilePlanRaw = String(profile?.subscription_plan || '').toLowerCase().trim()
+  const profilePricePlan = getPlanFromPriceId(profile?.stripe_price_id)
+
+  const used: Record<Plan, boolean> = {
+    progress: Boolean(
+      profile?.trial_used_progress ||
+        profilePlanRaw === 'progress' ||
+        profilePricePlan === 'progress',
+    ),
+    performance: Boolean(
+      profile?.trial_used_performance ||
+        profilePlanRaw === 'performance' ||
+        profilePricePlan === 'performance',
+    ),
+    elite: Boolean(
+      profile?.trial_used_elite ||
+        profilePlanRaw === 'elite' ||
+        profilePricePlan === 'elite',
+    ),
+  }
+
+  // Inspect Stripe subscription history for this customer when a Stripe customer exists
+  // or when this account already shows canceled/legacy trial state (never sweeps unrelated brand-new accounts).
+  const candidateCustomerIds = new Set<string>()
+  if (customerId && customerId.startsWith('cus_')) {
+    candidateCustomerIds.add(customerId)
+  }
+
+  const hasAccountPriorBillingSignal = Boolean(
+    customerId ||
+      profile?.stripe_subscription_id ||
+      profile?.has_used_trial ||
+      profile?.trial_used ||
+      profile?.subscription_status === 'canceled',
+  )
+
+  const cleanEmail = String(email || '').toLowerCase().trim()
+  if (hasAccountPriorBillingSignal && candidateCustomerIds.size === 0 && cleanEmail) {
+    try {
+      const custRes = await stripeRequest(
+        `customers?email=${encodeURIComponent(cleanEmail)}&limit=10`,
+      )
+      for (const c of custRes?.data || []) {
+        if (c?.id && !c.deleted) {
+          candidateCustomerIds.add(c.id)
+        }
+      }
+    } catch {
+      // non-fatal
+    }
+  }
+
+  for (const cid of candidateCustomerIds) {
+    try {
+      const subsRes = await stripeRequest(
+        `subscriptions?customer=${encodeURIComponent(cid)}&status=all&limit=100&expand[]=data.items.data.price.product`,
+      )
+      for (const sub of subsRes?.data || []) {
+        const subPlan = resolvePlanSyncFromSub(sub)
+        if (subPlan) {
+          used[subPlan] = true
+        }
+      }
+    } catch {
+      // non-fatal
+    }
+  }
+
+  return used
 }
 
 const TIER_EXPECTED_AMOUNTS: Record<Plan, number> = {
@@ -660,6 +798,44 @@ async function createCheckoutSession(params: {
   body.set('payment_method_collection', 'always')
   body.set('managed_payments[enabled]', 'true')
 
+  const triedTaxCodes = new Set<string>()
+  const ensureManagedPaymentsProductTaxCode = async (
+    priceId: string,
+    stripeVersion: string,
+  ): Promise<boolean> => {
+    try {
+      const priceObj = await stripeRequest(
+        `prices/${encodeURIComponent(priceId)}?expand[]=product`,
+        { stripeVersion },
+      )
+      const prodObj = priceObj?.product
+      const prodId = typeof prodObj === 'string' ? prodObj : prodObj?.id
+      const currentTaxCode = typeof prodObj === 'object' ? String(prodObj?.tax_code || '').trim() : ''
+      if (!prodId) return false
+      const candidateTaxCodes = ['txcd_10103000', 'txcd_10103001', 'txcd_10000000']
+      const nextTaxCode = candidateTaxCodes.find(
+        (code) => code !== currentTaxCode && !triedTaxCodes.has(code),
+      )
+      if (!nextTaxCode) return false
+      triedTaxCodes.add(nextTaxCode)
+      const taxBody = new URLSearchParams()
+      taxBody.set('tax_code', nextTaxCode)
+      await stripeRequest(
+        `products/${encodeURIComponent(String(prodId))}`,
+        {
+          method: 'POST',
+          body: taxBody,
+          stripeVersion,
+        },
+      )
+      console.log(`[CHECKOUT] Updated Stripe Product ${prodId} tax_code to ${nextTaxCode} for Managed Payments.`)
+      return true
+    } catch (taxErr: any) {
+      console.warn('[CHECKOUT] Unable to auto-set digital tax_code on Stripe Product:', taxErr?.message || taxErr)
+      return false
+    }
+  }
+
   const createWithCustomerAndPriceFallback = async (stripeVersion: string) => {
     const attemptCreate = async () => {
       try {
@@ -673,7 +849,7 @@ async function createCheckoutSession(params: {
         )
       } catch (err: any) {
         const errMsg = String(err?.message || '')
-        if (customerId && email && /no such customer/i.test(errMsg)) {
+        if (customerId && email && /no such customer|deleted customer|resource_missing/i.test(errMsg)) {
           body.delete('customer')
           body.set('customer_email', email)
           return await stripeRequest(
@@ -689,29 +865,49 @@ async function createCheckoutSession(params: {
       }
     }
 
-    try {
-      return await attemptCreate()
-    } catch (err: any) {
-      const errMsg = String(err?.message || '')
-      if (/price specified is inactive|only accepts active prices|no such price/i.test(errMsg)) {
-        const activePriceId = await resolveActiveStripePriceId(
-          plan,
-          PRICE_IDS[plan],
-          stripeVersion,
-        )
-        if (activePriceId && activePriceId !== body.get('line_items[0][price]')) {
-          console.warn(
-            `[CHECKOUT] Configured price ${PRICE_IDS[plan]} for "${plan}" is inactive/missing; using active Stripe price ${activePriceId}.`,
+    let strippedPaymentMethodCollection = false
+
+    for (let retry = 0; retry < 6; retry++) {
+      try {
+        return await attemptCreate()
+      } catch (err: any) {
+        const errMsg = String(err?.message || '')
+        if (/price specified is inactive|only accepts active prices|no such price/i.test(errMsg)) {
+          const activePriceId = await resolveActiveStripePriceId(
+            plan,
+            PRICE_IDS[plan],
+            stripeVersion,
           )
-          body.set('line_items[0][price]', activePriceId)
-          return await attemptCreate()
+          if (activePriceId && activePriceId !== body.get('line_items[0][price]')) {
+            console.warn(
+              `[CHECKOUT] Configured price ${PRICE_IDS[plan]} for "${plan}" is inactive/missing; using active Stripe price ${activePriceId}.`,
+            )
+            body.set('line_items[0][price]', activePriceId)
+            continue
+          }
+          throw new Error(
+            `The Stripe price for the ${plan} plan (${PRICE_IDS[plan]}) is inactive in Stripe and no active monthly replacement price was found. Activate a monthly price for ${plan} in your Stripe Dashboard.`,
+          )
         }
-        throw new Error(
-          `The Stripe price for the ${plan} plan (${PRICE_IDS[plan]}) is inactive in Stripe and no active monthly replacement price was found. Activate a monthly price for ${plan} in your Stripe Dashboard.`,
-        )
+
+        if (/tax_code|tax code|eligible.*product|digital/i.test(errMsg)) {
+          const activePriceId = String(body.get('line_items[0][price]') || PRICE_IDS[plan])
+          const healedTaxCode = await ensureManagedPaymentsProductTaxCode(activePriceId, stripeVersion)
+          if (healedTaxCode) {
+            continue
+          }
+        }
+
+        if (!strippedPaymentMethodCollection && /payment_method_collection/i.test(errMsg)) {
+          strippedPaymentMethodCollection = true
+          body.delete('payment_method_collection')
+          continue
+        }
+
+        throw err
       }
-      throw err
     }
+    return await attemptCreate()
   }
 
   const versionsToTry = [
@@ -728,7 +924,7 @@ async function createCheckoutSession(params: {
       lastError = err
       const errMsg = String(err?.message || '')
       const isVersionOrParamMismatch =
-        /invalid stripe-version|stripe-version|unknown parameter.*managed_payments|managed_payments.*unknown/i.test(
+        /invalid stripe-version|stripe-version|api version|unrecognized.*version|unknown parameter.*managed_payments|managed_payments.*unknown|managed_payments.*not.*available/i.test(
           errMsg,
         )
       if (!isVersionOrParamMismatch || i === versionsToTry.length - 1) {
@@ -863,6 +1059,7 @@ async function saveVerifiedProfileSubscription(params: {
     ...(email ? { email: String(email).toLowerCase().trim() } : {}),
     has_used_trial: true,
     trial_used: true,
+    [trialFieldForPlan(plan)]: true,
     subscription_grace_until: resolvedGraceUntil,
     subscription_cancelled_at: null,
     subscription_updated_at: now,
@@ -873,15 +1070,68 @@ async function saveVerifiedProfileSubscription(params: {
     .upsert({ id: userId, ...fullUpdate }, { onConflict: 'id' })
 
   if (upErr && (upErr.code === '42703' || /column .* does not exist/i.test(upErr.message || ''))) {
-    const retry = await supabaseAdmin
+    const {
+      trial_used_progress: _p,
+      trial_used_performance: _perf,
+      trial_used_elite: _e,
+      ...legacyFullUpdate
+    } = fullUpdate
+    const midRetry = await supabaseAdmin
       .from('profiles')
-      .upsert({ id: userId, ...baseUpdate }, { onConflict: 'id' })
-    upErr = retry.error
+      .upsert({ id: userId, ...legacyFullUpdate }, { onConflict: 'id' })
+    upErr = midRetry.error
+
+    if (upErr && (upErr.code === '42703' || /column .* does not exist/i.test(upErr.message || ''))) {
+      const retry = await supabaseAdmin
+        .from('profiles')
+        .upsert({ id: userId, ...baseUpdate }, { onConflict: 'id' })
+      upErr = retry.error
+    }
   }
 
   if (upErr) {
     throw new Error(`Failed to save verified subscription: ${upErr.message}`)
   }
+}
+
+async function findUserIdByEmail(email: string): Promise<string | null> {
+  const normalizedEmail = email.toLowerCase().trim()
+  if (!normalizedEmail) return null
+
+  const { data: profileByEmail } = await supabaseAdmin
+    .from('profiles')
+    .select('id')
+    .ilike('email', normalizedEmail)
+    .maybeSingle()
+
+  if (profileByEmail?.id) {
+    return profileByEmail.id
+  }
+
+  const { data: rpcUserId, error: rpcErr } = await supabaseAdmin.rpc('get_user_id_by_email', {
+    p_email: normalizedEmail,
+  })
+  if (!rpcErr && typeof rpcUserId === 'string' && rpcUserId.trim()) {
+    return rpcUserId.trim()
+  }
+
+  let page = 1
+  const perPage = 200
+  while (page <= 10) {
+    const { data, error } = await supabaseAdmin.auth.admin.listUsers({
+      page,
+      perPage,
+    })
+    if (error || !data?.users?.length) break
+    const match = data.users.find(
+      (u) => u.email?.toLowerCase().trim() === normalizedEmail,
+    )
+    if (match?.id) return match.id
+    if (data.users.length < perPage) break
+    page += 1
+  }
+
+  return null
 }
 
 async function syncProfileFromCheckoutSession(
@@ -912,13 +1162,9 @@ async function syncProfileFromCheckoutSession(
   let targetUid = userId || sessionUid || ''
   if (!targetUid && (sessionEmail || userEmail)) {
     const lookupEmail = sessionEmail || userEmail
-    const { data: profByEmail } = await supabaseAdmin
-      .from('profiles')
-      .select('id')
-      .ilike('email', lookupEmail)
-      .maybeSingle()
-    if (profByEmail?.id) {
-      targetUid = profByEmail.id
+    const matchedByEmail = await findUserIdByEmail(lookupEmail)
+    if (matchedByEmail) {
+      targetUid = matchedByEmail
     }
   }
 
@@ -1019,7 +1265,8 @@ async function syncUserSubscriptionFromStripe(
   const isCreatedAfterCancellation = (createdEpochSeconds: unknown) => {
     if (!cancelledAtMs) return true
     const createdMs = Number(createdEpochSeconds || 0) * 1000
-    return createdMs > cancelledAtMs
+    // Stripe stores `created` in whole integer seconds; allow 1000ms tolerance for sub-second rounding
+    return createdMs + 1000 >= cancelledAtMs
   }
 
   const candidateCustomerIds = new Set<string>()
@@ -1272,8 +1519,13 @@ async function syncUserSubscriptionFromStripe(
       ...(firstCustomerId ? { stripe_customer_id: firstCustomerId } : {}),
       updated_at: now,
     }
+    const prevPlanRaw = String(profile?.subscription_plan || '').toLowerCase().trim()
+    const prevPlan = VALID_PLANS.has(prevPlanRaw)
+      ? (prevPlanRaw as Plan)
+      : getPlanFromPriceId(profile?.stripe_price_id)
     const fullDowngrade = {
       ...baseDowngrade,
+      ...(prevPlan ? { [trialFieldForPlan(prevPlan)]: true } : {}),
       subscription_grace_until: null,
       subscription_cancelled_at: now,
       subscription_updated_at: now,
@@ -1283,7 +1535,16 @@ async function syncUserSubscriptionFromStripe(
       .update(fullDowngrade)
       .eq('id', userId)
     if (downErr && (downErr.code === '42703' || /column .* does not exist/i.test(downErr.message || ''))) {
-      await supabaseAdmin.from('profiles').update(baseDowngrade).eq('id', userId)
+      const {
+        trial_used_progress: _p,
+        trial_used_performance: _perf,
+        trial_used_elite: _e,
+        ...legacyDowngrade
+      } = fullDowngrade
+      const midDown = await supabaseAdmin.from('profiles').update(legacyDowngrade).eq('id', userId)
+      if (midDown.error && (midDown.error.code === '42703' || /column .* does not exist/i.test(midDown.error.message || ''))) {
+        await supabaseAdmin.from('profiles').update(baseDowngrade).eq('id', userId)
+      }
     }
 
     return {
@@ -1529,13 +1790,6 @@ Deno.serve(async (req) => {
 
     let oldSubscriptionId: string | null = null
 
-    const hasUsedTrial = Boolean(
-      profile.has_used_trial ||
-        profile.trial_used ||
-        profile.subscription_status === 'canceled' ||
-        (profile.subscription_plan && profile.subscription_plan !== 'free'),
-    )
-
     /*
      * PAID -> PAID behavior:
      *
@@ -1588,6 +1842,13 @@ Deno.serve(async (req) => {
       }
     }
 
+    const trialUsedByPlan = await resolveTrialUsedByPlan({
+      profile,
+      customerId,
+      email: user.email,
+    })
+    const hasUsedTrial = trialUsedByPlan[plan]
+
     const session =
       await createCheckoutSession({
         userId: user.id,
@@ -1612,6 +1873,7 @@ Deno.serve(async (req) => {
       {
         user_id: user.id,
         plan,
+        has_used_trial_for_plan: hasUsedTrial,
         session_id: session.id,
         customer_id: customerId,
         old_subscription_id:
@@ -1625,6 +1887,8 @@ Deno.serve(async (req) => {
       action: 'checkout',
       url: session.url,
       session_id: session.id,
+      trial: !hasUsedTrial,
+      trial_used_by_plan: trialUsedByPlan,
       managed_payments_enabled: managedPaymentsEnabled,
       replacing_subscription:
         Boolean(oldSubscriptionId),

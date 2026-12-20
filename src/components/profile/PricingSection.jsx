@@ -28,6 +28,8 @@ import {
   getRedirectUpgradeReceipt,
   clearRedirectUpgradeReceipt,
   isActiveSubscriptionStatus,
+  hasUsedTrialForPlan,
+  TRIAL_FIELD_BY_PLAN,
 } from '@/lib/subscription';
 import {
   STRIPE_TIERS,
@@ -326,14 +328,11 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
     }
   })();
 
-  const hasUsedTrial = Boolean(
-    user?.has_used_trial ||
-    user?.trial_used ||
-    storedUser?.has_used_trial ||
-    storedUser?.trial_used ||
-    localStorage.getItem('washek_has_used_trial') === 'true' ||
-    subscription?.status === 'canceled'
-  );
+  const [trialUsedByPlan, setTrialUsedByPlan] = useState(() => ({
+    progress: hasUsedTrialForPlan('progress', user) || hasUsedTrialForPlan('progress', storedUser),
+    performance: hasUsedTrialForPlan('performance', user) || hasUsedTrialForPlan('performance', storedUser),
+    elite: hasUsedTrialForPlan('elite', user) || hasUsedTrialForPlan('elite', storedUser),
+  }));
 
   const loadSubscription = useCallback(async () => {
     if (!hasLoadedOnceRef.current) {
@@ -380,6 +379,7 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
       let profileSubId = null;
       let profilePriceId = null;
       let profileCancelledAt = null;
+      let dbTrialUsedByPlan = null;
       let resolvedAuthEmail = user?.email || storedUser?.email || '';
       let effectiveUid = '';
 
@@ -414,7 +414,7 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
           if (authUid && !isNonJwtToken(sessionToken)) {
             const { data: profile, error: profErr } = await supabase
               .from('profiles')
-              .select('subscription_plan, subscription_status, subscription_grace_until, stripe_subscription_id, stripe_price_id, subscription_cancelled_at')
+              .select('subscription_plan, subscription_status, subscription_grace_until, stripe_subscription_id, stripe_price_id, subscription_cancelled_at, trial_used_progress, trial_used_performance, trial_used_elite')
               .eq('id', authUid)
               .maybeSingle();
 
@@ -457,6 +457,11 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
           profileSubId = dbProf.stripe_subscription_id || null;
           profilePriceId = dbProf.stripe_price_id || null;
           profileCancelledAt = dbProf.subscription_cancelled_at || null;
+          dbTrialUsedByPlan = {
+            progress: Boolean(dbProf.trial_used_progress || profilePlan === 'progress'),
+            performance: Boolean(dbProf.trial_used_performance || profilePlan === 'performance'),
+            elite: Boolean(dbProf.trial_used_elite || profilePlan === 'elite'),
+          };
         }
       } catch (sbErr) {
         console.debug('[PricingSection] Supabase profile lookup note:', sbErr);
@@ -494,6 +499,7 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
 
       const dbActive = hasRemoteProfile && profilePlan !== 'free' && isActiveStatus(profileStatus, profileGraceUntil);
 
+      let serverTrialUsedByPlan = null;
       if (!redirectReceipt || (TIER_LEVELS[normalizePlan(redirectReceipt.plan)] || 0) < TIER_LEVELS.elite) {
         try {
           const serverEnt = await fetchServerEntitlement({
@@ -501,6 +507,9 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
             email: resolvedAuthEmail || '',
             cancelledAtIso: profileCancelledAt,
           });
+          if (serverEnt?.trialUsedByPlan) {
+            serverTrialUsedByPlan = serverEnt.trialUsedByPlan;
+          }
           if (serverEnt?.active) {
             const srvPlan = normalizePlan(serverEnt.plan);
             const curRank = redirectReceipt ? (TIER_LEVELS[normalizePlan(redirectReceipt.plan)] || 0) : 0;
@@ -517,6 +526,42 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
           // ignore server entitlement note
         }
       }
+
+      setTrialUsedByPlan(() => {
+        const next = {
+          progress: Boolean(
+            dbTrialUsedByPlan?.progress ||
+              serverTrialUsedByPlan?.progress ||
+              hasUsedTrialForPlan('progress', user) ||
+              hasUsedTrialForPlan('progress', storedUser) ||
+              profilePlan === 'progress'
+          ),
+          performance: Boolean(
+            dbTrialUsedByPlan?.performance ||
+              serverTrialUsedByPlan?.performance ||
+              hasUsedTrialForPlan('performance', user) ||
+              hasUsedTrialForPlan('performance', storedUser) ||
+              profilePlan === 'performance'
+          ),
+          elite: Boolean(
+            dbTrialUsedByPlan?.elite ||
+              serverTrialUsedByPlan?.elite ||
+              hasUsedTrialForPlan('elite', user) ||
+              hasUsedTrialForPlan('elite', storedUser) ||
+              profilePlan === 'elite'
+          ),
+        };
+        try {
+          for (const p of PAID_PLANS) {
+            if (next[p]) {
+              localStorage.setItem(`washek_trial_used_${p}`, 'true');
+            }
+          }
+        } catch {
+          // ignore storage note
+        }
+        return next;
+      });
 
       const redirectRank = redirectReceipt ? (TIER_LEVELS[normalizePlan(redirectReceipt.plan)] || 0) : 0;
       const dbRank = dbActive ? (TIER_LEVELS[profilePlan] || 0) : 0;
@@ -818,19 +863,28 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
         await loadSubscription();
         setLoadingPlan(null);
       } else if (result?.url) {
-        // If browser/iframe blocked async top-level redirect, stop spinning and show a synchronous top-level link button
-        checkoutRedirectTimerRef.current = setTimeout(() => {
+        const isInIframe = typeof window !== 'undefined' && window.top && window.top !== window.self;
+        if (isInIframe) {
+          // In sandboxed/cross-origin iframes Chrome may block async _top redirects; immediately present a real clickable _top link
           setLoadingPlan(null);
           setPendingCheckoutLink({ planKey: plan.planKey, url: result.url });
-        }, 900);
+        } else {
+          checkoutRedirectTimerRef.current = setTimeout(() => {
+            setLoadingPlan(null);
+            setPendingCheckoutLink({ planKey: plan.planKey, url: result.url });
+          }, 600);
+        }
       } else {
         setLoadingPlan(null);
       }
     } catch (checkoutError) {
       const msg = checkoutError?.message || 'Unable to open Stripe Checkout.';
+      const needsReauth =
+        checkoutError?.code === 'AUTH_SESSION_EXPIRED' ||
+        /expired|sign in|signed in/i.test(msg);
       console.error('[PricingSection] Stripe checkout failed:', checkoutError);
       setError(msg);
-      setCardError({ planKey: plan.planKey, message: msg });
+      setCardError({ planKey: plan.planKey, message: msg, needsReauth });
       toast.error(msg);
       setLoadingPlan(null);
     }
@@ -911,6 +965,7 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
       let canceledConfirmed = false;
       let detailedMessage = '';
       let confirmedCancelProfile = null;
+      let confirmedTrialUsedByPlan = null;
       let data = null;
 
       // 2. Invoke Supabase cancel-subscription Edge Function first when JWT exists (has Stripe Secret Key)
@@ -939,6 +994,7 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
           if (!invokeError && data?.success !== false) {
             canceledConfirmed = true;
             confirmedCancelProfile = data?.user || null;
+            confirmedTrialUsedByPlan = data?.trialUsedByPlan || null;
           } else if (data?.error && !detailedMessage) {
             detailedMessage = data.error;
           }
@@ -984,6 +1040,7 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
           if (proxyRes.ok && proxyData?.success) {
             canceledConfirmed = true;
             confirmedCancelProfile = proxyData?.user || null;
+            confirmedTrialUsedByPlan = proxyData?.trialUsedByPlan || null;
           } else if (proxyData?.error) {
             detailedMessage = proxyData.error;
           }
@@ -1059,7 +1116,16 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
 
       // 5. Clear all local/session/query/user caches and reload cleanly onto Free Plan
       invalidateCurrentUserCache();
-      applySubscriptionCancellation();
+      applySubscriptionCancellation({
+        plan: currentPlan,
+        trialUsedByPlan: confirmedTrialUsedByPlan || (confirmedCancelProfile
+          ? {
+              progress: Boolean(confirmedCancelProfile[TRIAL_FIELD_BY_PLAN.progress]),
+              performance: Boolean(confirmedCancelProfile[TRIAL_FIELD_BY_PLAN.performance]),
+              elite: Boolean(confirmedCancelProfile[TRIAL_FIELD_BY_PLAN.elite]),
+            }
+          : undefined),
+      });
       setCurrentPlan('free');
       setSubscription(null);
       setShowCancelConfirm(false);
@@ -1163,6 +1229,12 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
 
         const localizedPrice = localizedPrices[plan.planKey]?.formattedTotal || plan.defaultPrice || null;
         const displayPrice = localizedPrice || '—';
+        const planHasUsedTrial = Boolean(
+          trialUsedByPlan[plan.planKey] ||
+            hasUsedTrialForPlan(plan.planKey, user) ||
+            hasUsedTrialForPlan(plan.planKey, storedUser) ||
+            currentPlan === plan.planKey
+        );
 
         return (
           <Card
@@ -1283,7 +1355,7 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
                         className="mt-0.5 h-3.5 w-3.5 rounded border-border accent-primary shrink-0 cursor-pointer"
                       />
                       <span className="text-[11px] text-muted-foreground leading-relaxed">
-                        {hasUsedTrial
+                        {planHasUsedTrial
                           ? `I authorize automatic monthly charges of ${localizedPrice || plan.defaultPrice || 'the selected plan rate'}/mo until canceled, under the `
                           : `After my 7-day free trial ($0 today), I authorize automatic monthly charges of ${localizedPrice || plan.defaultPrice || 'the selected plan rate'}/mo unless I cancel before the trial ends, under the `}
                         <Link to="/terms" className="text-primary underline hover:text-primary/80">
@@ -1309,13 +1381,23 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
                   </>
                 )}
                 {cardError?.planKey === plan.planKey && cardError?.message && (
-                  <p className="text-[11px] text-destructive font-medium text-center">
-                    {cardError.message}
-                  </p>
+                  <div className="space-y-1.5 text-center">
+                    <p className="text-[11px] text-destructive font-medium">
+                      {cardError.message}
+                    </p>
+                    {cardError.needsReauth && (
+                      <Link
+                        to="/login"
+                        className="inline-flex items-center justify-center text-[11px] font-semibold text-primary underline hover:text-primary/80"
+                      >
+                        Sign in again to continue
+                      </Link>
+                    )}
+                  </div>
                 )}
                 <p className="text-[11px] text-center text-muted-foreground font-medium">
                   {localizedPrice
-                    ? hasUsedTrial
+                    ? planHasUsedTrial
                       ? `${localizedPrice}/mo · Auto-renews monthly · Cancel anytime`
                       : `7-day free trial ($0 today), then ${localizedPrice}/mo · Auto-renews monthly · Cancel anytime`
                     : loadingPrices

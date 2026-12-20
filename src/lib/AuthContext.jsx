@@ -390,11 +390,13 @@ export const AuthProvider = ({ children }) => {
             : (!storedEmail || !nativeEmail || nativeEmail === storedEmail)
               ? nativeSession?.access_token || ''
               : '';
+        const nativeRefreshMatch =
+          !isVaultTok && (!storedEmail || !nativeEmail || nativeEmail === storedEmail)
+            ? nativeSession?.refresh_token || ''
+            : '';
         const refreshToken =
+          nativeRefreshMatch ||
           localStorage.getItem('washek_refresh_token') ||
-          (!isVaultTok && (!storedEmail || !nativeEmail || nativeEmail === storedEmail)
-            ? nativeSession?.refresh_token
-            : '') ||
           '';
 
         if (!isVaultTok && refreshToken) {
@@ -459,7 +461,7 @@ export const AuthProvider = ({ children }) => {
       // Refresh proactively if token is expired or within 60s of expiry
       if (session?.access_token && session.expires_at && session.expires_at * 1000 < Date.now() + 60000) {
         const refreshed = await refreshSupabaseSessionLocked(
-          session.refresh_token || localStorage.getItem('washek_refresh_token') || ''
+          session.refresh_token || readNativeSupabaseStorageSession()?.refresh_token || localStorage.getItem('washek_refresh_token') || ''
         );
         if (refreshed?.access_token) {
           session = refreshed;
@@ -804,7 +806,7 @@ export const AuthProvider = ({ children }) => {
                 userId: storedParsed?.id || undefined,
                 refreshToken: (() => {
                   try {
-                    return localStorage.getItem('washek_refresh_token') || undefined;
+                    return readNativeSupabaseStorageSession()?.refresh_token || localStorage.getItem('washek_refresh_token') || undefined;
                   } catch {
                     return undefined;
                   }
@@ -1388,7 +1390,7 @@ export const AuthProvider = ({ children }) => {
                 ...data.session,
                 user: data.session.user || data.user,
               }).catch(() => null),
-              new Promise((resolve) => setTimeout(resolve, 300)),
+              new Promise((resolve) => setTimeout(resolve, 1500)),
             ]);
           }
         } catch (tokenErr) {
@@ -1402,6 +1404,7 @@ export const AuthProvider = ({ children }) => {
       // Authenticate strictly with Supabase via backend proxy
       const response = await fetch('/api/auth/signin', {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: cleanEmail, password }),
       });
@@ -1588,6 +1591,7 @@ export const AuthProvider = ({ children }) => {
       // Primary signup via server proxy (creates Supabase account, profile, & session)
       const response = await fetch('/api/auth/signup', {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           email: cleanEmail,
@@ -1718,7 +1722,7 @@ export const AuthProvider = ({ children }) => {
                 ...data.session,
                 user: data.session.user || data.user,
               }).catch(() => null),
-              new Promise((resolve) => setTimeout(resolve, 300)),
+              new Promise((resolve) => setTimeout(resolve, 1500)),
             ]);
           }
         } catch (tokenErr) {
@@ -2032,9 +2036,9 @@ export const AuthProvider = ({ children }) => {
       await Promise.race([
         syncClientSessionSafely({
           ...session,
-          refresh_token: session.refresh_token || localStorage.getItem('washek_refresh_token') || '',
+          refresh_token: session.refresh_token || readNativeSupabaseStorageSession()?.refresh_token || localStorage.getItem('washek_refresh_token') || '',
         }).catch(() => null),
-        new Promise((resolve) => setTimeout(resolve, 300)),
+        new Promise((resolve) => setTimeout(resolve, 1500)),
       ]);
     } catch {
       // ignore storage/session errors

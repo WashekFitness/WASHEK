@@ -563,6 +563,112 @@ function getServerStripeConfig() {
   };
 }
 
+async function sendGracePeriodStartedEmail({
+  toEmail,
+  fullName,
+  plan,
+  graceUntilIso,
+  appUrl,
+}: {
+  toEmail?: string | null;
+  fullName?: string | null;
+  plan: string;
+  graceUntilIso: string;
+  appUrl?: string | null;
+}) {
+  try {
+    const resendApiKey = String(process.env.RESEND_API_KEY || '').trim();
+    if (!resendApiKey || resendApiKey.includes('YOUR_')) {
+      console.warn('[WASHEK GRACE EMAIL] RESEND_API_KEY not configured; skipping grace-period notification.');
+      return;
+    }
+
+    const recipient = String(toEmail || '').trim();
+    if (!recipient) {
+      console.warn('[WASHEK GRACE EMAIL] No recipient email available for grace-period notification.');
+      return;
+    }
+
+    const fromAddress =
+      String(process.env.CONTACT_FROM_EMAIL || '').trim() ||
+      String(process.env.CONTACT_EMAIL_FROM || '').trim() ||
+      'WASHEK <onboarding@resend.dev>';
+    const cleanAppUrl = String(appUrl || '').trim().replace(/\/+$/, '');
+    const profileUrl = cleanAppUrl ? `${cleanAppUrl}/profile` : '';
+    const normPlan = String(plan || '').trim().toLowerCase();
+    const planLabel = normPlan ? normPlan.charAt(0).toUpperCase() + normPlan.slice(1) : 'paid';
+    const deadlineDate = new Date(graceUntilIso);
+    const formattedDeadline = Number.isFinite(deadlineDate.getTime())
+      ? `${deadlineDate.toUTCString().replace('GMT', 'UTC')}`
+      : '3 days from now';
+
+    const greetingText = fullName ? `Hi ${String(fullName).trim()},` : 'Hi,';
+    const safeGreeting = escapeEmailHtml(greetingText);
+    const safePlanLabel = escapeEmailHtml(planLabel);
+    const safeDeadline = escapeEmailHtml(formattedDeadline);
+    const safeProfileUrl = profileUrl ? escapeEmailHtml(profileUrl) : '';
+
+    const subject = 'Action needed: Your WASHEK subscription payment failed';
+    const text = [
+      greetingText,
+      '',
+      `We weren't able to process your latest payment for your WASHEK ${planLabel} subscription.`,
+      '',
+      `Your account is now in a 3-day grace period so you can update your payment method without losing progress. Your paid access remains active until ${formattedDeadline}.`,
+      '',
+      'If payment is not updated by then, your account will automatically move back to the Free plan and your subscription will be canceled so you will not be charged again after losing access.',
+      '',
+      profileUrl
+        ? `Update your payment method here: ${profileUrl}`
+        : 'To update your payment method, open WASHEK and go to your Athlete Profile → Manage Plan.',
+      '',
+      'If you have any questions, reply to this email or contact washekfitness@gmail.com.',
+      '',
+      '— WASHEK',
+    ].join('\n');
+
+    const html = `
+      <div style="font-family: Arial, sans-serif; line-height: 1.6; color: #111; max-width: 560px;">
+        <h2 style="color: #0f172a; margin-bottom: 12px;">Action needed: Payment failed</h2>
+        <p>${safeGreeting}</p>
+        <p>We weren&apos;t able to process your latest payment for your <strong>WASHEK ${safePlanLabel}</strong> subscription.</p>
+        <p>Your account is now in a <strong>3-day grace period</strong> so you can update your payment method without interruption. Paid access stays active until <strong>${safeDeadline}</strong>.</p>
+        <p>If payment is not updated by then, your account will automatically return to the Free plan and your subscription will be canceled so you won&apos;t be charged again after losing access.</p>
+        ${safeProfileUrl
+          ? `<p style="margin: 20px 0;"><a href="${safeProfileUrl}" style="background: #2563eb; color: #fff; text-decoration: none; padding: 10px 18px; border-radius: 8px; display: inline-block; font-weight: 600;">Update Payment Method</a></p>`
+          : `<p>Open WASHEK and go to <strong>Athlete Profile → Manage Plan</strong> to update your payment method.</p>`}
+        <p style="font-size: 13px; color: #475569;">Need help? Reply to this email or contact <a href="mailto:washekfitness@gmail.com">washekfitness@gmail.com</a>.</p>
+        <p style="font-size: 13px; color: #475569;">— WASHEK</p>
+      </div>
+    `;
+
+    const res = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${resendApiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        from: fromAddress,
+        to: [recipient],
+        reply_to: 'washekfitness@gmail.com',
+        subject,
+        text,
+        html,
+      }),
+    });
+
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => '');
+      console.error('[WASHEK GRACE EMAIL] Resend error:', res.status, errBody);
+    } else {
+      console.log('[WASHEK GRACE EMAIL] Sent grace-period notice to:', recipient);
+    }
+  } catch (error: any) {
+    console.error('[WASHEK GRACE EMAIL] Failed to send grace-period notification:', error?.message || error);
+  }
+}
+
 const STRIPE_MANAGED_PAYMENTS_API_VERSION = '2026-04-22.dahlia';
 const STRIPE_MANAGED_PAYMENTS_FALLBACK_VERSIONS = ['2026-03-25.preview', '2025-03-31.basil'] as const;
 
@@ -635,6 +741,89 @@ function mapStripePlan(params: {
   return null;
 }
 
+function getTrialFieldForPlan(plan: PaidPlanKey): 'trial_used_progress' | 'trial_used_performance' | 'trial_used_elite' {
+  if (plan === 'performance') return 'trial_used_performance';
+  if (plan === 'elite') return 'trial_used_elite';
+  return 'trial_used_progress';
+}
+
+async function resolveTrialUsedByPlanServer(params: {
+  profile: any;
+  cfg: ReturnType<typeof getServerStripeConfig>;
+  email?: string | null;
+}): Promise<Record<PaidPlanKey, boolean>> {
+  const { profile, cfg, email } = params;
+  const profilePlan = String(profile?.subscription_plan || '').toLowerCase().trim();
+  const profilePricePlan = profile?.stripe_price_id ? STRIPE_PRICE_TO_PLAN[String(profile.stripe_price_id)] : undefined;
+
+  const used: Record<PaidPlanKey, boolean> = {
+    progress: Boolean(
+      profile?.trial_used_progress || profilePlan === 'progress' || profilePricePlan === 'progress'
+    ),
+    performance: Boolean(
+      profile?.trial_used_performance || profilePlan === 'performance' || profilePricePlan === 'performance'
+    ),
+    elite: Boolean(
+      profile?.trial_used_elite || profilePlan === 'elite' || profilePricePlan === 'elite'
+    ),
+  };
+
+  const customerId = profile?.stripe_customer_id ? String(profile.stripe_customer_id).trim() : '';
+  const hasPriorBillingSignal = Boolean(
+    customerId ||
+      profile?.stripe_subscription_id ||
+      profile?.has_used_trial ||
+      profile?.trial_used ||
+      profile?.subscription_status === 'canceled'
+  );
+
+  if (!cfg.configured || !hasPriorBillingSignal) {
+    return used;
+  }
+
+  const candidateCustomerIds = new Set<string>();
+  if (customerId && customerId.startsWith('cus_')) {
+    candidateCustomerIds.add(customerId);
+  }
+
+  const cleanEmail = String(email || profile?.email || '').toLowerCase().trim();
+  if (candidateCustomerIds.size === 0 && cleanEmail) {
+    try {
+      const listRes = await stripeApiRequest(
+        `customers?email=${encodeURIComponent(cleanEmail)}&limit=10`,
+        cfg.secretKey
+      );
+      for (const c of listRes?.data || []) {
+        if (c?.id && !c.deleted) candidateCustomerIds.add(c.id);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  for (const cid of candidateCustomerIds) {
+    try {
+      const subsRes = await stripeApiRequest(
+        `subscriptions?customer=${encodeURIComponent(cid)}&status=all&limit=100`,
+        cfg.secretKey
+      );
+      for (const sub of subsRes?.data || []) {
+        const priceItem = sub?.items?.data?.[0]?.price;
+        const p = mapStripePlan({
+          metadataPlan: sub?.metadata?.plan,
+          priceId: typeof priceItem === 'string' ? priceItem : priceItem?.id || null,
+          unitAmountCents: priceItem?.unit_amount ?? null,
+        });
+        if (p) used[p] = true;
+      }
+    } catch {
+      // ignore per-customer lookup note
+    }
+  }
+
+  return used;
+}
+
 let cachedStripePrices: {
   fetchedAt: number;
   pricesByTier: Record<PaidPlanKey, { priceId: string; unitAmountCents: number; currencyCode: string; formattedTotal: string }>;
@@ -647,21 +836,31 @@ async function updateProfileSubscriptionSafely(
   extendedPatch: Record<string, any>
 ) {
   if (!dbClient || !userId || !isValidUUID(userId)) return;
-  try {
-    const { error } = await dbClient
-      .from('profiles')
-      .update({ ...basePatch, ...extendedPatch })
-      .eq('id', userId);
-    if (error && (error.code === '42703' || /column .* does not exist/i.test(String(error.message || '')))) {
-      await dbClient.from('profiles').update(basePatch).eq('id', userId);
-    }
-  } catch (err: any) {
-    console.debug('[Stripe] Profile update fallback note:', err?.message);
+  const attemptPatch: Record<string, any> = { ...basePatch, ...extendedPatch };
+  for (let i = 0; i < 8; i++) {
     try {
-      await dbClient.from('profiles').update(basePatch).eq('id', userId);
+      const { error } = await dbClient
+        .from('profiles')
+        .update(attemptPatch)
+        .eq('id', userId);
+      if (!error) return;
+      if (error.code === '42703' || /column .* does not exist/i.test(String(error.message || ''))) {
+        const unknownCol = extractServerUnknownColumn(error);
+        if (unknownCol && Object.prototype.hasOwnProperty.call(attemptPatch, unknownCol)) {
+          delete attemptPatch[unknownCol];
+          continue;
+        }
+        break;
+      }
+      return;
     } catch {
-      // ignore fallback failure
+      break;
     }
+  }
+  try {
+    await dbClient.from('profiles').update(basePatch).eq('id', userId);
+  } catch {
+    // ignore fallback failure
   }
 }
 
@@ -775,7 +974,7 @@ app.get('/api/stripe/prices', async (_req, res) => {
 app.post('/api/create-checkout-session', async (req, res) => {
   try {
     const cfg = getServerStripeConfig();
-    const { plan: rawPlan, app_url: rawAppUrl, email, userId, refreshToken } = req.body || {};
+    const { plan: rawPlan, app_url: rawAppUrl, email, userId, refreshToken, refreshTokens } = req.body || {};
     const plan = String(rawPlan || '').toLowerCase().trim() as PaidPlanKey;
     if (plan !== 'progress' && plan !== 'performance' && plan !== 'elite') {
       return res.status(400).json({ success: false, error: 'Invalid subscription plan.' });
@@ -804,23 +1003,67 @@ app.post('/api/create-checkout-session', async (req, res) => {
     let newSrvToken = '';
 
     if (origIsJwtShape) {
-      try {
-        const { data: userData } = await createStatelessSupabase(token).auth.getUser(token);
-        if (userData?.user?.id) {
-          verifiedUser = userData.user;
+      const localActive = await verifyActiveSupabaseJwtLocally(token);
+      if (localActive?.id) {
+        verifiedUser = localActive;
+        cacheLiveSupabaseSession(
+          {
+            access_token: token,
+            refresh_token: typeof refreshToken === 'string' && refreshToken.trim() ? refreshToken.trim() : undefined,
+            user: localActive,
+          },
+          Array.isArray(refreshTokens) ? refreshTokens : []
+        );
+      } else {
+        try {
+          const { data: userData } = await Promise.race([
+            createStatelessSupabase(token).auth.getUser(token),
+            new Promise<{ data: null }>((resolve) => setTimeout(() => resolve({ data: null }), 3500)),
+          ]);
+          if (userData?.user?.id) {
+            verifiedUser = userData.user;
+            cacheVerifiedJwtUser(token, userData.user, Date.now() + 60_000);
+            cacheLiveSupabaseSession(
+              {
+                access_token: token,
+                refresh_token: typeof refreshToken === 'string' && refreshToken.trim() ? refreshToken.trim() : undefined,
+                user: userData.user,
+              },
+              Array.isArray(refreshTokens) ? refreshTokens : []
+            );
+          }
+        } catch {
+          // expired or invalid JWT — attempt recovery below
         }
-      } catch {
-        // expired or invalid JWT — attempt recovery below
       }
     }
 
-    if (!verifiedUser) {
+    const earlySrvProof = !verifiedUser ? verifyServerSessionFromRequest(req, cleanEmail || undefined) : null;
+    const earlyExpiredProof =
+      !verifiedUser && origIsJwtShape ? await verifyExpiredSupabaseJwt(origToken, cleanEmail || undefined) : null;
+    const hasEarlyVerifiedProof = Boolean(earlySrvProof || earlyExpiredProof);
+    const pendingForRefresh =
+      !verifiedUser && hasEarlyVerifiedProof
+        ? getFreshPendingCheckoutEntry(
+            earlyExpiredProof?.userId || earlySrvProof?.userId || cleanRawUserId,
+            earlyExpiredProof?.email || earlySrvProof?.email || cleanEmail
+          )
+        : null;
+    const candidateRefreshTokens = [
+      ...(Array.isArray(refreshTokens) ? refreshTokens : []),
+      typeof refreshToken === 'string' ? refreshToken.trim() : '',
+      pendingForRefresh?.refreshToken || '',
+    ].filter(Boolean);
+
+    if (!verifiedUser && (candidateRefreshTokens.length > 0 || hasEarlyVerifiedProof)) {
       const recovery = await tryRecoverSupabaseSession({
         authToken: origToken,
-        refreshToken: typeof refreshToken === 'string' ? refreshToken.trim() : '',
+        refreshTokens: candidateRefreshTokens,
         serverSessionToken: clientSrvToken,
         cookieHeader: req.headers.cookie,
-        targetEmail: cleanEmail,
+        targetEmail: earlyExpiredProof?.email || earlySrvProof?.email || cleanEmail,
+        targetUserId: earlyExpiredProof?.userId || earlySrvProof?.userId || '',
+        hasVerifiedProof: hasEarlyVerifiedProof,
       });
       if (recovery?.session?.access_token) {
         token = recovery.session.access_token;
@@ -828,9 +1071,14 @@ app.post('/api/create-checkout-session', async (req, res) => {
         verifiedUser = recovery.session.user || null;
         if (!verifiedUser?.id) {
           try {
-            const { data: recUserData } = await createStatelessSupabase(token).auth.getUser(token);
-            if (recUserData?.user?.id) {
-              verifiedUser = recUserData.user;
+            const localRec = await verifyActiveSupabaseJwtLocally(token);
+            if (localRec?.id) {
+              verifiedUser = localRec;
+            } else {
+              const { data: recUserData } = await createStatelessSupabase(token).auth.getUser(token);
+              if (recUserData?.user?.id) {
+                verifiedUser = recUserData.user;
+              }
             }
           } catch {
             // ignore
@@ -905,119 +1153,150 @@ app.post('/api/create-checkout-session', async (req, res) => {
     const baseUrl = originHeader.replace(/\/+$/, '');
 
     if (!cfg.configured) {
-      // If we hold a live Supabase JWT (either originally live or just recovered), proxy to the Edge Function
-      // so Checkout uses full Checkout Sessions (including managed_payments[enabled]=true) instead of failing.
-      if (verifiedUser?.id && hasValidJwtShape) {
-        try {
-          const edgeController = new AbortController();
-          const edgeTimer = setTimeout(() => edgeController.abort(), 12000);
-          const edgeRes = await fetch(`${SUPABASE_URL}/functions/v1/create-checkout-session`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${token}`,
-              apikey: SUPABASE_ANON_KEY,
-            },
-            body: JSON.stringify({
-              plan,
-              app_url: baseUrl,
-            }),
-            signal: edgeController.signal,
-          }).finally(() => clearTimeout(edgeTimer));
-          const edgeData: any = await edgeRes.json().catch(() => null);
-          if (edgeRes.ok && edgeData?.success && (edgeData?.url || edgeData?.action === 'already_active')) {
-            if (edgeData.url) {
-              const srvToken =
-                newSrvToken ||
-                clientSrvToken ||
-                (userEmail && isVerifiedCaller ? createServerSessionToken(userEmail, uid) : '');
-              recordPendingCheckoutEntry({
-                plan,
-                userId: uid || undefined,
-                email: userEmail || undefined,
-                sessionId: edgeData.session_id || null,
-                trial: undefined,
-                serverSessionToken: srvToken || undefined,
-                timestamp: Date.now(),
-              });
-            }
-            return res.json({
-              ...edgeData,
-              profile: {
-                id: uid,
-                email: userEmail || null,
-                onboarded: true,
-              },
-              ...(recoveredSession ? { refreshedSession: recoveredSession } : {}),
-              ...(newSrvToken ? { serverSessionToken: newSrvToken } : {}),
-            });
-          }
-          if (edgeData?.error && edgeRes.status !== 401 && edgeRes.status !== 404) {
-            const rawEdgeErr = String(edgeData.error);
-            const friendlyErr = /price specified is inactive|only accepts active prices/i.test(rawEdgeErr)
-              ? `The deployed create-checkout-session Edge Function in Supabase still returned an inactive price error. Redeploy create-checkout-session in Supabase to apply ${STRIPE_PRICE_IDS[plan]}, and verify that price is active in the same Stripe mode (test/live) as your STRIPE_SECRET_KEY.`
-              : rawEdgeErr;
-            console.error('[Stripe] Edge create-checkout-session error:', edgeRes.status, rawEdgeErr);
-            return res.status(edgeRes.status >= 400 ? edgeRes.status : 502).json({
-              success: false,
-              code: 'CHECKOUT_SESSION_ERROR',
-              error: friendlyErr,
-            });
-          }
-        } catch (edgeProxyErr) {
-          console.debug('[Stripe] Checkout Edge proxy fallback note:', edgeProxyErr);
-        }
+      // Proxy strictly through Supabase Edge Function `create-checkout-session` so Managed Payments is always enabled,
+      // per-plan 7-day trials are enforced server-side, and dynamic {CHECKOUT_SESSION_ID} return URLs are used.
+      // Never silently downgrade to static buy.stripe.com Payment Links (which lack Managed Payments & session_id).
+      if (!verifiedUser?.id || !hasValidJwtShape) {
+        return res.status(401).json({
+          success: false,
+          code: 'AUTH_SESSION_EXPIRED',
+          error: 'Could not refresh your billing session right now. Please tap Sign in once to open Stripe Checkout.',
+        });
       }
 
-      const directUrl = buildStripePaymentLinkUrl(plan, uid, userEmail);
-      if (directUrl) {
-        const srvToken =
-          newSrvToken ||
-          clientSrvToken ||
-          (userEmail && isVerifiedCaller ? createServerSessionToken(userEmail, uid) : '');
-        recordPendingCheckoutEntry({
-          plan,
-          userId: uid || undefined,
-          email: userEmail || undefined,
-          sessionId: null,
-          trial: undefined,
-          serverSessionToken: srvToken || undefined,
-          timestamp: Date.now(),
-        });
-        return res.json({
-          success: true,
-          action: 'checkout',
-          url: directUrl,
-          session_id: null,
-          payment_link: true,
-          profile: {
-            id: uid,
-            email: userEmail || null,
-            onboarded: true,
+      const callCheckoutEdge = async (jwtToUse: string) => {
+        const edgeController = new AbortController();
+        const edgeTimer = setTimeout(() => edgeController.abort(), 15000);
+        const edgeRes = await fetch(`${SUPABASE_URL}/functions/v1/create-checkout-session`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${jwtToUse}`,
+            apikey: SUPABASE_ANON_KEY,
           },
-          ...(recoveredSession ? { refreshedSession: recoveredSession } : {}),
-          ...(newSrvToken ? { serverSessionToken: newSrvToken } : {}),
+          body: JSON.stringify({
+            plan,
+            app_url: baseUrl,
+          }),
+          signal: edgeController.signal,
+        }).finally(() => clearTimeout(edgeTimer));
+        const edgeData: any = await edgeRes.json().catch(() => null);
+        return { edgeRes, edgeData };
+      };
+
+      try {
+        let { edgeRes, edgeData } = await callCheckoutEdge(token);
+
+        if (edgeRes.status === 401 && (candidateRefreshTokens.length > 0 || isVerifiedCaller)) {
+          const retryRec = await tryRecoverSupabaseSession({
+            authToken: origToken,
+            refreshTokens: candidateRefreshTokens,
+            serverSessionToken: clientSrvToken,
+            cookieHeader: req.headers.cookie,
+            targetEmail: userEmail || cleanEmail,
+            targetUserId: uid || '',
+            hasVerifiedProof: isVerifiedCaller,
+            forceRefresh: true,
+          });
+          if (retryRec?.session?.access_token && retryRec.session.access_token !== token) {
+            token = retryRec.session.access_token;
+            recoveredSession = retryRec.session;
+            if (retryRec.session.user?.id) verifiedUser = retryRec.session.user;
+            const retryEmail = (verifiedUser?.email || userEmail || cleanEmail || '').toLowerCase().trim();
+            if (retryEmail) {
+              newSrvToken = createServerSessionToken(retryEmail, verifiedUser?.id || uid);
+              setServerSessionCookie(res, newSrvToken, req);
+            }
+            ({ edgeRes, edgeData } = await callCheckoutEdge(token));
+          }
+        }
+
+        if (edgeRes.ok && edgeData?.success && (edgeData?.url || edgeData?.action === 'already_active')) {
+          if (edgeData.url) {
+            const srvToken =
+              newSrvToken ||
+              clientSrvToken ||
+              (userEmail && isVerifiedCaller ? createServerSessionToken(userEmail, uid) : '');
+            recordPendingCheckoutEntry({
+              plan,
+              userId: uid || undefined,
+              email: userEmail || undefined,
+              sessionId: edgeData.session_id || null,
+              trial: typeof edgeData.trial === 'boolean' ? edgeData.trial : undefined,
+              serverSessionToken: srvToken || undefined,
+              refreshToken: recoveredSession?.refresh_token || candidateRefreshTokens[0] || undefined,
+              timestamp: Date.now(),
+            });
+          }
+          return res.json({
+            ...edgeData,
+            profile: {
+              id: uid,
+              email: userEmail || null,
+              onboarded: true,
+            },
+            ...(recoveredSession ? { refreshedSession: recoveredSession } : {}),
+            ...(newSrvToken ? { serverSessionToken: newSrvToken } : {}),
+          });
+        }
+        const rawEdgeErr = String(edgeData?.error || edgeData?.message || '');
+        const rawEdgeCode = String(edgeData?.code || '');
+        const isEdgeGatewayJwtErr =
+          /UNAUTHORIZED_INVALID_JWT|Invalid JWT/i.test(`${rawEdgeCode} ${rawEdgeErr}`);
+        const friendlyErr = /price specified is inactive|only accepts active prices/i.test(rawEdgeErr)
+          ? `The deployed create-checkout-session Edge Function in Supabase still returned an inactive price error. Redeploy create-checkout-session in Supabase to apply ${STRIPE_PRICE_IDS[plan]}, and verify that price is active in Stripe.`
+          : isEdgeGatewayJwtErr
+            ? `Supabase rejected the Edge Function request (${rawEdgeErr || rawEdgeCode || 'Invalid JWT'}). Redeploy create-checkout-session in Supabase with verify_jwt disabled (matching supabase/config.toml).`
+            : rawEdgeErr || 'Unable to start Stripe Checkout right now.';
+        const errStatus = edgeRes.status === 401 ? 401 : edgeRes.status >= 400 ? edgeRes.status : 502;
+        console.error('[Stripe] Edge create-checkout-session error:', edgeRes.status, rawEdgeCode, rawEdgeErr);
+        return res.status(errStatus).json({
+          success: false,
+          code: isEdgeGatewayJwtErr
+            ? 'CHECKOUT_SESSION_ERROR'
+            : errStatus === 401
+              ? 'AUTH_SESSION_EXPIRED'
+              : 'CHECKOUT_SESSION_ERROR',
+          error:
+            errStatus === 401 && !isEdgeGatewayJwtErr
+              ? (rawEdgeErr
+                  ? `Billing authorization was rejected: ${rawEdgeErr}`
+                  : 'Could not refresh your billing session right now. Please tap Sign in once to open Stripe Checkout.')
+              : friendlyErr,
+        });
+      } catch (edgeProxyErr: any) {
+        console.error('[Stripe] Checkout Edge proxy error:', edgeProxyErr?.message || edgeProxyErr);
+        return res.status(502).json({
+          success: false,
+          code: 'CHECKOUT_SESSION_ERROR',
+          error: 'Unable to reach Stripe Checkout service. Please try again in a moment.',
         });
       }
-      return res.status(503).json({
-        success: false,
-        code: 'STRIPE_SERVER_KEY_MISSING',
-        error: 'Stripe Checkout is temporarily unavailable.',
-      });
     }
 
     const dbClient = adminClient || (verifiedUser ? userClient : null);
     let profile: any = null;
     if (dbClient && isValidUUID(uid)) {
       try {
-        const { data: profData } = await dbClient
+        const { data: profData, error: profErr } = await dbClient
           .from('profiles')
           .select(
-            'onboarded, subscription_plan, subscription_status, stripe_customer_id, stripe_subscription_id, has_used_trial, trial_used'
+            'onboarded, email, subscription_plan, subscription_status, stripe_customer_id, stripe_subscription_id, stripe_price_id, has_used_trial, trial_used, trial_used_progress, trial_used_performance, trial_used_elite'
           )
           .eq('id', uid)
           .maybeSingle();
-        profile = profData || null;
+        if (!profErr) {
+          profile = profData || null;
+        } else {
+          const { data: legacyProf } = await dbClient
+            .from('profiles')
+            .select(
+              'onboarded, subscription_plan, subscription_status, stripe_customer_id, stripe_subscription_id, stripe_price_id, has_used_trial, trial_used'
+            )
+            .eq('id', uid)
+            .maybeSingle();
+          profile = legacyProf || null;
+        }
       } catch {
         profile = null;
       }
@@ -1033,12 +1312,12 @@ app.post('/api/create-checkout-session', async (req, res) => {
       });
     }
 
-    const hasUsedTrial = Boolean(
-      profile?.has_used_trial ||
-        profile?.trial_used ||
-        profile?.subscription_status === 'canceled' ||
-        (profile?.subscription_plan && profile.subscription_plan !== 'free')
-    );
+    const trialUsedByPlan = await resolveTrialUsedByPlanServer({
+      profile,
+      cfg,
+      email: userEmail || null,
+    });
+    const hasUsedTrial = trialUsedByPlan[plan];
 
     const customerId = profile?.stripe_customer_id ? String(profile.stripe_customer_id).trim() : '';
     let oldSubscriptionId = '';
@@ -1203,6 +1482,38 @@ app.post('/api/create-checkout-session', async (req, res) => {
       return null;
     };
 
+    const triedTaxCodes = new Set<string>();
+    const ensureServerManagedPaymentsTaxCode = async (
+      priceId: string,
+      stripeVersion: string
+    ): Promise<boolean> => {
+      try {
+        const priceObj = await stripeApiRequest(
+          `prices/${encodeURIComponent(priceId)}?expand[]=product`,
+          cfg.secretKey,
+          { stripeVersion }
+        );
+        const prodObj = priceObj?.product;
+        const prodId = typeof prodObj === 'string' ? prodObj : prodObj?.id;
+        const curTax = typeof prodObj === 'object' ? String(prodObj?.tax_code || '').trim() : '';
+        if (!prodId) return false;
+        const candidateTaxCodes = ['txcd_10103000', 'txcd_10103001', 'txcd_10000000'];
+        const nextTaxCode = candidateTaxCodes.find((code) => code !== curTax && !triedTaxCodes.has(code));
+        if (!nextTaxCode) return false;
+        triedTaxCodes.add(nextTaxCode);
+        const taxBody = new URLSearchParams();
+        taxBody.set('tax_code', nextTaxCode);
+        await stripeApiRequest(`products/${encodeURIComponent(String(prodId))}`, cfg.secretKey, {
+          method: 'POST',
+          body: taxBody,
+          stripeVersion,
+        });
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
     const createDirectSession = async (stripeVersion: string) => {
       const attemptCreate = async () => {
         try {
@@ -1212,7 +1523,7 @@ app.post('/api/create-checkout-session', async (req, res) => {
             stripeVersion,
           });
         } catch (err: any) {
-          if (customerId && userEmail && /no such customer/i.test(String(err?.message || ''))) {
+          if (customerId && userEmail && /no such customer|deleted customer|resource_missing/i.test(String(err?.message || ''))) {
             body.delete('customer');
             body.set('customer_email', userEmail);
             return await stripeApiRequest('checkout/sessions', cfg.secretKey, {
@@ -1225,22 +1536,38 @@ app.post('/api/create-checkout-session', async (req, res) => {
         }
       };
 
-      try {
-        return await attemptCreate();
-      } catch (err: any) {
-        const errMsg = String(err?.message || '');
-        if (/price specified is inactive|only accepts active prices|no such price/i.test(errMsg)) {
-          const activePriceId = await resolveActivePriceOnServer(stripeVersion);
-          if (activePriceId && activePriceId !== body.get('line_items[0][price]')) {
-            body.set('line_items[0][price]', activePriceId);
-            return await attemptCreate();
+      let strippedPaymentMethodCollection = false;
+      for (let retry = 0; retry < 6; retry++) {
+        try {
+          return await attemptCreate();
+        } catch (err: any) {
+          const errMsg = String(err?.message || '');
+          if (/price specified is inactive|only accepts active prices|no such price/i.test(errMsg)) {
+            const activePriceId = await resolveActivePriceOnServer(stripeVersion);
+            if (activePriceId && activePriceId !== body.get('line_items[0][price]')) {
+              body.set('line_items[0][price]', activePriceId);
+              continue;
+            }
+            throw new Error(
+              `The Stripe price for the ${plan} plan (${STRIPE_PRICE_IDS[plan]}) is inactive in Stripe and no active monthly replacement price was found. Activate a monthly price for ${plan} in your Stripe Dashboard.`
+            );
           }
-          throw new Error(
-            `The Stripe price for the ${plan} plan (${STRIPE_PRICE_IDS[plan]}) is inactive in Stripe and no active monthly replacement price was found. Activate a monthly price for ${plan} in your Stripe Dashboard.`
-          );
+          if (/tax_code|tax code|eligible.*product|digital/i.test(errMsg)) {
+            const healedTaxCode = await ensureServerManagedPaymentsTaxCode(
+              String(body.get('line_items[0][price]') || STRIPE_PRICE_IDS[plan]),
+              stripeVersion
+            );
+            if (healedTaxCode) continue;
+          }
+          if (!strippedPaymentMethodCollection && /payment_method_collection/i.test(errMsg)) {
+            strippedPaymentMethodCollection = true;
+            body.delete('payment_method_collection');
+            continue;
+          }
+          throw err;
         }
-        throw err;
       }
+      return await attemptCreate();
     };
 
     const versionsToTry = [STRIPE_MANAGED_PAYMENTS_API_VERSION, ...STRIPE_MANAGED_PAYMENTS_FALLBACK_VERSIONS];
@@ -1254,7 +1581,7 @@ app.post('/api/create-checkout-session', async (req, res) => {
         lastSessionErr = err;
         const msg = String(err?.message || '');
         const canRetryVersion =
-          /invalid stripe-version|stripe-version|unknown parameter.*managed_payments|managed_payments.*unknown/i.test(
+          /invalid stripe-version|stripe-version|api version|unrecognized.*version|unknown parameter.*managed_payments|managed_payments.*unknown|managed_payments.*not.*available/i.test(
             msg
           );
         if (!canRetryVersion || i === versionsToTry.length - 1) {
@@ -1388,6 +1715,7 @@ app.post('/api/stripe/verify-session', async (req, res) => {
               stripe_subscription_id: subId,
               stripe_customer_id: customerId,
               stripe_price_id: priceId,
+              [getTrialFieldForPlan(resolvedPlan)]: true,
             }
           );
           if (adminClient) {
@@ -1556,6 +1884,7 @@ app.post('/api/stripe/verify-session', async (req, res) => {
               stripe_subscription_id: bestSub.id,
               stripe_customer_id: custId,
               stripe_price_id: priceId,
+              [getTrialFieldForPlan(resolvedPlan)]: true,
             }
           );
           if (adminClient) {
@@ -1597,6 +1926,71 @@ app.post('/api/stripe/verify-session', async (req, res) => {
           customerId: custId,
           priceId,
         });
+      }
+    }
+
+    // When STRIPE_SECRET_KEY lives only in Supabase Edge Functions, verify directly via Edge Function
+    if (!cfg.configured && (cleanSessionId.startsWith('cs_') || (bearerToken && bearerToken.split('.').length === 3))) {
+      try {
+        const edgeController = new AbortController();
+        const edgeTimer = setTimeout(() => edgeController.abort(), 8000);
+        const edgeAction = cleanSessionId.startsWith('cs_') ? 'verify_session' : 'sync_subscription';
+        const edgeRes = await fetch(`${SUPABASE_URL}/functions/v1/create-checkout-session`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            apikey: SUPABASE_ANON_KEY,
+            Authorization: `Bearer ${bearerToken && bearerToken.split('.').length === 3 ? bearerToken : SUPABASE_ANON_KEY}`,
+          },
+          body: JSON.stringify({
+            action: edgeAction,
+            ...(cleanSessionId ? { session_id: cleanSessionId } : {}),
+            ...(hintedPlanRaw ? { plan: String(hintedPlanRaw).trim() } : {}),
+            ...(verifiedUid ? { user_id: verifiedUid } : {}),
+            ...(email ? { email: String(email).trim() } : {}),
+          }),
+          signal: edgeController.signal,
+        }).finally(() => clearTimeout(edgeTimer));
+
+        const edgeData: any = await edgeRes.json().catch(() => null);
+        const edgePlan = normalizeServerPlan(edgeData?.plan);
+        const edgeStatus = String(edgeData?.status || 'active').toLowerCase().trim();
+        if (edgeRes.ok && edgeData?.verified && edgePlan !== 'free' && SERVER_ACTIVE_SUBSCRIPTION_STATUSES.has(edgeStatus)) {
+          const cleanMail = email ? String(email).trim().toLowerCase() : null;
+          clearStripeSyncCachesForUser(verifiedUid || null, cleanMail);
+          recordConfirmedRedirectSubscription({
+            userId: verifiedUid || null,
+            email: cleanMail,
+            plan: edgePlan,
+            status: edgeStatus,
+            verifiedBy: cleanSessionId ? 'stripe_edge_session' : 'stripe_edge_sync',
+          });
+          clearPendingCheckoutForUser(verifiedUid || null, cleanMail || undefined);
+          return res.json({
+            success: true,
+            verified: true,
+            dbSynced: Boolean(edgeData.db_synced ?? true),
+            ...(cleanSessionId ? { sessionId: cleanSessionId } : {}),
+            plan: edgePlan,
+            status: edgeStatus,
+            subscriptionId: edgeData.subscription_id || null,
+            customerId: edgeData.customer_id || null,
+          });
+        }
+        if (edgeRes.ok && edgeData?.downgraded) {
+          const cleanMail = email ? String(email).trim().toLowerCase() : null;
+          clearStripeSyncCachesForUser(verifiedUid || null, cleanMail);
+          clearCheckoutEntitlementsForUser(verifiedUid || null, cleanMail);
+          return res.json({
+            success: false,
+            verified: false,
+            downgraded: true,
+            plan: 'free',
+            status: edgeData.status || 'canceled',
+          });
+        }
+      } catch (edgeVerifyErr: any) {
+        console.debug('[Stripe] verify-session Edge proxy note:', edgeVerifyErr?.message || edgeVerifyErr);
       }
     }
 
@@ -1753,14 +2147,18 @@ app.post('/api/stripe/webhook', async (req: any, res) => {
 
       let priorStatus = '';
       let priorGraceUntil: string | null = null;
+      let priorEmail: string | null = null;
+      let priorFullName: string | null = null;
       try {
         const { data: prior } = await adminDb
           .from('profiles')
-          .select('subscription_status, subscription_grace_until, stripe_subscription_id')
+          .select('subscription_status, subscription_grace_until, stripe_subscription_id, email, full_name')
           .eq('id', resolvedUid)
           .maybeSingle();
         priorStatus = String(prior?.subscription_status || '').toLowerCase().trim();
         priorGraceUntil = prior?.subscription_grace_until || null;
+        priorEmail = prior?.email ? String(prior.email).trim() : null;
+        priorFullName = prior?.full_name ? String(prior.full_name).trim() : null;
 
         // Replacement protection: never let an old replaced subscription downgrade the active one
         if (
@@ -1823,12 +2221,13 @@ app.post('/api/stripe/webhook', async (req: any, res) => {
           stripe_subscription_id: isDeleted ? null : subObj?.id || null,
           stripe_customer_id: typeof subObj?.customer === 'string' ? subObj.customer : subObj?.customer?.id || null,
           stripe_price_id: isDeleted ? null : priceId,
+          ...(mappedPlan ? { [getTrialFieldForPlan(mappedPlan)]: true } : {}),
         }
       );
 
       // Schedule or clear automatic Stripe cancellation at the 3-day grace deadline
+      const graceJustSet = graceUntil !== null && graceUntil !== priorGraceUntil;
       if (cfg.configured && subObj?.id) {
-        const graceJustSet = graceUntil !== null && graceUntil !== priorGraceUntil;
         const graceCleared = graceUntil === null && priorGraceUntil !== null && (subStatus === 'active' || subStatus === 'trialing');
         if (graceJustSet) {
           const cancelUnix = Math.floor(Date.parse(graceUntil!) / 1000);
@@ -1842,6 +2241,16 @@ app.post('/api/stripe/webhook', async (req: any, res) => {
             body: new URLSearchParams({ cancel_at: '' }),
           }).catch(() => {});
         }
+      }
+
+      if (!isDeleted && GRACE_ELIGIBLE.has(subStatus) && graceJustSet && graceUntil) {
+        sendGracePeriodStartedEmail({
+          toEmail: priorEmail || fallbackEmail || eventEmail || null,
+          fullName: priorFullName,
+          plan: mappedPlan || 'paid',
+          graceUntilIso: graceUntil,
+          appUrl: cfg.appUrl,
+        }).catch(() => {});
       }
     };
 
@@ -1874,6 +2283,7 @@ app.post('/api/stripe/webhook', async (req: any, res) => {
           {
             stripe_subscription_id: subId,
             stripe_customer_id: custId,
+            [getTrialFieldForPlan(plan)]: true,
           }
         );
       }
@@ -1939,11 +2349,20 @@ app.post('/api/checkout/process', async (req, res) => {
       });
     }
 
-    const { data: profile } = await userClient
+    let { data: profile, error: procProfErr } = await userClient
       .from('profiles')
-      .select('subscription_plan, subscription_status, has_used_trial, trial_used')
+      .select('subscription_plan, subscription_status, stripe_price_id, has_used_trial, trial_used, trial_used_progress, trial_used_performance, trial_used_elite')
       .eq('id', userData.user.id)
       .maybeSingle();
+
+    if (procProfErr && (procProfErr.code === '42703' || /column .* does not exist/i.test(String(procProfErr.message || '')))) {
+      const fallback = await userClient
+        .from('profiles')
+        .select('subscription_plan, subscription_status, has_used_trial, trial_used')
+        .eq('id', userData.user.id)
+        .maybeSingle();
+      profile = fallback.data;
+    }
 
     const dbPlan = String(profile?.subscription_plan || 'free').toLowerCase().trim();
     const dbStatus = String(profile?.subscription_status || 'inactive').toLowerCase().trim();
@@ -1961,6 +2380,12 @@ app.post('/api/checkout/process', async (req, res) => {
       });
     }
 
+    const trialUsedByPlan = {
+      progress: Boolean(profile?.trial_used_progress || dbPlan === 'progress'),
+      performance: Boolean(profile?.trial_used_performance || dbPlan === 'performance'),
+      elite: Boolean(profile?.trial_used_elite || dbPlan === 'elite'),
+    };
+
     return res.json({
       success: true,
       verified: true,
@@ -1968,6 +2393,7 @@ app.post('/api/checkout/process', async (req, res) => {
       plan: dbPlan,
       status: dbStatus,
       hasUsedTrial: Boolean(profile?.has_used_trial || profile?.trial_used),
+      trialUsedByPlan,
     });
   } catch (err: any) {
     console.error('[API] checkout verify error:', err);
@@ -2001,12 +2427,14 @@ async function findAndCancelStripeSubscriptions(params: {
   profileStatus: string;
   stripeSubscriptionId: string;
   stripeCustomerId: string;
+  canceledPlans: PaidPlanKey[];
 }> {
   const { cfg, profileReadClient, targetUuid = '', targetEmail = '', bodySubscriptionId = '' } = params;
   const subscriptionsToCancel = new Set<string>();
   const customerIds = new Set<string>();
   const errors: string[] = [];
   const canceledIds: string[] = [];
+  const canceledPlanSet = new Set<PaidPlanKey>();
 
   if (typeof bodySubscriptionId === 'string' && /^sub_[a-zA-Z0-9]+$/.test(bodySubscriptionId.trim())) {
     subscriptionsToCancel.add(bodySubscriptionId.trim());
@@ -2023,7 +2451,7 @@ async function findAndCancelStripeSubscriptions(params: {
       let prof: any = null;
       const { data: fullProf, error: fullErr } = await profileReadClient
         .from('profiles')
-        .select('id, stripe_subscription_id, stripe_customer_id, stripe_checkout_session_id, subscription_plan, subscription_status')
+        .select('id, stripe_subscription_id, stripe_customer_id, stripe_price_id, stripe_checkout_session_id, subscription_plan, subscription_status')
         .eq('id', targetUuid)
         .maybeSingle();
 
@@ -2032,7 +2460,7 @@ async function findAndCancelStripeSubscriptions(params: {
       } else if (fullErr && (fullErr.code === '42703' || /column .* does not exist/i.test(String(fullErr.message || '')))) {
         const { data: extProf, error: extErr } = await profileReadClient
           .from('profiles')
-          .select('id, stripe_subscription_id, stripe_customer_id, subscription_plan, subscription_status')
+          .select('id, stripe_subscription_id, stripe_customer_id, stripe_price_id, subscription_plan, subscription_status')
           .eq('id', targetUuid)
           .maybeSingle();
         if (!extErr && extProf) {
@@ -2050,6 +2478,12 @@ async function findAndCancelStripeSubscriptions(params: {
       if (prof) {
         profilePlan = normalizeServerPlan(prof.subscription_plan);
         profileStatus = String(prof.subscription_status || '').toLowerCase().trim();
+        if (profilePlan === 'progress' || profilePlan === 'performance' || profilePlan === 'elite') {
+          canceledPlanSet.add(profilePlan);
+        }
+        if (prof.stripe_price_id && STRIPE_PRICE_TO_PLAN[String(prof.stripe_price_id)]) {
+          canceledPlanSet.add(STRIPE_PRICE_TO_PLAN[String(prof.stripe_price_id)]);
+        }
         if (prof.stripe_subscription_id && /^sub_[a-zA-Z0-9]+$/.test(String(prof.stripe_subscription_id))) {
           stripeSubscriptionId = String(prof.stripe_subscription_id);
           subscriptionsToCancel.add(stripeSubscriptionId);
@@ -2076,6 +2510,8 @@ async function findAndCancelStripeSubscriptions(params: {
         const cs = await stripeApiRequest(`checkout/sessions/${encodeURIComponent(stripeCheckoutSessionId)}`, cfg.secretKey);
         const csSubId = typeof cs?.subscription === 'string' ? cs.subscription : cs?.subscription?.id;
         const csCustId = typeof cs?.customer === 'string' ? cs.customer : cs?.customer?.id;
+        const csPlan = mapStripePlan({ metadataPlan: cs?.metadata?.plan });
+        if (csPlan) canceledPlanSet.add(csPlan);
         if (csSubId && /^sub_[a-zA-Z0-9]+$/.test(csSubId)) subscriptionsToCancel.add(csSubId);
         if (csCustId && /^cus_[a-zA-Z0-9]+$/.test(csCustId)) customerIds.add(csCustId);
       } catch {
@@ -2122,6 +2558,13 @@ async function findAndCancelStripeSubscriptions(params: {
         );
         for (const s of custSubs?.data || []) {
           const st = String(s?.status || '').toLowerCase().trim();
+          const pItem = s?.items?.data?.[0]?.price;
+          const sp = mapStripePlan({
+            metadataPlan: s?.metadata?.plan,
+            priceId: typeof pItem === 'string' ? pItem : pItem?.id || null,
+            unitAmountCents: pItem?.unit_amount ?? null,
+          });
+          if (sp) canceledPlanSet.add(sp);
           if (s?.id && cancelableStatuses.has(st)) {
             subscriptionsToCancel.add(s.id);
           }
@@ -2141,6 +2584,13 @@ async function findAndCancelStripeSubscriptions(params: {
           );
           for (const s of subSearch?.data || []) {
             const st = String(s?.status || '').toLowerCase().trim();
+            const pItem = s?.items?.data?.[0]?.price;
+            const sp = mapStripePlan({
+              metadataPlan: s?.metadata?.plan,
+              priceId: typeof pItem === 'string' ? pItem : pItem?.id || null,
+              unitAmountCents: pItem?.unit_amount ?? null,
+            });
+            if (sp) canceledPlanSet.add(sp);
             if (s?.id && cancelableStatuses.has(st)) {
               subscriptionsToCancel.add(s.id);
             }
@@ -2183,6 +2633,7 @@ async function findAndCancelStripeSubscriptions(params: {
     profileStatus,
     stripeSubscriptionId,
     stripeCustomerId,
+    canceledPlans: Array.from(canceledPlanSet),
   };
 }
 
@@ -2225,12 +2676,18 @@ async function handleCancelStripeSubscription(req: express.Request, res: express
     }
 
     if (!verifiedLiveUser) {
+      const earlySrvProofCancel = verifyServerSessionFromRequest(req, cleanEmail || undefined);
+      const earlyExpProofCancel = origIsJwtShape
+        ? await verifyExpiredSupabaseJwt(origAuthToken, cleanEmail || undefined)
+        : null;
       const recovery = await tryRecoverSupabaseSession({
         authToken: origAuthToken,
         refreshToken: clientRefreshToken,
         serverSessionToken: clientSrvToken,
         cookieHeader: req.headers.cookie,
-        targetEmail: cleanEmail,
+        targetEmail: earlyExpProofCancel?.email || earlySrvProofCancel?.email || cleanEmail,
+        targetUserId: earlyExpProofCancel?.userId || earlySrvProofCancel?.userId || '',
+        hasVerifiedProof: Boolean(earlySrvProofCancel || earlyExpProofCancel),
       });
       if (recovery?.session?.access_token) {
         token = recovery.session.access_token;
@@ -2376,6 +2833,11 @@ async function handleCancelStripeSubscription(req: express.Request, res: express
 
     // Update Supabase profile to free/canceled using service role if available, otherwise live user client
     const dbClient = adminClient || userClient;
+    const perPlanCancelPatch: Record<string, boolean> = {};
+    for (const cp of cancelResult.canceledPlans || []) {
+      perPlanCancelPatch[getTrialFieldForPlan(cp)] = true;
+    }
+
     if (dbClient && isValidUUID(uid)) {
       await updateProfileSubscriptionSafely(
         dbClient,
@@ -2390,6 +2852,7 @@ async function handleCancelStripeSubscription(req: express.Request, res: express
         {
           stripe_subscription_id: null,
           stripe_price_id: null,
+          ...perPlanCancelPatch,
         }
       );
     }
@@ -2397,16 +2860,31 @@ async function handleCancelStripeSubscription(req: express.Request, res: express
     let updatedProfile: any = null;
     if (dbClient && isValidUUID(uid)) {
       try {
-        const { data: profAfter } = await dbClient
+        const { data: profAfter, error: profAfterErr } = await dbClient
           .from('profiles')
-          .select('id, subscription_plan, subscription_status')
+          .select('id, subscription_plan, subscription_status, trial_used_progress, trial_used_performance, trial_used_elite')
           .eq('id', uid)
           .maybeSingle();
-        if (profAfter) updatedProfile = profAfter;
+        if (!profAfterErr && profAfter) {
+          updatedProfile = profAfter;
+        } else {
+          const { data: baseAfter } = await dbClient
+            .from('profiles')
+            .select('id, subscription_plan, subscription_status')
+            .eq('id', uid)
+            .maybeSingle();
+          if (baseAfter) updatedProfile = baseAfter;
+        }
       } catch {
         // ignore read failure
       }
     }
+
+    const trialUsedByPlan = {
+      progress: Boolean(updatedProfile?.trial_used_progress || cancelResult.canceledPlans.includes('progress')),
+      performance: Boolean(updatedProfile?.trial_used_performance || cancelResult.canceledPlans.includes('performance')),
+      elite: Boolean(updatedProfile?.trial_used_elite || cancelResult.canceledPlans.includes('elite')),
+    };
 
     clearCheckoutEntitlementsForUser(
       userId ? String(userId) : uid ? String(uid) : undefined,
@@ -2425,7 +2903,8 @@ async function handleCancelStripeSubscription(req: express.Request, res: express
       plan: 'free',
       status: 'canceled',
       hasUsedTrial: true,
-      user: updatedProfile || (uid ? { id: uid, subscription_plan: 'free', subscription_status: 'canceled' } : null),
+      trialUsedByPlan,
+      user: updatedProfile || (uid ? { id: uid, subscription_plan: 'free', subscription_status: 'canceled', ...perPlanCancelPatch } : null),
       ...(recoveredSession ? { refreshedSession: recoveredSession } : {}),
       ...(newSrvToken ? { serverSessionToken: newSrvToken } : {}),
     });
@@ -2547,7 +3026,7 @@ async function syncStripeEntitlementViaSupabaseEdge(params: {
 
   const runSync = (async () => {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 2500);
+    const timer = setTimeout(() => controller.abort(), 5500);
     try {
       const fnRes = await fetch(`${SUPABASE_URL}/functions/v1/create-checkout-session`, {
         method: 'POST',
@@ -2876,21 +3355,32 @@ app.get('/api/stripe/entitlement', async (req, res) => {
     let verifiedJwtEmail = '';
     let userClient: any = null;
     let isValidLiveJwt = false;
+    let recoveredSession: any = null;
+    let newSrvToken = '';
 
     if (hasJwt) {
-      try {
+      const localActive = await verifyActiveSupabaseJwtLocally(rawToken);
+      if (localActive?.id) {
         userClient = createStatelessSupabase(rawToken);
-        const { data: authData } = await Promise.race([
-          userClient.auth.getUser(rawToken),
-          new Promise<{ data: null }>((resolve) => setTimeout(() => resolve({ data: null }), 3000)),
-        ]);
-        if (authData?.user?.id) {
-          verifiedJwtUid = authData.user.id;
-          verifiedJwtEmail = authData.user.email ? String(authData.user.email).toLowerCase().trim() : '';
-          isValidLiveJwt = true;
+        verifiedJwtUid = localActive.id;
+        verifiedJwtEmail = localActive.email ? String(localActive.email).toLowerCase().trim() : '';
+        isValidLiveJwt = true;
+      } else {
+        try {
+          userClient = createStatelessSupabase(rawToken);
+          const { data: authData } = await Promise.race([
+            userClient.auth.getUser(rawToken),
+            new Promise<{ data: null }>((resolve) => setTimeout(() => resolve({ data: null }), 3000)),
+          ]);
+          if (authData?.user?.id) {
+            verifiedJwtUid = authData.user.id;
+            verifiedJwtEmail = authData.user.email ? String(authData.user.email).toLowerCase().trim() : '';
+            isValidLiveJwt = true;
+            cacheVerifiedJwtUser(rawToken, authData.user, Date.now() + 60_000);
+          }
+        } catch {
+          // ignore and try expired JWT JWKS signature
         }
-      } catch {
-        // ignore and try expired JWT JWKS signature
       }
       if (!verifiedJwtUid) {
         const expId = await verifyExpiredSupabaseJwt(rawToken);
@@ -2901,7 +3391,10 @@ app.get('/api/stripe/entitlement', async (req, res) => {
       }
     }
 
-    if (!isValidLiveJwt && (headerRefresh || srvProof || verifiedJwtEmail)) {
+    // Only attempt recovery on GET /api/stripe/entitlement when we have a cryptographically verified proof
+    // or a refresh token — AND always return any rotated session back to the client so single-use tokens are NEVER discarded!
+    const hasEntVerifiedProof = Boolean(srvProof || verifiedJwtUid);
+    if (!isValidLiveJwt && (headerRefresh || hasEntVerifiedProof)) {
       try {
         const rec = await tryRecoverSupabaseSession({
           authToken: hasJwt ? rawToken : '',
@@ -2909,14 +3402,22 @@ app.get('/api/stripe/entitlement', async (req, res) => {
           serverSessionToken: headerSrvSess,
           cookieHeader: req.headers.cookie,
           targetEmail: verifiedJwtEmail || srvProof?.email || queryEmail || '',
+          targetUserId: verifiedJwtUid || srvProof?.userId || '',
+          hasVerifiedProof: hasEntVerifiedProof,
         });
         if (rec?.session?.access_token) {
           rawToken = rec.session.access_token;
+          recoveredSession = rec.session;
           userClient = createStatelessSupabase(rawToken);
           isValidLiveJwt = true;
           if (rec.session.user?.id) verifiedJwtUid = rec.session.user.id;
           if (rec.session.user?.email) {
             verifiedJwtEmail = String(rec.session.user.email).toLowerCase().trim();
+          }
+          const recEmailForSrv = verifiedJwtEmail || srvProof?.email || queryEmail || '';
+          if (recEmailForSrv) {
+            newSrvToken = createServerSessionToken(recEmailForSrv, verifiedJwtUid || srvProof?.userId || undefined);
+            setServerSessionCookie(res, newSrvToken, req);
           }
         }
       } catch {
@@ -2931,26 +3432,48 @@ app.get('/api/stripe/entitlement', async (req, res) => {
       return res.json({ active: false, plan: 'free', status: 'inactive' });
     }
 
+    const entFullSelect =
+      'id, email, subscription_plan, subscription_status, subscription_grace_until, subscription_cancelled_at, subscription_updated_at, stripe_customer_id, stripe_subscription_id, stripe_price_id, has_used_trial, trial_used, trial_used_progress, trial_used_performance, trial_used_elite';
+    const entBaseSelect =
+      'id, email, subscription_plan, subscription_status, subscription_grace_until, subscription_cancelled_at, subscription_updated_at';
     const adminDb = getServiceRoleSupabase();
     const lookupDb = adminDb || userClient;
     let profRow: any = null;
     if (lookupDb) {
       try {
         if (effectiveUid && isValidUUID(effectiveUid)) {
-          const { data } = await lookupDb
+          const { data, error: eErr } = await lookupDb
             .from('profiles')
-            .select('id, email, subscription_plan, subscription_status, subscription_grace_until, subscription_cancelled_at, subscription_updated_at')
+            .select(entFullSelect)
             .eq('id', effectiveUid)
             .maybeSingle();
-          profRow = data;
+          if (!eErr) {
+            profRow = data;
+          } else {
+            const { data: baseData } = await lookupDb
+              .from('profiles')
+              .select(entBaseSelect)
+              .eq('id', effectiveUid)
+              .maybeSingle();
+            profRow = baseData;
+          }
         }
         if (!profRow && effectiveEmail) {
-          const { data } = await lookupDb
+          const { data, error: eErr } = await lookupDb
             .from('profiles')
-            .select('id, email, subscription_plan, subscription_status, subscription_grace_until, subscription_cancelled_at, subscription_updated_at')
+            .select(entFullSelect)
             .ilike('email', effectiveEmail)
             .maybeSingle();
-          profRow = data;
+          if (!eErr) {
+            profRow = data;
+          } else {
+            const { data: baseData } = await lookupDb
+              .from('profiles')
+              .select(entBaseSelect)
+              .ilike('email', effectiveEmail)
+              .maybeSingle();
+            profRow = baseData;
+          }
         }
       } catch {
         // ignore profile lookup error
@@ -3055,6 +3578,15 @@ app.get('/api/stripe/entitlement', async (req, res) => {
       clearCheckoutEntitlementsForUser(profRow?.id || effectiveUid || null, effectiveEmail || null);
     }
 
+    const trialUsedByPlan = await resolveTrialUsedByPlanServer({
+      profile: profRow,
+      cfg: getServerStripeConfig(),
+      email: effectiveEmail || profRow?.email || null,
+    });
+    if (bestPlan === 'progress' || bestPlan === 'performance' || bestPlan === 'elite') {
+      trialUsedByPlan[bestPlan] = true;
+    }
+
     if (bestPlan !== 'free' && isServerStatusWithinGrace(bestStatus, profRow?.subscription_grace_until)) {
       recordConfirmedRedirectSubscription({
         userId: profRow?.id || effectiveUid || null,
@@ -3070,6 +3602,9 @@ app.get('/api/stripe/entitlement', async (req, res) => {
         graceUntil: profRow?.subscription_grace_until || null,
         timestamp: bestTimestamp,
         verifiedBy: bestVerifiedBy,
+        trialUsedByPlan,
+        ...(recoveredSession ? { recoveredSession } : {}),
+        ...(newSrvToken ? { serverSessionToken: newSrvToken } : {}),
       });
     }
 
@@ -3078,6 +3613,9 @@ app.get('/api/stripe/entitlement', async (req, res) => {
       plan: 'free',
       status: bestStatus || 'inactive',
       downgraded: bestStatus === 'canceled' || bestStatus === 'unpaid' || bestStatus === 'incomplete_expired',
+      trialUsedByPlan,
+      ...(recoveredSession ? { recoveredSession } : {}),
+      ...(newSrvToken ? { serverSessionToken: newSrvToken } : {}),
     });
   } catch (err: any) {
     return res.status(500).json({ active: false, plan: 'free', error: err?.message });
@@ -3184,6 +3722,45 @@ app.post('/api/stripe/confirm-redirect', async (req, res) => {
       }
     }
 
+    let edgeDbSynced = false;
+
+    // 1.5. When STRIPE_SECRET_KEY lives in Supabase Edge Functions and session_id was returned, verify via Edge Function
+    if (!confirmedPlan && !cfg.configured && cleanSessionId.startsWith('cs_')) {
+      try {
+        const edgeController = new AbortController();
+        const edgeTimer = setTimeout(() => edgeController.abort(), 8000);
+        const edgeRes = await fetch(`${SUPABASE_URL}/functions/v1/create-checkout-session`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            apikey: SUPABASE_ANON_KEY,
+            Authorization: `Bearer ${liveJwt ? rawToken : SUPABASE_ANON_KEY}`,
+          },
+          body: JSON.stringify({
+            action: 'verify_session',
+            session_id: cleanSessionId,
+            ...(req.body?.plan ? { plan: String(req.body.plan).trim() } : {}),
+            ...(targetUid ? { user_id: targetUid } : {}),
+            ...(targetEmail ? { email: targetEmail } : {}),
+          }),
+          signal: edgeController.signal,
+        }).finally(() => clearTimeout(edgeTimer));
+
+        const edgeData: any = await edgeRes.json().catch(() => null);
+        const edgePlan = normalizeServerPlan(edgeData?.plan);
+        const edgeStatus = String(edgeData?.status || 'active').toLowerCase().trim();
+        if (edgeRes.ok && edgeData?.verified && edgePlan !== 'free' && SERVER_ACTIVE_SUBSCRIPTION_STATUSES.has(edgeStatus)) {
+          confirmedPlan = edgePlan as PaidPlanKey;
+          confirmedStatus = edgeStatus;
+          resolvedSubId = edgeData.subscription_id || resolvedSubId;
+          resolvedCustomerId = edgeData.customer_id || resolvedCustomerId;
+          edgeDbSynced = Boolean(edgeData.db_synced ?? true);
+        }
+      } catch (edgeConfirmErr: any) {
+        console.debug('[Stripe] confirm-redirect Edge session verify note:', edgeConfirmErr?.message || edgeConfirmErr);
+      }
+    }
+
     // 2. Otherwise verify via Edge Function / Stripe email lookup / Postgres profile
     if (!confirmedPlan && liveJwt) {
       const synced = await syncStripeEntitlementViaSupabaseEdge({
@@ -3194,6 +3771,7 @@ app.post('/api/stripe/confirm-redirect', async (req, res) => {
       if (synced?.active && synced.plan !== 'free') {
         confirmedPlan = synced.plan as PaidPlanKey;
         confirmedStatus = synced.status || 'active';
+        edgeDbSynced = true;
       }
     }
 
@@ -3250,7 +3828,7 @@ app.post('/api/stripe/confirm-redirect', async (req, res) => {
 
     clearPendingCheckoutForUser(targetUid || null, targetEmail || null);
 
-    let dbSynced = false;
+    let dbSynced = edgeDbSynced;
     if (adminDb && targetUid && isValidUUID(targetUid)) {
       await updateProfileSubscriptionSafely(
         adminDb,
@@ -3268,6 +3846,7 @@ app.post('/api/stripe/confirm-redirect', async (req, res) => {
           ...(resolvedSubId ? { stripe_subscription_id: resolvedSubId } : {}),
           ...(resolvedCustomerId ? { stripe_customer_id: resolvedCustomerId } : {}),
           ...(resolvedPriceId ? { stripe_price_id: resolvedPriceId } : {}),
+          [getTrialFieldForPlan(confirmedPlan)]: true,
         }
       );
       dbSynced = true;
@@ -3364,13 +3943,19 @@ app.post('/api/user/delete-account', async (req, res) => {
 
     let recoveredSession: any = null;
     if (!verifiedLiveUser && candidateRefreshTokens.length > 0) {
+      const earlySrvProofDel =
+        verifyServerSessionToken(clientSrvToken, cleanEmail || undefined) ||
+        verifyServerSessionFromRequest(req, cleanEmail || undefined);
+      const earlyExpProofDel = isJwt ? await verifyExpiredSupabaseJwt(rawToken, cleanEmail || undefined) : null;
       const recovery = await tryRecoverSupabaseSession({
         authToken: rawToken,
         refreshToken: clientRefreshToken,
         refreshTokens: candidateRefreshTokens,
         serverSessionToken: clientSrvToken,
         cookieHeader: req.headers.cookie,
-        targetEmail: cleanEmail,
+        targetEmail: earlyExpProofDel?.email || earlySrvProofDel?.email || cleanEmail,
+        targetUserId: earlyExpProofDel?.userId || earlySrvProofDel?.userId || '',
+        hasVerifiedProof: Boolean(earlySrvProofDel || earlyExpProofDel),
       });
       if (recovery?.session?.access_token) {
         recoveredSession = recovery.session;
@@ -4112,12 +4697,18 @@ app.post('/api/user/export-data', async (req, res) => {
 
     let recoveredSession: any = null;
     if (!verifiedLiveUser) {
+      const earlySrvProofPortal =
+        verifyServerSessionToken(clientSrvToken, cleanEmail || undefined) ||
+        verifyServerSessionFromRequest(req, cleanEmail || undefined);
+      const earlyExpProofPortal = isJwt ? await verifyExpiredSupabaseJwt(rawToken, cleanEmail || undefined) : null;
       const recovery = await tryRecoverSupabaseSession({
         authToken: rawToken,
         refreshToken: clientRefreshToken,
         serverSessionToken: clientSrvToken,
         cookieHeader: req.headers.cookie,
-        targetEmail: cleanEmail,
+        targetEmail: earlyExpProofPortal?.email || earlySrvProofPortal?.email || cleanEmail,
+        targetUserId: earlyExpProofPortal?.userId || earlySrvProofPortal?.userId || '',
+        hasVerifiedProof: Boolean(earlySrvProofPortal || earlyExpProofPortal),
       });
       if (recovery?.session?.access_token) {
         recoveredSession = recovery.session;
@@ -4606,6 +5197,149 @@ async function verifyExpiredSupabaseJwt(token: string, expectedEmail?: string): 
   }
 }
 
+// In-memory single-flight refresh deduplication & short-lived rotated-token cache.
+// Strictly memory-only (never written to disk) so concurrent or stale requests never trigger
+// Supabase Refresh Token Reuse Detection and revoke a user's session family.
+const ROTATED_REFRESH_TTL_MS = 3 * 60 * 1000;
+const LIVE_USER_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_SESSION_CACHE_ENTRIES = 500;
+
+const inFlightRefreshMap = new Map<string, Promise<{ session: any | null; syncNeeded: boolean }>>();
+const rotatedRefreshCache = new Map<string, { session: any; cachedAt: number }>();
+const latestUserLiveSessionCache = new Map<string, { session: any; cachedAt: number }>();
+
+function hashSessionKey(raw: string): string {
+  return crypto.createHash('sha256').update(raw).digest('hex');
+}
+
+function getTokenExpMs(accessToken: string): number {
+  try {
+    const parts = String(accessToken || '').split('.');
+    if (parts.length !== 3) return 0;
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf-8'));
+    const exp = Number(payload?.exp || 0);
+    return Number.isFinite(exp) && exp > 0 ? exp * 1000 : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function pruneMapCap<T>(map: Map<string, T>) {
+  while (map.size > MAX_SESSION_CACHE_ENTRIES) {
+    const oldestKey = map.keys().next().value;
+    if (!oldestKey) break;
+    map.delete(oldestKey);
+  }
+}
+
+function cacheLiveSupabaseSession(session: any, previousRefreshTokens: string[] = []) {
+  if (!session?.access_token) return;
+  const now = Date.now();
+  const prevList = Array.from(
+    new Set(
+      previousRefreshTokens
+        .map((t) => String(t || '').trim())
+        .filter(Boolean)
+    )
+  );
+  for (const prevTok of prevList) {
+    const key = hashSessionKey(prevTok);
+    rotatedRefreshCache.delete(key);
+    rotatedRefreshCache.set(key, { session, cachedAt: now });
+  }
+  pruneMapCap(rotatedRefreshCache);
+
+  const uid = session?.user?.id ? String(session.user.id).trim() : '';
+  const email = session?.user?.email ? String(session.user.email).toLowerCase().trim() : '';
+  if (uid) {
+    const uKey = `uid:${uid}`;
+    latestUserLiveSessionCache.delete(uKey);
+    latestUserLiveSessionCache.set(uKey, { session, cachedAt: now });
+  }
+  if (email) {
+    const eKey = `email:${email}`;
+    latestUserLiveSessionCache.delete(eKey);
+    latestUserLiveSessionCache.set(eKey, { session, cachedAt: now });
+  }
+  pruneMapCap(latestUserLiveSessionCache);
+}
+
+function clearCachedUserLiveSession(userId?: string | null, email?: string | null) {
+  if (userId) latestUserLiveSessionCache.delete(`uid:${String(userId).trim()}`);
+  if (email) latestUserLiveSessionCache.delete(`email:${String(email).toLowerCase().trim()}`);
+}
+
+function getFreshCachedRotatedSession(refreshTok: string): any | null {
+  const key = hashSessionKey(refreshTok);
+  const entry = rotatedRefreshCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.cachedAt > ROTATED_REFRESH_TTL_MS) {
+    rotatedRefreshCache.delete(key);
+    return null;
+  }
+  return entry.session;
+}
+
+function getCachedLiveSessionForVerifiedUser(userId?: string, email?: string): any | null {
+  const now = Date.now();
+  const keys = [
+    userId ? `uid:${String(userId).trim()}` : '',
+    email ? `email:${String(email).toLowerCase().trim()}` : '',
+  ].filter(Boolean);
+  for (const k of keys) {
+    const entry = latestUserLiveSessionCache.get(k);
+    if (!entry) continue;
+    if (now - entry.cachedAt > LIVE_USER_SESSION_TTL_MS) {
+      latestUserLiveSessionCache.delete(k);
+      continue;
+    }
+    return entry.session;
+  }
+  return null;
+}
+
+async function refreshSingleTokenLocked(
+  refreshToken: string,
+  allSuppliedTokens: string[]
+): Promise<{ session: any | null; syncNeeded: boolean }> {
+  const key = hashSessionKey(refreshToken);
+
+  const cachedRotated = getFreshCachedRotatedSession(refreshToken);
+  if (cachedRotated?.access_token) {
+    return { session: cachedRotated, syncNeeded: false };
+  }
+
+  const existing = inFlightRefreshMap.get(key);
+  if (existing) {
+    return existing;
+  }
+
+  const promise = (async () => {
+    try {
+      const { data: refreshed, error: refreshErr } = await createStatelessSupabase().auth.refreshSession({
+        refresh_token: refreshToken,
+      });
+      if (!refreshErr && refreshed?.session?.access_token) {
+        cacheLiveSupabaseSession(refreshed.session, [refreshToken, ...allSuppliedTokens]);
+        return { session: refreshed.session, syncNeeded: false };
+      }
+      // If another request just rotated this token moments before we entered GoTrue, re-check cache.
+      const raced = getFreshCachedRotatedSession(refreshToken);
+      if (raced?.access_token) {
+        return { session: raced, syncNeeded: false };
+      }
+      return { session: null, syncNeeded: false };
+    } catch {
+      return { session: null, syncNeeded: false };
+    } finally {
+      inFlightRefreshMap.delete(key);
+    }
+  })();
+
+  inFlightRefreshMap.set(key, promise);
+  return promise;
+}
+
 async function tryRecoverSupabaseSession(opts: {
   authToken?: string;
   refreshToken?: string;
@@ -4613,8 +5347,10 @@ async function tryRecoverSupabaseSession(opts: {
   serverSessionToken?: string;
   cookieHeader?: string;
   targetEmail?: string;
+  targetUserId?: string;
+  hasVerifiedProof?: boolean;
+  forceRefresh?: boolean;
 }): Promise<{ session: any | null; syncNeeded: boolean }> {
-  // Recover live Supabase session strictly via a valid Supabase refresh_token
   const candidates = Array.from(
     new Set(
       [
@@ -4626,16 +5362,42 @@ async function tryRecoverSupabaseSession(opts: {
     )
   ).slice(0, 6);
 
-  for (const candidateRefresh of candidates) {
-    try {
-      const { data: refreshed, error: refreshErr } = await createStatelessSupabase().auth.refreshSession({
-        refresh_token: candidateRefresh,
-      });
-      if (!refreshErr && refreshed?.session?.access_token) {
-        return { session: refreshed.session, syncNeeded: false };
+  // 1. Check rotated-token reuse cache FIRST so stale/concurrent requests never hit GoTrue twice.
+  if (!opts.forceRefresh) {
+    for (const candidateRefresh of candidates) {
+      const cached = getFreshCachedRotatedSession(candidateRefresh);
+      if (cached?.access_token) {
+        const expMs = getTokenExpMs(cached.access_token);
+        if (!expMs || expMs > Date.now() + 30_000) {
+          return { session: cached, syncNeeded: false };
+        }
+        if (cached.refresh_token && !candidates.includes(cached.refresh_token)) {
+          candidates.unshift(cached.refresh_token);
+        }
       }
-    } catch {
-      // try next candidate refresh token
+    }
+  }
+
+  // 2. Cryptographically verified callers (valid washek_srv_session or JWKS-verified JWT) may reuse
+  //    their latest cached live session (refreshing it once if near expiry).
+  if (opts.hasVerifiedProof && (opts.targetUserId || opts.targetEmail)) {
+    const cachedUserSess = getCachedLiveSessionForVerifiedUser(opts.targetUserId, opts.targetEmail);
+    if (cachedUserSess?.access_token) {
+      const expMs = getTokenExpMs(cachedUserSess.access_token);
+      if (!opts.forceRefresh && expMs > Date.now() + 60_000) {
+        return { session: cachedUserSess, syncNeeded: false };
+      }
+      if (cachedUserSess.refresh_token && !candidates.includes(cachedUserSess.refresh_token)) {
+        candidates.unshift(cachedUserSess.refresh_token);
+      }
+    }
+  }
+
+  // 3. Single-flight refresh against GoTrue (stops on first live session; never loops unnecessarily).
+  for (const candidateRefresh of candidates) {
+    const result = await refreshSingleTokenLocked(candidateRefresh, candidates);
+    if (result?.session?.access_token) {
+      return result;
     }
   }
 
@@ -4794,6 +5556,7 @@ app.post('/api/auth/signin', async (req, res) => {
 
       const srvToken = createServerSessionToken(cleanEmail, data.user.id);
       setServerSessionCookie(res, srvToken, req);
+      cacheLiveSupabaseSession(data.session);
       return res.json({
         success: true,
         user: data.user,
@@ -4863,6 +5626,10 @@ app.post('/api/auth/signin', async (req, res) => {
 });
 
 app.post('/api/auth/logout', (req, res) => {
+  const srvProof = verifyServerSessionFromRequest(req);
+  if (srvProof) {
+    clearCachedUserLiveSession(srvProof.userId, srvProof.email);
+  }
   clearServerSessionCookie(res, req);
   return res.json({ success: true });
 });
@@ -5088,6 +5855,7 @@ app.post('/api/auth/signup', async (req, res) => {
         });
         const srvToken = createServerSessionToken(cleanEmail, signData.user.id);
         setServerSessionCookie(res, srvToken, req);
+        cacheLiveSupabaseSession(signData.session);
         return res.json({
           success: true,
           isNewAccount: false,
@@ -5212,6 +5980,12 @@ app.post('/api/auth/signup', async (req, res) => {
 
     const srvToken = createServerSessionToken(cleanEmail, userId);
     setServerSessionCookie(res, srvToken, req);
+    cacheLiveSupabaseSession({
+      ...data.session,
+      access_token: data.session.access_token,
+      refresh_token: data.session.refresh_token,
+      user: data.session.user || data.user || athleteUser,
+    });
     return res.json({
       success: true,
       isNewAccount: true,
@@ -5507,7 +6281,7 @@ app.post('/api/auth/change-password', async (req, res) => {
 // Silent Supabase session recovery & server-session bridge for active signed-in users
 app.post('/api/auth/refresh-supabase-session', async (req, res) => {
   try {
-    const { email, userId, refreshToken } = req.body || {};
+    const { email, userId, refreshToken, refreshTokens } = req.body || {};
     const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
     const cleanUid = typeof userId === 'string' ? userId.trim() : '';
     const authHeader = req.headers.authorization ? String(req.headers.authorization) : '';
@@ -5529,6 +6303,10 @@ app.post('/api/auth/refresh-supabase-session', async (req, res) => {
         pendingEntryForRefresh = pendingMatch;
       }
     }
+    const candidateRefreshTokens = [
+      ...(Array.isArray(refreshTokens) ? refreshTokens : []),
+      effectiveRefreshToken,
+    ].filter(Boolean);
 
     // 0. If caller already carries a live valid Supabase JWT (e.g. Google OAuth / OTP / restored session),
     // verify it and immediately bridge a 30-day serverSessionToken + HttpOnly cookie.
@@ -5571,13 +6349,16 @@ app.post('/api/auth/refresh-supabase-session', async (req, res) => {
             ...(authEnt.subscription_plan !== 'free' ? { subscription_cancelled_at: null } : {}),
           };
 
+          const liveSessionObj = {
+            access_token: token,
+            ...(effectiveRefreshToken ? { refresh_token: effectiveRefreshToken } : {}),
+            user: liveUser,
+          };
+          cacheLiveSupabaseSession(liveSessionObj, candidateRefreshTokens);
+
           return res.json({
             success: true,
-            session: {
-              access_token: token,
-              ...(effectiveRefreshToken ? { refresh_token: effectiveRefreshToken } : {}),
-              user: liveUser,
-            },
+            session: liveSessionObj,
             user: liveUser,
             profile: resolvedProfile,
             serverSessionToken: newSrvToken,
@@ -5588,19 +6369,26 @@ app.post('/api/auth/refresh-supabase-session', async (req, res) => {
       }
     }
 
+    const preSrvProof = verifyServerSessionFromRequest(req, cleanEmail || undefined);
+    const preExpiredJwtProof = hasJwtShape
+      ? await verifyExpiredSupabaseJwt(token, cleanEmail || undefined)
+      : null;
+
     const recovery = await tryRecoverSupabaseSession({
       authToken: token,
       refreshToken: effectiveRefreshToken,
+      refreshTokens: candidateRefreshTokens,
       serverSessionToken: srvToken,
       cookieHeader: req.headers.cookie,
-      targetEmail: cleanEmail,
+      targetEmail: preExpiredJwtProof?.email || preSrvProof?.email || cleanEmail,
+      targetUserId: preExpiredJwtProof?.userId || preSrvProof?.userId || '',
+      hasVerifiedProof: Boolean(preSrvProof || preExpiredJwtProof),
     });
 
-    if (pendingEntryForRefresh) {
-      delete pendingEntryForRefresh.refreshToken;
-    }
-
     if (recovery?.session?.access_token) {
+      if (pendingEntryForRefresh) {
+        delete pendingEntryForRefresh.refreshToken;
+      }
       const resolvedEmail = (recovery.session.user?.email || email || '').toLowerCase().trim();
       const newSrvToken = createServerSessionToken(resolvedEmail, recovery.session.user?.id);
       setServerSessionCookie(res, newSrvToken, req);
@@ -5715,6 +6503,7 @@ app.post('/api/auth/sync-supabase-session', async (req, res) => {
 
     const srvToken = createServerSessionToken(cleanEmail, data.user.id);
     setServerSessionCookie(res, srvToken, req);
+    cacheLiveSupabaseSession(data.session);
 
     let profile: any = null;
     try {
@@ -5779,6 +6568,7 @@ app.post('/api/auth/sync-vault-after-otp', async (req, res) => {
 
     const srvToken = createServerSessionToken(cleanEmail, data.user.id);
     setServerSessionCookie(res, srvToken, req);
+    cacheLiveSupabaseSession({ access_token: token, user: data.user });
 
     let profile: any = null;
     try {
@@ -6218,7 +7008,7 @@ async function resolveAuthoritativeAiUser(
   const jwtUid = expiredJwtIdentity?.userId && isValidUUID(expiredJwtIdentity.userId) ? expiredJwtIdentity.userId : null;
   const resolvedUid = srvUid || jwtUid || (resolvedEmail ? 'usr_' + Buffer.from(resolvedEmail.slice(0, 8)).toString('hex') : null);
 
-  // Attempt live Supabase session recovery via refresh token or vault when JWT was expired/missing
+  // Attempt live Supabase session recovery via refresh token or verified cache when JWT was expired/missing
   if (headerRefreshToken || srvSession || expiredJwtIdentity) {
     try {
       const recovery = await tryRecoverSupabaseSession({
@@ -6227,6 +7017,8 @@ async function resolveAuthoritativeAiUser(
         serverSessionToken: headerServerSession,
         cookieHeader: req.headers.cookie,
         targetEmail: resolvedEmail || undefined,
+        targetUserId: srvUid || jwtUid || undefined,
+        hasVerifiedProof: Boolean(srvSession || expiredJwtIdentity),
       });
       if (recovery?.session?.access_token && recovery?.session?.user?.id) {
         const recJwt = recovery.session.access_token;
@@ -7176,9 +7968,13 @@ app.post('/api/ai-generate', async (req, res) => {
     // while post-workout multi-week adaptation is Progress+ (adaptive programming).
     let requiredTier = AI_TYPE_REQUIRED_PLAN[String(type || 'general')];
     if (type === 'live_workout_adjustment') {
-      const isPostWorkoutAdaptation =
+      const hasAdjustedExercisesSchema =
         Boolean(response_json_schema?.properties?.adjusted_exercises) ||
         Boolean(schema?.properties?.adjusted_exercises);
+      const isPostWorkoutAdaptation =
+        hasAdjustedExercisesSchema &&
+        typeof prompt === 'string' &&
+        prompt.includes('POST-WORKOUT FEEDBACK');
       requiredTier = isPostWorkoutAdaptation ? 'progress' : 'elite';
     }
 
@@ -7932,9 +8728,13 @@ app.post('/api/ai-stream', async (req, res) => {
     let effectivePlan = authCtx.effectivePlan;
     let requiredTier = AI_TYPE_REQUIRED_PLAN[String(type || 'general')];
     if (type === 'live_workout_adjustment') {
-      const isPostWorkoutAdaptation =
+      const hasAdjustedExercisesSchema =
         Boolean(response_json_schema?.properties?.adjusted_exercises) ||
         Boolean(schema?.properties?.adjusted_exercises);
+      const isPostWorkoutAdaptation =
+        hasAdjustedExercisesSchema &&
+        typeof prompt === 'string' &&
+        prompt.includes('POST-WORKOUT FEEDBACK');
       requiredTier = isPostWorkoutAdaptation ? 'progress' : 'elite';
     }
     if (requiredTier && !hasRequiredServerPlan(effectivePlan, requiredTier)) {
@@ -9176,6 +9976,8 @@ async function resolveVerifiedServerIdentity(req: express.Request): Promise<{
         serverSessionToken: headerSrvTok,
         cookieHeader: req.headers.cookie,
         targetEmail: email || undefined,
+        targetUserId: (expiredJwtProof?.userId || srvUid || undefined),
+        hasVerifiedProof: verified,
       });
       if (recovered?.session?.access_token) {
         recoveredSession = recovered.session;
@@ -9280,7 +10082,7 @@ app.post('/api/storage/upload', async (req, res) => {
       return res.status(401).json({
         success: false,
         code: 'SUPABASE_SESSION_EXPIRED',
-        error: 'Cloud session expired. Please sign in again to sync photos to Supabase.',
+        error: 'Cloud photo sync is reconnecting. Please try again in a moment.',
       });
     }
 
@@ -9407,7 +10209,7 @@ app.post('/api/storage/signed-url', async (req, res) => {
       return res.status(401).json({
         success: false,
         code: 'SUPABASE_SESSION_EXPIRED',
-        error: 'Cloud session expired. Please sign in again.',
+        error: 'Cloud media access is reconnecting. Please try again in a moment.',
       });
     }
 
@@ -9461,7 +10263,7 @@ app.post('/api/storage/signed-urls', async (req, res) => {
       return res.status(401).json({
         success: false,
         code: 'SUPABASE_SESSION_EXPIRED',
-        error: 'Cloud session expired. Please sign in again.',
+        error: 'Cloud media access is reconnecting. Please try again in a moment.',
       });
     }
 
@@ -9541,7 +10343,7 @@ app.post('/api/storage/delete', async (req, res) => {
       return res.status(401).json({
         success: false,
         code: 'SUPABASE_SESSION_EXPIRED',
-        error: 'Cloud session expired. Please sign in again.',
+        error: 'Cloud storage is reconnecting. Please try again in a moment.',
       });
     }
 
@@ -9630,7 +10432,7 @@ app.post('/api/storage/cleanup-avatars', async (req, res) => {
       return res.status(401).json({
         success: false,
         code: 'SUPABASE_SESSION_EXPIRED',
-        error: 'Cloud session expired. Please sign in again.',
+        error: 'Cloud storage is reconnecting. Please try again in a moment.',
       });
     }
 
@@ -9731,6 +10533,9 @@ const PROTECTED_PROFILE_FIELDS = new Set([
   'subscription_updated_at',
   'has_used_trial',
   'trial_used',
+  'trial_used_progress',
+  'trial_used_performance',
+  'trial_used_elite',
   'role',
   'is_admin',
 ]);
@@ -9761,7 +10566,7 @@ app.post('/api/entity/sync', async (req, res) => {
       return res.status(401).json({
         success: false,
         code: 'SUPABASE_SESSION_EXPIRED',
-        error: 'Cloud session expired. Please sign in again.',
+        error: 'Cloud sync is reconnecting. Please try again in a moment.',
       });
     }
 
@@ -10211,7 +11016,7 @@ app.post('/api/entity/hydrate', async (req, res) => {
       return res.status(401).json({
         success: false,
         code: 'SUPABASE_SESSION_EXPIRED',
-        error: 'Cloud session expired. Please sign in again.',
+        error: 'Cloud sync is reconnecting. Please try again in a moment.',
       });
     }
 

@@ -290,6 +290,154 @@ async function clearGracePeriodCancellation(
   }
 }
 
+function escapeEmailHtml(value: string): string {
+  return String(value || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function formatPlanLabel(plan: string): string {
+  const normalized = String(plan || '').trim().toLowerCase();
+  if (!normalized) return 'paid';
+  return normalized.charAt(0).toUpperCase() + normalized.slice(1);
+}
+
+/*
+ * Best-effort: notify the user by email via Resend when their
+ * 3-day payment-failure grace period starts (without canceling).
+ * Never throws so it cannot block the authoritative DB sync.
+ */
+async function sendGracePeriodStartedEmail({
+  userId,
+  customerId,
+  toEmail,
+  fullName,
+  plan,
+  graceUntilIso,
+}: {
+  userId: string;
+  customerId: string | null;
+  toEmail?: string | null;
+  fullName?: string | null;
+  plan: string;
+  graceUntilIso: string;
+}) {
+  try {
+    const resendApiKey = String(Deno.env.get('RESEND_API_KEY') || '').trim();
+    if (!resendApiKey || resendApiKey.includes('YOUR_')) {
+      console.warn('[WASHEK GRACE EMAIL] RESEND_API_KEY not configured; skipping grace-period notification.');
+      return;
+    }
+
+    let recipient = String(toEmail || '').trim();
+    if (!recipient && userId) {
+      try {
+        const { data: authData } = await supabase.auth.admin.getUserById(userId);
+        recipient = String(authData?.user?.email || '').trim();
+      } catch {
+        // fall through to Stripe customer lookup
+      }
+    }
+    if (!recipient && customerId) {
+      try {
+        const customer = await stripe.customers.retrieve(customerId);
+        if (!('deleted' in customer) && customer.email) {
+          recipient = String(customer.email).trim();
+        }
+      } catch {
+        // ignore lookup failure
+      }
+    }
+    if (!recipient) {
+      console.warn('[WASHEK GRACE EMAIL] No recipient email found for user:', userId);
+      return;
+    }
+
+    const fromAddress =
+      String(Deno.env.get('CONTACT_EMAIL_FROM') || '').trim() ||
+      String(Deno.env.get('CONTACT_FROM_EMAIL') || '').trim() ||
+      'WASHEK <onboarding@resend.dev>';
+    const appUrl = String(Deno.env.get('APP_URL') || '').trim().replace(/\/+$/, '');
+    const profileUrl = appUrl ? `${appUrl}/profile` : '';
+    const planLabel = formatPlanLabel(plan);
+    const deadlineDate = new Date(graceUntilIso);
+    const formattedDeadline = Number.isFinite(deadlineDate.getTime())
+      ? `${deadlineDate.toUTCString().replace('GMT', 'UTC')}`
+      : '3 days from now';
+
+    const greetingText = fullName ? `Hi ${String(fullName).trim()},` : 'Hi,';
+    const safeGreeting = escapeEmailHtml(greetingText);
+    const safePlanLabel = escapeEmailHtml(planLabel);
+    const safeDeadline = escapeEmailHtml(formattedDeadline);
+    const safeProfileUrl = profileUrl ? escapeEmailHtml(profileUrl) : '';
+
+    const subject = 'Action needed: Your WASHEK subscription payment failed';
+    const text = [
+      greetingText,
+      '',
+      `We weren't able to process your latest payment for your WASHEK ${planLabel} subscription.`,
+      '',
+      `Your account is now in a 3-day grace period so you can update your payment method without losing progress. Your paid access remains active until ${formattedDeadline}.`,
+      '',
+      'If payment is not updated by then, your account will automatically move back to the Free plan and your subscription will be canceled so you will not be charged again after losing access.',
+      '',
+      profileUrl
+        ? `Update your payment method here: ${profileUrl}`
+        : 'To update your payment method, open WASHEK and go to your Athlete Profile → Manage Plan.',
+      '',
+      'If you have any questions, reply to this email or contact washekfitness@gmail.com.',
+      '',
+      '— WASHEK',
+    ].join('\n');
+
+    const html = `
+      <div style="font-family: Arial, sans-serif; line-height: 1.6; color: #111; max-width: 560px;">
+        <h2 style="color: #0f172a; margin-bottom: 12px;">Action needed: Payment failed</h2>
+        <p>${safeGreeting}</p>
+        <p>We weren&apos;t able to process your latest payment for your <strong>WASHEK ${safePlanLabel}</strong> subscription.</p>
+        <p>Your account is now in a <strong>3-day grace period</strong> so you can update your payment method without interruption. Paid access stays active until <strong>${safeDeadline}</strong>.</p>
+        <p>If payment is not updated by then, your account will automatically return to the Free plan and your subscription will be canceled so you won&apos;t be charged again after losing access.</p>
+        ${safeProfileUrl
+          ? `<p style="margin: 20px 0;"><a href="${safeProfileUrl}" style="background: #2563eb; color: #fff; text-decoration: none; padding: 10px 18px; border-radius: 8px; display: inline-block; font-weight: 600;">Update Payment Method</a></p>`
+          : `<p>Open WASHEK and go to <strong>Athlete Profile → Manage Plan</strong> to update your payment method.</p>`}
+        <p style="font-size: 13px; color: #475569;">Need help? Reply to this email or contact <a href="mailto:washekfitness@gmail.com">washekfitness@gmail.com</a>.</p>
+        <p style="font-size: 13px; color: #475569;">— WASHEK</p>
+      </div>
+    `;
+
+    const res = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${resendApiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        from: fromAddress,
+        to: [recipient],
+        reply_to: 'washekfitness@gmail.com',
+        subject,
+        text,
+        html,
+      }),
+    });
+
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => '');
+      console.error('[WASHEK GRACE EMAIL] Resend error:', res.status, errBody);
+    } else {
+      console.log('[WASHEK GRACE EMAIL] Sent grace-period notice to user:', userId);
+    }
+  } catch (error) {
+    console.error(
+      '[WASHEK GRACE EMAIL] Failed to send grace-period notification:',
+      error instanceof Error ? error.message : String(error)
+    );
+  }
+}
+
 /*
  * ============================================================
  * PRICE -> PLAN
@@ -460,6 +608,12 @@ function getPlanFromPriceId(
   );
 }
 
+function trialFieldForPlan(plan: 'progress' | 'performance' | 'elite') {
+  if (plan === 'performance') return 'trial_used_performance';
+  if (plan === 'elite') return 'trial_used_elite';
+  return 'trial_used_progress';
+}
+
 function getSubscriptionPlan(
   subscription: Stripe.Subscription
 ) {
@@ -625,7 +779,7 @@ async function syncSubscriptionToProfile(
     error: priorGraceError,
   } = await supabase
     .from('profiles')
-    .select('subscription_status, subscription_grace_until')
+    .select('subscription_status, subscription_grace_until, email, full_name')
     .eq('id', userId)
     .maybeSingle();
 
@@ -701,6 +855,12 @@ async function syncSubscriptionToProfile(
     }
   }
 
+  const resolvedRawPlan = String(explicitPlan || getSubscriptionPlan(subscription) || (entitled ? plan : '')).toLowerCase().trim();
+  const knownTrialPlan =
+    resolvedRawPlan === 'progress' || resolvedRawPlan === 'performance' || resolvedRawPlan === 'elite'
+      ? resolvedRawPlan
+      : null;
+
   const corePayload = {
     subscription_plan: profilePlan,
     subscription_status: status,
@@ -710,15 +870,20 @@ async function syncSubscriptionToProfile(
     updated_at: nowIso,
   };
 
-  const fullPayload = {
+  const legacyFullPayload = {
     ...corePayload,
     subscription_grace_until: graceUntil,
     subscription_updated_at: nowIso,
     ...(entitled
       ? { has_used_trial: true, trial_used: true, subscription_cancelled_at: null }
       : status === 'canceled' || status === 'incomplete_expired'
-        ? { subscription_cancelled_at: nowIso }
+        ? { has_used_trial: true, trial_used: true, subscription_cancelled_at: nowIso }
         : {}),
+  };
+
+  const fullPayload = {
+    ...legacyFullPayload,
+    ...(knownTrialPlan ? { [trialFieldForPlan(knownTrialPlan)]: true } : {}),
   };
 
   let { data, error } = await supabase
@@ -731,13 +896,26 @@ async function syncSubscriptionToProfile(
     error &&
     (error.code === '42703' || /column .* does not exist/i.test(String(error.message || '')))
   ) {
-    const fallbackRes = await supabase
+    const midRes = await supabase
       .from('profiles')
-      .upsert({ id: userId, ...corePayload }, { onConflict: 'id' })
+      .upsert({ id: userId, ...legacyFullPayload }, { onConflict: 'id' })
       .select('id, subscription_plan, subscription_status, stripe_subscription_id, stripe_customer_id, stripe_price_id')
       .maybeSingle();
-    data = fallbackRes.data;
-    error = fallbackRes.error;
+    data = midRes.data;
+    error = midRes.error;
+
+    if (
+      error &&
+      (error.code === '42703' || /column .* does not exist/i.test(String(error.message || '')))
+    ) {
+      const fallbackRes = await supabase
+        .from('profiles')
+        .upsert({ id: userId, ...corePayload }, { onConflict: 'id' })
+        .select('id, subscription_plan, subscription_status, stripe_subscription_id, stripe_customer_id, stripe_price_id')
+        .maybeSingle();
+      data = fallbackRes.data;
+      error = fallbackRes.error;
+    }
   }
 
   if (error) {
@@ -771,6 +949,14 @@ async function syncSubscriptionToProfile(
         graceUntil as string
       )
     );
+    await sendGracePeriodStartedEmail({
+      userId,
+      customerId,
+      toEmail: priorProfile?.email || null,
+      fullName: priorProfile?.full_name || null,
+      plan,
+      graceUntilIso: graceUntil as string,
+    });
   }
 
   /*

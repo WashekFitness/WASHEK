@@ -6,13 +6,12 @@ import {
 } from '@/lib/supabase';
 import {
   STRIPE_DEFAULT_PRICES,
-  STRIPE_PAYMENT_LINKS,
   getTierByKey,
   getTierKey,
 } from '@/lib/stripeTiers';
-import { setRedirectUpgradeReceipt, clearRedirectUpgradeReceipt, normalizePlan, isActiveSubscriptionStatus } from '@/lib/subscription';
+import { setRedirectUpgradeReceipt, clearRedirectUpgradeReceipt, normalizePlan, isActiveSubscriptionStatus, hasUsedTrialForPlan } from '@/lib/subscription';
 
-function makeAuthExpiredError(message = 'Your login session has expired. Please sign in again to upgrade.') {
+function makeAuthExpiredError(message = 'Could not reach your billing session right now. Please try again in a moment, or sign in once to open Stripe Checkout.') {
   const err = new Error(message);
   err.code = 'AUTH_SESSION_EXPIRED';
   return err;
@@ -54,17 +53,21 @@ export function isNonJwtToken(token) {
   return !token || token.startsWith('vault_tok_') || token.startsWith('washek_sess_') || token.split('.').length !== 3;
 }
 
-function parseJwtExpMs(token) {
+function parseJwtPayload(token) {
   try {
     const parts = String(token || '').split('.');
-    if (parts.length !== 3) return 0;
+    if (parts.length !== 3) return null;
     const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
     const json = atob(base64.padEnd(Math.ceil(base64.length / 4) * 4, '='));
-    const payload = JSON.parse(json);
-    return Number(payload?.exp || 0) * 1000;
+    return JSON.parse(json);
   } catch {
-    return 0;
+    return null;
   }
+}
+
+function parseJwtExpMs(token) {
+  const payload = parseJwtPayload(token);
+  return Number(payload?.exp || 0) * 1000;
 }
 
 export function getStoredUserObject() {
@@ -81,24 +84,6 @@ export function getStoredUserObject() {
 export function getStoredUserEmail() {
   const parsed = getStoredUserObject();
   return parsed?.email ? String(parsed.email).trim().toLowerCase() : '';
-}
-
-export function buildDirectStripeCheckoutUrl(planKey, { userId = '', email = '' } = {}) {
-  const cleanPlanKey = getTierKey(planKey);
-  const base = STRIPE_PAYMENT_LINKS[cleanPlanKey];
-  if (!base) return '';
-  try {
-    const url = new URL(base);
-    if (userId) {
-      url.searchParams.set('client_reference_id', String(userId).trim());
-    }
-    if (email) {
-      url.searchParams.set('prefilled_email', String(email).trim().toLowerCase());
-    }
-    return url.toString();
-  } catch {
-    return base;
-  }
 }
 
 export function applyRecoveredSessionToStorage(session, profileData = null, serverSessionToken = '') {
@@ -149,7 +134,7 @@ async function getSessionTokenUser(token) {
   }
 }
 
-async function tryServerSessionRecovery(storedAccess = '', storedRefresh = '') {
+async function tryServerSessionRecovery(storedAccess = '', storedRefresh = '', extraRefreshTokens = []) {
   const storedObj = getStoredUserObject();
   const email = storedObj?.email ? String(storedObj.email).trim().toLowerCase() : '';
   const userId = storedObj?.id || storedObj?.uid || '';
@@ -161,7 +146,11 @@ async function tryServerSessionRecovery(storedAccess = '', storedRefresh = '') {
     }
   })();
 
-  if (!email && !userId && !storedAccess && !storedRefresh && !srvToken) {
+  const refreshTokens = Array.from(
+    new Set([storedRefresh, ...(Array.isArray(extraRefreshTokens) ? extraRefreshTokens : [])].filter(Boolean))
+  );
+
+  if (!email && !userId && !storedAccess && refreshTokens.length === 0 && !srvToken) {
     return { session: null, syncNeeded: false };
   }
 
@@ -177,7 +166,8 @@ async function tryServerSessionRecovery(storedAccess = '', storedRefresh = '') {
       body: JSON.stringify({
         email: email || undefined,
         userId: userId || undefined,
-        refreshToken: storedRefresh || undefined,
+        refreshToken: refreshTokens[0] || undefined,
+        ...(refreshTokens.length > 0 ? { refreshTokens } : {}),
       }),
     }, 5000);
 
@@ -224,17 +214,48 @@ export async function resolveValidSupabaseSession(forceRefresh = false) {
 
   const storedRefresh = (() => {
     try {
-      const direct = localStorage.getItem('washek_refresh_token') || '';
-      if (direct) return direct;
+      // Always prefer the Supabase SDK's latest native refresh_token over older localStorage mirrors
       if (nativeSession?.refresh_token) return nativeSession.refresh_token;
-      return '';
+      return localStorage.getItem('washek_refresh_token') || '';
     } catch {
       return '';
     }
   })();
 
-  const storedExpMs = !isNonJwtToken(storedAccess) ? parseJwtExpMs(storedAccess) : 0;
-  const storedIsFresh = Boolean(storedExpMs && storedExpMs > Date.now() + 90_000);
+  const candidateRefreshTokens = Array.from(
+    new Set([nativeSession?.refresh_token || '', storedRefresh].filter(Boolean))
+  );
+
+  const storedObj = getStoredUserObject();
+  const storedUserEmail = storedObj?.email ? String(storedObj.email).toLowerCase().trim() : '';
+
+  const checkFreshJwt = (tok) => {
+    if (!tok || isNonJwtToken(tok)) return { fresh: false, expMs: 0 };
+    const payload = parseJwtPayload(tok);
+    const expMs = Number(payload?.exp || 0) * 1000;
+    const jwtEmail = payload?.email ? String(payload.email).toLowerCase().trim() : '';
+    const emailMatches = !storedUserEmail || !jwtEmail || storedUserEmail === jwtEmail;
+    return { fresh: Boolean(emailMatches && expMs && expMs > Date.now() + 90_000), expMs };
+  };
+
+  const nativeCheck = checkFreshJwt(nativeSession?.access_token || '');
+  const storedCheck = checkFreshJwt(storedAccess);
+
+  // Zero-ms fast path before any async getSession() so Chrome keeps user activation fresh for _top checkout redirect
+  if (!forceRefresh && (nativeCheck.fresh || storedCheck.fresh)) {
+    const chosenToken = nativeCheck.fresh && nativeCheck.expMs >= storedCheck.expMs
+      ? nativeSession.access_token
+      : storedAccess;
+    const chosenExpMs = nativeCheck.fresh && nativeCheck.expMs >= storedCheck.expMs
+      ? nativeCheck.expMs
+      : storedCheck.expMs;
+    return {
+      access_token: chosenToken,
+      refresh_token: storedRefresh || undefined,
+      expires_at: Math.floor(chosenExpMs / 1000),
+      ...(nativeSession?.user?.id ? { user: nativeSession.user } : storedObj?.id ? { user: storedObj } : {}),
+    };
+  }
 
   if (!forceRefresh) {
     try {
@@ -242,17 +263,6 @@ export async function resolveValidSupabaseSession(forceRefresh = false) {
       session = sessionRes?.data?.session || null;
     } catch {
       session = null;
-    }
-
-    // Fast path: if storedAccess is a valid non-expiring JWT, use it immediately without blocking on extra round-trips
-    if ((!session?.access_token || isNonJwtToken(session.access_token)) && storedIsFresh) {
-      const storedObj = getStoredUserObject();
-      return {
-        access_token: storedAccess,
-        refresh_token: storedRefresh || undefined,
-        expires_at: Math.floor(storedExpMs / 1000),
-        ...(storedObj?.id ? { user: storedObj } : {}),
-      };
     }
 
     if (!session?.access_token && !isNonJwtToken(storedAccess) && storedRefresh) {
@@ -287,10 +297,12 @@ export async function resolveValidSupabaseSession(forceRefresh = false) {
     return session;
   }
 
+  let justRefreshedFromGoTrue = false;
   if (forceRefresh || !session?.access_token || isNonJwtToken(session.access_token) || nearExpiry) {
     const refreshed = await withTimeout(refreshSupabaseSessionLocked(refreshToken), 4500, null);
     if (refreshed?.access_token) {
       session = refreshed;
+      justRefreshedFromGoTrue = true;
     }
   }
 
@@ -306,47 +318,53 @@ export async function resolveValidSupabaseSession(forceRefresh = false) {
   }
 
   if (!session?.access_token || isNonJwtToken(session.access_token)) {
-    const serverRecovery = await tryServerSessionRecovery(storedAccess, storedRefresh);
+    const serverRecovery = await tryServerSessionRecovery(storedAccess, storedRefresh, candidateRefreshTokens);
     if (serverRecovery.session?.access_token) {
       session = serverRecovery.session;
+      justRefreshedFromGoTrue = true;
     } else {
       throw makeAuthExpiredError();
     }
   }
 
+  const latestExpMs =
+    (Number(session?.expires_at || 0) * 1000) ||
+    parseJwtExpMs(session?.access_token || '');
+  const sessionIsFreshNow = Boolean(latestExpMs && latestExpMs > Date.now() + 60_000);
+
   if (
-    !forceRefresh &&
     session?.access_token &&
     !isNonJwtToken(session.access_token) &&
-    !nearExpiry &&
-    session?.user?.id
+    session?.user?.id &&
+    (justRefreshedFromGoTrue || (!forceRefresh && sessionIsFreshNow))
   ) {
-    try {
-      localStorage.setItem('washek_auth_token', session.access_token);
-      if (session.refresh_token) {
-        localStorage.setItem('washek_refresh_token', session.refresh_token);
-      }
-    } catch {
-      // ignore storage write errors
-    }
+    applyRecoveredSessionToStorage(session);
     return session;
   }
 
   let verifiedUser = await withTimeout(getSessionTokenUser(session.access_token), 3500, null);
-  if (!verifiedUser && refreshToken) {
-    const refreshed = await withTimeout(refreshSupabaseSessionLocked(refreshToken), 4500, null);
+  const latestRefreshTok = session?.refresh_token || refreshToken;
+  if (!verifiedUser && latestRefreshTok && !justRefreshedFromGoTrue) {
+    const refreshed = await withTimeout(refreshSupabaseSessionLocked(latestRefreshTok), 4500, null);
     if (refreshed?.access_token) {
       session = refreshed;
-      verifiedUser = await withTimeout(getSessionTokenUser(session.access_token), 3500, null);
+      justRefreshedFromGoTrue = true;
+      verifiedUser = refreshed.user || await withTimeout(getSessionTokenUser(session.access_token), 3500, null);
     }
   }
 
-  if (!verifiedUser) {
-    const serverRecovery = await tryServerSessionRecovery(session.access_token, refreshToken);
+  if (!verifiedUser && !justRefreshedFromGoTrue) {
+    const serverRecovery = await tryServerSessionRecovery(session.access_token, latestRefreshTok, candidateRefreshTokens);
     if (serverRecovery.session?.access_token) {
       session = serverRecovery.session;
-      verifiedUser = await withTimeout(getSessionTokenUser(session.access_token), 3500, null);
+      verifiedUser = serverRecovery.session.user || await withTimeout(getSessionTokenUser(session.access_token), 3500, null);
     }
+  }
+
+  if (!verifiedUser && !session?.user?.id && sessionIsFreshNow) {
+    // Do not discard a fresh 3-part JWT just because getUser() transiently timed out
+    applyRecoveredSessionToStorage(session);
+    return session;
   }
 
   if (!verifiedUser || !session?.access_token) {
@@ -582,14 +600,22 @@ export async function startStripeCheckout({
           return initialStoredAccess || '';
         }
       })();
-      const refreshTok = session?.refresh_token || (() => {
+      const nativeSess = readNativeSupabaseStorageSession();
+      const mirroredRefresh = (() => {
         try {
           return localStorage.getItem('washek_refresh_token') || '';
         } catch {
           return '';
         }
       })();
-      const bearerToken = session?.access_token || storedAccess;
+      const refreshTok = nativeSess?.refresh_token || session?.refresh_token || mirroredRefresh || '';
+      const refreshTokCandidates = Array.from(
+        new Set([nativeSess?.refresh_token || '', session?.refresh_token || '', mirroredRefresh].filter(Boolean))
+      );
+      const bearerToken =
+        (nativeSess?.access_token && !isNonJwtToken(nativeSess.access_token) ? nativeSess.access_token : '') ||
+        session?.access_token ||
+        storedAccess;
 
       const proxyRes = await fetchWithTimeout('/api/create-checkout-session', {
         method: 'POST',
@@ -605,8 +631,9 @@ export async function startStripeCheckout({
           email: effectiveEmail || undefined,
           userId: effectiveUserId || undefined,
           refreshToken: refreshTok || undefined,
+          ...(refreshTokCandidates.length > 0 ? { refreshTokens: refreshTokCandidates } : {}),
         }),
-      }, 12_000);
+      }, 15_000);
       const proxyData = await proxyRes.json().catch(() => null);
       if (proxyData?.code) {
         serverFallbackCode = String(proxyData.code);
@@ -631,11 +658,11 @@ export async function startStripeCheckout({
         data = proxyData;
         error = null;
         detailedMessage = '';
-      } else if (proxyData?.error && (!detailedMessage || looksLikeAuthFailure(detailedMessage) || proxyData?.code === 'CHECKOUT_SESSION_ERROR')) {
+      } else if (proxyData?.error && (!detailedMessage || looksLikeAuthFailure(detailedMessage) || proxyData?.code === 'CHECKOUT_SESSION_ERROR' || proxyData?.code === 'AUTH_SESSION_EXPIRED')) {
         detailedMessage = proxyData.error;
       }
     } catch {
-      // keep fallback chain open
+      // keep error reporting below
     }
   }
 
@@ -646,25 +673,10 @@ export async function startStripeCheckout({
     };
   }
 
-  // 3. Direct Payment Link fallback ONLY when no Checkout Session error occurred (prevents silently overriding Managed Payments Checkout Sessions with non-managed Payment Links)
-  const hasRealCheckoutError =
-    Boolean(detailedMessage && !looksLikeAuthFailure(detailedMessage)) ||
-    serverFallbackCode === 'CHECKOUT_SESSION_ERROR';
-  if (!data?.url && !hasRealCheckoutError) {
-    const directUrl = buildDirectStripeCheckoutUrl(cleanPlanKey, {
-      userId: effectiveUserId,
-      email: effectiveEmail,
-    });
-    if (directUrl) {
-      data = {
-        success: true,
-        action: 'checkout',
-        url: directUrl,
-        session_id: null,
-      };
-      error = null;
-      detailedMessage = '';
-    }
+  if (serverFallbackCode === 'AUTH_SESSION_EXPIRED' && !data?.url) {
+    throw makeAuthExpiredError(
+      detailedMessage || 'Could not refresh your billing session right now. Please tap Sign in once to open Stripe Checkout.'
+    );
   }
 
   if (error || data?.success === false || (!data?.url && detailedMessage)) {
@@ -708,11 +720,7 @@ export async function startStripeCheckout({
 
   // Persist pending checkout server-side in background (keepalive) so redirect runs immediately while user activation is fresh
   try {
-    const hasUsedTrialLocal = Boolean(
-      storedUser?.has_used_trial ||
-        storedUser?.trial_used ||
-        localStorage.getItem('washek_has_used_trial') === 'true'
-    );
+    const hasUsedTrialLocal = hasUsedTrialForPlan(cleanPlanKey, storedUser);
     const pendingRefreshTok =
       session?.refresh_token ||
       (() => {
@@ -968,7 +976,8 @@ export async function fetchServerEntitlement({ userId = '', email = '', cancelle
       }
       const refreshTok = (() => {
         try {
-          return localStorage.getItem('washek_refresh_token') || readNativeSupabaseStorageSession()?.refresh_token || '';
+          const nativeRefresh = readNativeSupabaseStorageSession()?.refresh_token || '';
+          return nativeRefresh || localStorage.getItem('washek_refresh_token') || '';
         } catch {
           return '';
         }
@@ -992,6 +1001,40 @@ export async function fetchServerEntitlement({ userId = '', email = '', cancelle
       });
       if (timerId) window.clearTimeout(timerId);
       const data = await res.json().catch(() => null);
+      if (data?.recoveredSession?.access_token) {
+        applyRecoveredSessionToStorage(
+          data.recoveredSession,
+          null,
+          data.serverSessionToken || ''
+        );
+        syncClientSessionSafely(data.recoveredSession).catch(() => {});
+      } else if (data?.serverSessionToken) {
+        try {
+          localStorage.setItem('washek_srv_session', data.serverSessionToken);
+        } catch {
+          // ignore storage note
+        }
+      }
+      const trialUsedByPlan =
+        data?.trialUsedByPlan && typeof data.trialUsedByPlan === 'object'
+          ? {
+              progress: Boolean(data.trialUsedByPlan.progress),
+              performance: Boolean(data.trialUsedByPlan.performance),
+              elite: Boolean(data.trialUsedByPlan.elite),
+            }
+          : null;
+      if (trialUsedByPlan) {
+        try {
+          for (const p of ['progress', 'performance', 'elite']) {
+            if (trialUsedByPlan[p]) {
+              localStorage.setItem(`washek_trial_used_${p}`, 'true');
+            }
+          }
+        } catch {
+          // ignore storage note
+        }
+      }
+
       if (res.ok && data?.active) {
         const plan = normalizePlan(data.plan);
         const status = String(data.status || 'trialing').toLowerCase().trim();
@@ -1011,6 +1054,7 @@ export async function fetchServerEntitlement({ userId = '', email = '', cancelle
             timestamp: ts,
             verifiedBy: data.verifiedBy || 'stripe_redirect',
             downgraded: false,
+            trialUsedByPlan,
           };
           lastEntitlementResult = result;
           lastEntitlementFetchedAt = Date.now();
@@ -1028,12 +1072,13 @@ export async function fetchServerEntitlement({ userId = '', email = '', cancelle
         status: fallbackStatus,
         downgraded: fallbackDowngraded,
         graceUntil: null,
+        trialUsedByPlan,
       };
       lastEntitlementResult = fallback;
       lastEntitlementFetchedAt = Date.now();
       return fallback;
     } catch {
-      return { active: false, plan: 'free', status: 'inactive', downgraded: false };
+      return { active: false, plan: 'free', status: 'inactive', downgraded: false, trialUsedByPlan: null };
     } finally {
       inFlightEntitlementPromise = null;
     }

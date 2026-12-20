@@ -215,6 +215,40 @@ async function authenticateUser(
  * ============================================================
  */
 
+type PaidPlanKey = 'progress' | 'performance' | 'elite';
+
+const PLAN_BY_PRICE_ID: Record<string, PaidPlanKey> = {
+  price_1TTYrbRuQpZftYKRoSyLbQ0c: 'progress',
+  price_1TTYs8RuQpZftYKR8ZzpNg7x: 'performance',
+  price_1UMu52RuQpZftYKRmxHnmglG: 'elite',
+  price_1TTYsWRuQpZftYKRKIm8V10E: 'elite',
+};
+
+function normalizePaidPlan(val: unknown): PaidPlanKey | null {
+  const s = String(val || '').toLowerCase().trim();
+  if (s === 'progress' || s === 'performance' || s === 'elite') return s;
+  return null;
+}
+
+function trialFieldForPlan(plan: PaidPlanKey) {
+  if (plan === 'performance') return 'trial_used_performance';
+  if (plan === 'elite') return 'trial_used_elite';
+  return 'trial_used_progress';
+}
+
+function resolvePlanFromStripeSub(sub: any): PaidPlanKey | null {
+  const metaPlan = normalizePaidPlan(sub?.metadata?.plan);
+  if (metaPlan) return metaPlan;
+  const priceObj = sub?.items?.data?.[0]?.price || null;
+  const priceId = typeof priceObj === 'string' ? priceObj : priceObj?.id;
+  if (priceId && PLAN_BY_PRICE_ID[priceId]) return PLAN_BY_PRICE_ID[priceId];
+  const amt = priceObj?.unit_amount;
+  if (amt === 999) return 'progress';
+  if (amt === 1799) return 'performance';
+  if (amt === 3499) return 'elite';
+  return null;
+}
+
 async function getProfile(
   userId: string
 ) {
@@ -226,16 +260,38 @@ async function getProfile(
       .from('profiles')
       .select(`
         id,
+        email,
         stripe_customer_id,
         stripe_subscription_id,
         stripe_price_id,
         subscription_plan,
-        subscription_status
+        subscription_status,
+        trial_used_progress,
+        trial_used_performance,
+        trial_used_elite
       `)
       .eq('id', userId)
       .maybeSingle();
 
   if (error) {
+    if (error.code === '42703' || /column .* does not exist/i.test(String(error.message || ''))) {
+      const { data: baseData, error: baseError } = await supabaseAdmin
+        .from('profiles')
+        .select(`
+          id,
+          stripe_customer_id,
+          stripe_subscription_id,
+          stripe_price_id,
+          subscription_plan,
+          subscription_status
+        `)
+        .eq('id', userId)
+        .maybeSingle();
+      if (baseError) {
+        throw new Error(`Unable to load your Washek profile: ${baseError.message}`);
+      }
+      return baseData || null;
+    }
     throw new Error(
       `Unable to load your Washek profile: ${error.message}`
     );
@@ -294,7 +350,8 @@ async function cancelStripeSubscription(
 
 async function makeProfileFree(
   userId: string,
-  customerId: string
+  customerId: string,
+  canceledPlans: Set<PaidPlanKey>
 ) {
   const now =
     new Date().toISOString();
@@ -308,13 +365,23 @@ async function makeProfileFree(
     updated_at: now,
   };
 
-  const fullPatch = {
+  const legacyFullPatch = {
     ...corePatch,
     subscription_cancelled_at: now,
     subscription_updated_at: now,
     subscription_grace_until: null,
     has_used_trial: true,
     trial_used: true,
+  };
+
+  const perPlanPatch: Record<string, boolean> = {};
+  for (const p of canceledPlans) {
+    perPlanPatch[trialFieldForPlan(p)] = true;
+  }
+
+  const fullPatch = {
+    ...legacyFullPatch,
+    ...perPlanPatch,
   };
 
   let { data, error } = await supabaseAdmin
@@ -328,14 +395,28 @@ async function makeProfileFree(
     error &&
     (error.code === '42703' || /column .* does not exist/i.test(String(error.message || '')))
   ) {
-    const retry = await supabaseAdmin
+    const midRetry = await supabaseAdmin
       .from('profiles')
-      .update(corePatch)
+      .update(legacyFullPatch)
       .eq('id', userId)
       .select('*')
       .maybeSingle();
-    data = retry.data;
-    error = retry.error;
+    data = midRetry.data;
+    error = midRetry.error;
+
+    if (
+      error &&
+      (error.code === '42703' || /column .* does not exist/i.test(String(error.message || '')))
+    ) {
+      const retry = await supabaseAdmin
+        .from('profiles')
+        .update(corePatch)
+        .eq('id', userId)
+        .select('*')
+        .maybeSingle();
+      data = retry.data;
+      error = retry.error;
+    }
   }
 
   if (error) {
@@ -442,8 +523,22 @@ Deno.serve(
 
       // Gather all potential subscription IDs to cancel from Stripe
       const subscriptionsToCancel = new Set<string>();
+      const canceledPlans = new Set<PaidPlanKey>();
+      const profPlan = normalizePaidPlan(profile.subscription_plan);
+      if (profPlan) canceledPlans.add(profPlan);
+      if (profile.stripe_price_id && PLAN_BY_PRICE_ID[profile.stripe_price_id]) {
+        canceledPlans.add(PLAN_BY_PRICE_ID[profile.stripe_price_id]);
+      }
+
       if (subscriptionId && typeof subscriptionId === 'string' && subscriptionId.startsWith('sub_')) {
         subscriptionsToCancel.add(subscriptionId);
+        try {
+          const directSub = await getStripeSubscription(subscriptionId);
+          const sp = resolvePlanFromStripeSub(directSub);
+          if (sp) canceledPlans.add(sp);
+        } catch {
+          // ignore
+        }
       }
 
       const userEmail = profile.email || user.email || null;
@@ -454,8 +549,12 @@ Deno.serve(
           const custSubs = await stripeRequest(`subscriptions?customer=${encodeURIComponent(customerId)}&status=all`);
           if (Array.isArray(custSubs?.data)) {
             for (const s of custSubs.data) {
+              const sp = resolvePlanFromStripeSub(s);
               if (['active', 'trialing', 'past_due', 'unpaid'].includes(String(s.status || '').toLowerCase())) {
                 subscriptionsToCancel.add(s.id);
+                if (sp) canceledPlans.add(sp);
+              } else if (sp) {
+                canceledPlans.add(sp);
               }
             }
           }
@@ -475,8 +574,12 @@ Deno.serve(
                   const sList = await stripeRequest(`subscriptions?customer=${encodeURIComponent(c.id)}&status=all`);
                   if (Array.isArray(sList?.data)) {
                     for (const s of sList.data) {
+                      const sp = resolvePlanFromStripeSub(s);
                       if (['active', 'trialing', 'past_due', 'unpaid'].includes(String(s.status || '').toLowerCase())) {
                         subscriptionsToCancel.add(s.id);
+                        if (sp) canceledPlans.add(sp);
+                      } else if (sp) {
+                        canceledPlans.add(sp);
                       }
                     }
                   }
@@ -519,8 +622,15 @@ Deno.serve(
        */
       const updatedProfile = await makeProfileFree(
         profile.id,
-        customerId || ''
+        customerId || '',
+        canceledPlans
       );
+
+      const trialUsedByPlan = {
+        progress: Boolean(updatedProfile.trial_used_progress || canceledPlans.has('progress')),
+        performance: Boolean(updatedProfile.trial_used_performance || canceledPlans.has('performance')),
+        elite: Boolean(updatedProfile.trial_used_elite || canceledPlans.has('elite')),
+      };
 
       /*
        * ======================================================
@@ -535,6 +645,7 @@ Deno.serve(
           customerId,
           subscriptionId,
           canceledCount: subscriptionsToCancel.size,
+          canceledPlans: Array.from(canceledPlans),
           stripeStatus: 'canceled',
         }
       );
@@ -547,6 +658,7 @@ Deno.serve(
         stripe_status: 'canceled',
         subscription_id:
           subscriptionId,
+        trialUsedByPlan,
         user: updatedProfile,
       });
     } catch (error) {

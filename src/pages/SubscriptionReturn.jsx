@@ -255,7 +255,7 @@ export default function SubscriptionReturn() {
                 verifiedBy: effectiveSyncOpts.verifiedBy || 'stripe_redirect',
               }),
             }),
-            new Promise((resolve) => window.setTimeout(resolve, 1500)),
+            new Promise((resolve) => window.setTimeout(resolve, 4500)),
           ]),
           Promise.race([
             supabase.functions.invoke('create-checkout-session', {
@@ -271,7 +271,7 @@ export default function SubscriptionReturn() {
                 Authorization: `Bearer ${authJwt || supabaseAnonKey}`,
               },
             }),
-            new Promise((resolve) => window.setTimeout(resolve, 1500)),
+            new Promise((resolve) => window.setTimeout(resolve, 4500)),
           ]),
         ]);
       } catch {

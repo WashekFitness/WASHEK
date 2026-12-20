@@ -247,7 +247,7 @@ async function requireUser() {
     } catch {
       // ignore storage cleanup errors
     }
-    throw new Error('Your login session has expired. Please sign in with your email and password.');
+    throw new Error('Please sign in with your email and password to continue.');
   }
 
   // 2. Check active Supabase local session (only if it matches storedEmail when storedEmail is present)
@@ -303,8 +303,12 @@ async function requireUser() {
     }
   }
 
+  if (parsedStored?.email) {
+    return buildCachedUserObject(parsedStored);
+  }
+
   throw new Error(
-    'Your login session is missing. Please sign in again.'
+    'Please sign in to continue.'
   );
 }
 
@@ -514,6 +518,10 @@ export function resetClientAccountState(options = {}) {
         'washek_auth_token',
         'washek_refresh_token',
         'washek_srv_session',
+        'washek_has_used_trial',
+        'washek_trial_used_progress',
+        'washek_trial_used_performance',
+        'washek_trial_used_elite',
       ];
       authKeysToRemove.forEach((k) => localStorage.removeItem(k));
 
@@ -750,15 +758,8 @@ async function currentUser(forceFresh = false) {
       (hasRemoteProfile || isLocalVault) &&
       isActiveSubscriptionStatus(dbStatus, dbGraceUntil) &&
       dbPlan !== 'free';
-    const isDbTerminated =
-      (hasRemoteProfile || isLocalVault) &&
-      isExplicitlyCanceled(dbStatus, dbGraceUntil);
-
     const PLAN_RANK = { free: 0, progress: 1, performance: 2, elite: 3 };
-    let redirectReceipt = isDbTerminated ? null : getRedirectUpgradeReceipt(profile);
-    if (isDbTerminated) {
-      clearRedirectUpgradeReceipt();
-    }
+    let redirectReceipt = getRedirectUpgradeReceipt(profile);
     let serverEnt = null;
     if (dbActive || !redirectReceipt || (PLAN_RANK[normalizePlan(redirectReceipt.plan)] || 0) < PLAN_RANK.elite) {
       try {
@@ -787,6 +788,18 @@ async function currentUser(forceFresh = false) {
       } catch {
         // ignore server entitlement lookup error
       }
+    }
+
+    if (serverEnt?.trialUsedByPlan) {
+      normalized.trial_used_progress = Boolean(
+        normalized.trial_used_progress || serverEnt.trialUsedByPlan.progress
+      );
+      normalized.trial_used_performance = Boolean(
+        normalized.trial_used_performance || serverEnt.trialUsedByPlan.performance
+      );
+      normalized.trial_used_elite = Boolean(
+        normalized.trial_used_elite || serverEnt.trialUsedByPlan.elite
+      );
     }
 
     const redirectHigherOrMissingDb = Boolean(
@@ -1681,23 +1694,29 @@ async function getAuthenticatedServerHeaders(extra = {}, preferredToken = '') {
   let token = '';
   let srvTok = '';
   let refreshTok = '';
+  const nativeSession = readNativeSupabaseStorageSession();
   try {
     token = (typeof localStorage !== 'undefined' ? localStorage.getItem('washek_auth_token') : '') || '';
     srvTok = (typeof localStorage !== 'undefined' ? localStorage.getItem('washek_srv_session') : '') || '';
-    refreshTok = (typeof localStorage !== 'undefined' ? localStorage.getItem('washek_refresh_token') : '') || '';
+    refreshTok =
+      nativeSession?.refresh_token ||
+      (typeof localStorage !== 'undefined' ? localStorage.getItem('washek_refresh_token') : '') ||
+      '';
   } catch {
     // ignore storage errors
   }
 
   if (preferredToken && !isVaultTokenString(preferredToken) && !isJwtExpiredSoon(preferredToken)) {
     token = preferredToken;
+  } else if (nativeSession?.access_token && !isJwtExpiredSoon(nativeSession.access_token)) {
+    token = nativeSession.access_token;
   } else if (!token || isVaultTokenString(token) || isJwtExpiredSoon(token)) {
     try {
       const { data } = await supabase.auth.getSession();
       if (data?.session?.access_token && !isJwtExpiredSoon(data.session.access_token)) {
         token = data.session.access_token;
       } else if (refreshTok && !isVaultTokenString(token)) {
-        const refreshed = await refreshSupabaseSessionLocked(refreshTok);
+        const refreshed = await refreshSupabaseSessionLocked(data?.session?.refresh_token || refreshTok);
         if (refreshed?.access_token) {
           token = refreshed.access_token;
         }
@@ -3786,7 +3805,7 @@ async function streamAI({
       const errData = await res.json().catch(() => ({}));
       return {
         __ai_error: true,
-        message: errData?.error || 'Please sign in again to continue.',
+        message: errData?.error || 'Could not reach your account session. Please try again in a moment.',
         code: errData?.error_code || 'AUTH_REQUIRED',
         details: errData,
       };
@@ -4149,7 +4168,7 @@ async function invokeAI({
       if (res.status === 401 || errData?.error_code === 'AUTH_REQUIRED') {
         return {
           __ai_error: true,
-          message: errData?.error || 'Please sign in again to continue.',
+          message: errData?.error || 'Could not reach your account session. Please try again in a moment.',
           code: 'AUTH_REQUIRED',
           details: errData,
         };
@@ -4527,6 +4546,9 @@ export const supabaseApi = {
       delete safePatch.subscription_updated_at;
       delete safePatch.has_used_trial;
       delete safePatch.trial_used;
+      delete safePatch.trial_used_progress;
+      delete safePatch.trial_used_performance;
+      delete safePatch.trial_used_elite;
       delete safePatch.role;
       delete safePatch.is_admin;
 

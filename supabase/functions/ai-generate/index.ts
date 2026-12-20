@@ -642,9 +642,11 @@ Deno.serve(async (req) => {
     // 3. Enforce plan access
     let requiredPlan = SERVER_FEATURE_PLANS[type] || null;
     if (type === 'live_workout_adjustment') {
-      const isPostWorkoutAdaptation =
+      const hasAdjustedExercisesSchema =
         Boolean(body?.schema?.properties?.adjusted_exercises) ||
-        Boolean(body?.response_json_schema?.properties?.adjusted_exercises) ||
+        Boolean(body?.response_json_schema?.properties?.adjusted_exercises);
+      const isPostWorkoutAdaptation =
+        hasAdjustedExercisesSchema &&
         prompt.includes('POST-WORKOUT FEEDBACK');
       requiredPlan = isPostWorkoutAdaptation ? 'progress' : 'elite';
     }

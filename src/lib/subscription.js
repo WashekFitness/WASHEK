@@ -76,9 +76,6 @@ export function isExplicitlyCanceled(status, graceUntil = undefined) {
  */
 export function resolveEffectivePlan(userOrPlan, explicitStatus, explicitGraceUntil) {
   if (userOrPlan && typeof userOrPlan === 'object') {
-    if (userOrPlan.email && String(userOrPlan.email).toLowerCase().trim() === 'washekfitness@gmail.com') {
-      return 'elite';
-    }
     const status =
       explicitStatus !== undefined
         ? explicitStatus
@@ -88,11 +85,8 @@ export function resolveEffectivePlan(userOrPlan, explicitStatus, explicitGraceUn
         ? explicitGraceUntil
         : userOrPlan.subscription_grace_until;
 
-    if (!isActiveSubscriptionStatus(status, graceUntil) && !(userOrPlan.subscription_plan && normalizePlan(userOrPlan.subscription_plan) !== 'free')) {
-      // Allow fallback if subscription_plan is explicitly set to elite/performance/progress
-      if (!userOrPlan.subscription_plan || normalizePlan(userOrPlan.subscription_plan) === 'free') {
-        return 'free';
-      }
+    if (!isActiveSubscriptionStatus(status, graceUntil)) {
+      return 'free';
     }
 
     const rawPlan =
@@ -203,20 +197,17 @@ export function resolveEffectivePlan(userOrPlan, explicitStatus, explicitGraceUn
  */
 export function enforceUserSubscriptionState(userObj) {
   if (!userObj || typeof userObj !== 'object') return userObj;
-  const isWashekAdmin = userObj.email && String(userObj.email).toLowerCase().trim() === 'washekfitness@gmail.com';
-  const rawStatus = String(userObj.subscription_status || (isWashekAdmin ? 'active' : '')).toLowerCase().trim();
-  const effectiveStatus = rawStatus || (isWashekAdmin ? 'active' : 'inactive');
+  const rawStatus = String(userObj.subscription_status || '').toLowerCase().trim();
+  const effectiveStatus = rawStatus || 'inactive';
   const graceUntil = userObj.subscription_grace_until || null;
-  const activeWithinGrace = isWashekAdmin || isActiveSubscriptionStatus(effectiveStatus, graceUntil);
+  const activeWithinGrace = isActiveSubscriptionStatus(effectiveStatus, graceUntil);
   const effectivePlan = activeWithinGrace
     ? normalizePlan(
-        isWashekAdmin
-          ? 'elite'
-          : (userObj.subscription_plan ||
-            userObj.plan ||
-            userObj.tier ||
-            userObj.subscription_tier ||
-            'free')
+        userObj.subscription_plan ||
+          userObj.plan ||
+          userObj.tier ||
+          userObj.subscription_tier ||
+          'free'
       )
     : 'free';
 
@@ -233,7 +224,7 @@ export function enforceUserSubscriptionState(userObj) {
     tier: effectivePlan,
     subscription_plan: effectivePlan,
     subscription_tier: effectivePlan,
-    subscription_status: isWashekAdmin ? 'active' : normalizedStatus,
+    subscription_status: normalizedStatus,
     subscription_grace_until: activeWithinGrace ? graceUntil : null,
   };
 }
@@ -720,6 +711,38 @@ export function getRedirectUpgradeReceipt(profileOrCancelInfo = null) {
   }
 }
 
+export const TRIAL_FIELD_BY_PLAN = {
+  progress: 'trial_used_progress',
+  performance: 'trial_used_performance',
+  elite: 'trial_used_elite',
+};
+
+export function hasUsedTrialForPlan(planKey, userObj = null, extraTrialMap = null) {
+  const norm = normalizePlan(planKey);
+  if (norm === 'free') return false;
+  if (extraTrialMap && typeof extraTrialMap === 'object' && extraTrialMap[norm] === true) {
+    return true;
+  }
+  const field = TRIAL_FIELD_BY_PLAN[norm];
+  if (userObj && typeof userObj === 'object') {
+    if (field && userObj[field] === true) return true;
+    const rawUserPlan = normalizePlan(
+      userObj.subscription_plan || userObj.plan || userObj.tier || userObj.subscription_tier || 'free'
+    );
+    if (rawUserPlan === norm) return true;
+  }
+  try {
+    if (typeof localStorage !== 'undefined') {
+      if (localStorage.getItem(`washek_trial_used_${norm}`) === 'true') {
+        return true;
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return false;
+}
+
 export function applySubscriptionUpgrade(plan, status = 'active', details = {}) {
   const normPlan = normalizePlan(plan);
   const normStatus = String(status || 'active').toLowerCase().trim();
@@ -738,6 +761,7 @@ export function applySubscriptionUpgrade(plan, status = 'active', details = {}) 
     localStorage.removeItem('washek_subscription_cancelled_at');
     localStorage.removeItem(RECENT_UPGRADE_KEY);
     localStorage.setItem('washek_has_used_trial', 'true');
+    localStorage.setItem(`washek_trial_used_${normPlan}`, 'true');
 
     if (details?.dbConfirmed) {
       clearRedirectUpgradeReceipt();
@@ -763,6 +787,8 @@ export function applySubscriptionUpgrade(plan, status = 'active', details = {}) 
     userObj.subscription_tier = normPlan;
     userObj.has_used_trial = true;
     userObj.trial_used = true;
+    const trialCol = TRIAL_FIELD_BY_PLAN[normPlan];
+    if (trialCol) userObj[trialCol] = true;
     delete userObj.subscription_cancelled_at;
 
     localStorage.setItem('washek_user', JSON.stringify(userObj));
@@ -805,6 +831,21 @@ export function applySubscriptionCancellation(details = {}) {
   const cancelledAt = new Date().toISOString();
   const nextStatus = String(details?.status || 'canceled').toLowerCase().trim() || 'canceled';
   try {
+    const prevStoredPlan = normalizePlan(localStorage.getItem('washek_subscription_plan') || 'free');
+    const storedUser = localStorage.getItem('washek_user');
+    let userObj = {};
+    if (storedUser) {
+      try {
+        userObj = JSON.parse(storedUser) || {};
+      } catch (_parseErr) {
+        // ignore parse error
+      }
+    }
+
+    const canceledPlan = normalizePlan(
+      details?.plan || userObj.subscription_plan || userObj.plan || prevStoredPlan
+    );
+
     localStorage.removeItem('washek_subscription_plan');
     localStorage.removeItem('washek_subscription_grace_until');
     localStorage.removeItem(RECENT_UPGRADE_KEY);
@@ -816,6 +857,19 @@ export function applySubscriptionCancellation(details = {}) {
     localStorage.setItem('washek_subscription_status', nextStatus);
     localStorage.setItem('washek_subscription_cancelled_at', cancelledAt);
     localStorage.setItem('washek_has_used_trial', 'true');
+    if (canceledPlan !== 'free') {
+      localStorage.setItem(`washek_trial_used_${canceledPlan}`, 'true');
+    }
+
+    const serverMap = details?.trialUsedByPlan;
+    if (serverMap && typeof serverMap === 'object') {
+      for (const p of ['progress', 'performance', 'elite']) {
+        if (serverMap[p]) {
+          localStorage.setItem(`washek_trial_used_${p}`, 'true');
+          userObj[TRIAL_FIELD_BY_PLAN[p]] = true;
+        }
+      }
+    }
 
     try {
       sessionStorage.removeItem('washek_pending_checkout_plan');
@@ -829,16 +883,6 @@ export function applySubscriptionCancellation(details = {}) {
       document.cookie = 'washek_pending_checkout_plan=; path=/; max-age=0;';
     }
 
-    const storedUser = localStorage.getItem('washek_user');
-    let userObj = {};
-    if (storedUser) {
-      try {
-        userObj = JSON.parse(storedUser) || {};
-      } catch (_parseErr) {
-        // ignore parse error
-      }
-    }
-
     userObj.subscription_plan = 'free';
     userObj.subscription_status = nextStatus;
     userObj.subscription_grace_until = null;
@@ -849,6 +893,9 @@ export function applySubscriptionCancellation(details = {}) {
     userObj.stripe_price_id = null;
     userObj.has_used_trial = true;
     userObj.trial_used = true;
+    if (canceledPlan !== 'free' && TRIAL_FIELD_BY_PLAN[canceledPlan]) {
+      userObj[TRIAL_FIELD_BY_PLAN[canceledPlan]] = true;
+    }
     userObj.subscription_cancelled_at = cancelledAt;
 
     localStorage.setItem('washek_user', JSON.stringify(userObj));

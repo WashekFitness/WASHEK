@@ -99,7 +99,7 @@ export default function Privacy() {
               <strong>Coach Kael Conversations, Quotas &amp; Support Inquiries:</strong> Chat prompts and replies exchanged with Coach Kael, monthly message-usage counters, and support/contact messages (name, email, message text) sent via our Contact page or email.
             </li>
             <li>
-              <strong>Billing, Subscription &amp; Trial Metadata:</strong> Stripe customer and subscription identifiers, plan tier (Free, Progress, Performance, Elite), subscription lifecycle status (active, trialing, past due, canceled), cancellation timestamps, and one-time 7-day free trial eligibility markers. We never receive, see, or store raw credit/debit card numbers, bank account numbers, or CVV codes.
+              <strong>Billing, Subscription &amp; Trial Metadata:</strong> Stripe customer and subscription identifiers, plan tier (Free, Progress, Performance, Elite), subscription lifecycle status (active, trialing, past due, canceled), cancellation timestamps, and per-tier 7-day free trial eligibility markers. We never receive, see, or store raw credit/debit card numbers, bank account numbers, or CVV codes.
             </li>
             <li>
               <strong>Technical, Device &amp; Session Metadata:</strong> Browser/app session cookies, HTTP request headers needed for authentication/security, error diagnostics, and locally cached offline state (detailed in Section 5).
@@ -140,7 +140,7 @@ export default function Privacy() {
               <strong>Interface Localization &amp; Translation:</strong> Translating static app interface labels when you choose a non-English language (user-submitted health logs and private photos are not placed into shared UI label translation caches).
             </li>
             <li>
-              <strong>Subscriptions, Trial Integrity &amp; Quotas:</strong> Processing Stripe Checkouts, administering one 7-day free trial per eligible account, verifying active subscription entitlements, enforcing monthly Coach Kael message limits, and executing immediate cancellations.
+              <strong>Subscriptions, Trial Integrity &amp; Quotas:</strong> Processing Stripe Checkouts, administering one 7-day free trial per eligible paid plan tier per athlete, verifying active subscription entitlements, enforcing monthly Coach Kael message limits, and executing immediate cancellations.
             </li>
             <li>
               <strong>Customer Support, Security, Anti-Abuse &amp; Legal Proof:</strong> Responding to Contact inquiries, preventing unauthorized access, paywall/quota bypass, or trial/payment fraud, enforcing our Terms, complying with valid legal obligations/tax rules, and preserving audit proof of your legal consents.

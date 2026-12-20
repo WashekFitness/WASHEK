@@ -46,8 +46,21 @@ export function readNativeSupabaseStorageSession() {
   return null;
 }
 
+function isJwtFresh(token = '', minRemainingMs = 60_000) {
+  try {
+    const parts = String(token || '').split('.');
+    if (parts.length !== 3) return false;
+    const payload = JSON.parse(atob(parts[1].replace(/-/g, '+').replace(/_/g, '/')));
+    const expMs = Number(payload?.exp || 0) * 1000;
+    return Boolean(expMs && expMs > Date.now() + minRemainingMs);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Deduplicates concurrent Supabase refreshSession() calls so single-use refresh tokens are never raced.
+ * Always prefers the latest native Supabase SDK token over older cached mirrors to prevent Reuse Detection.
  */
 export async function refreshSupabaseSessionLocked(explicitRefreshToken = '') {
   if (inFlightRefreshPromise) {
@@ -57,6 +70,20 @@ export async function refreshSupabaseSessionLocked(explicitRefreshToken = '') {
   inFlightRefreshPromise = (async () => {
     try {
       const nativeSession = readNativeSupabaseStorageSession();
+
+      // If Supabase SDK autoRefreshToken already rotated to a fresh JWT, reuse it immediately without burning a refresh token.
+      if (nativeSession?.access_token && isJwtFresh(nativeSession.access_token, 60_000)) {
+        try {
+          localStorage.setItem('washek_auth_token', nativeSession.access_token);
+          if (nativeSession.refresh_token) {
+            localStorage.setItem('washek_refresh_token', nativeSession.refresh_token);
+          }
+        } catch {
+          // ignore storage errors
+        }
+        return nativeSession;
+      }
+
       const storedRefresh = (() => {
         try {
           return localStorage.getItem('washek_refresh_token') || '';
@@ -64,8 +91,9 @@ export async function refreshSupabaseSessionLocked(explicitRefreshToken = '') {
           return '';
         }
       })();
+      // Prefer the Supabase SDK's own latest refresh_token FIRST so stale mirrors never trigger Refresh Token Reuse Detection.
       const candidates = Array.from(
-        new Set([explicitRefreshToken, storedRefresh, nativeSession?.refresh_token].filter(Boolean))
+        new Set([nativeSession?.refresh_token, explicitRefreshToken, storedRefresh].filter(Boolean))
       );
 
       for (const candidateRefresh of candidates) {

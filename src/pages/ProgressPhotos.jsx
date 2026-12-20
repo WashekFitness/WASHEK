@@ -1823,7 +1823,7 @@ export default function ProgressPhotos() {
       const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
 
       if (isAuthExpired) {
-        toast.error('Saved on your device, but your cloud session expired. Please sign out and sign back in to sync new photos to Supabase.');
+        toast.warning('Saved on your device. Cloud sync is reconnecting and will retry automatically.');
       } else if (isOffline) {
         toast.warning('Photo saved on this device (offline). It will sync to Supabase once connected.');
       } else if (!uploadedPath || savedRecord?._pendingRemoteSync) {
