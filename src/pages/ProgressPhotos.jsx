@@ -3131,7 +3131,7 @@ insights must contain specific, practical, non-medical coaching feedback.
             </div>
 
             <p className="text-xs text-muted-foreground leading-relaxed mb-5">
-              Your selected photo will be securely processed via Google&apos;s Gemini API to generate general fitness feedback and is not used to train AI models. Do you agree?
+              Your selected photo will be sent through our server to Google&apos;s Gemini API to generate general fitness feedback. Under Google&apos;s free API tier terms, submitted content may be handled under Google&apos;s applicable data-use policies—only agree if you are comfortable with that. Do you agree?
             </p>
 
             <div className="flex items-center justify-end gap-2.5">

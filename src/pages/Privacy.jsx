@@ -165,8 +165,8 @@ export default function Privacy() {
             <strong>Biometric &amp; Visual Media Clarification:</strong> Form Lab videos and Progress Photos are processed programmatically solely to return movement cues, rep/hold measurements, and visual fitness estimates inside your private account. {LEGAL_CONFIG.brandName} does <strong>not</strong> extract or sell government-ID facial recognition templates, does <strong>not</strong> use your photos or videos to identify you across external databases, and does <strong>not</strong> publish your private media publicly.
           </p>
           <p className="text-xs">
-            <strong>AI Data Handling, Zero Training &amp; In-Memory Image Processing:</strong> Your private workout logs, training videos, chat messages, nutrition records, and progress photos are sent exclusively through authenticated server-side endpoints to Google&apos;s Gemini Paid API tier solely to generate responses for your session. Your inputs and photos are{' '}
-            <strong>never sold, never shared for cross-context behavioral advertising, never published publicly, and never used by {LEGAL_CONFIG.entityName} or Google to train AI models</strong>. Uploaded progress photos are retrieved transiently in memory by our server and are not persistently stored on Google servers.
+            <strong>AI Data Handling &amp; Third-Party API Terms:</strong> Your private workout logs, training videos, chat messages, nutrition records, and progress photos are sent through authenticated server-side endpoints to Google&apos;s Gemini API solely to generate responses for your session. Your inputs and photos are{' '}
+            <strong>never sold, never shared for cross-context behavioral advertising, never published publicly, and never used by {LEGAL_CONFIG.entityName} to train its own AI models</strong>. However, when the service operates on an unpaid/free Google Gemini API tier, Google may retain, review, or use submitted content to improve its services in accordance with Google&apos;s Gemini API terms. This policy will be updated if and when processing moves exclusively to a paid, no-training API tier.
           </p>
         </CardContent>
       </Card>
@@ -188,10 +188,10 @@ export default function Privacy() {
               <strong>Supabase:</strong> Encrypted authentication, Row-Level Security (RLS) protected PostgreSQL storage, server-side edge functions, and strictly private cloud media buckets (accessible only to your authenticated account via 60-second expiring signed URLs, with hard deletion of both storage files and database rows when removed or replaced) for avatars, progress photos, and Form Lab uploads.
             </li>
             <li>
-              <strong>Stripe:</strong> Payment method collection, 7-day free trial billing, recurring monthly subscription billing, receipts, and webhook lifecycle updates.
+              <strong>Stripe (including Stripe Managed Payments):</strong> Payment method collection, 7-day free trial billing, recurring monthly subscription billing, tax/VAT handling, receipts, and webhook lifecycle updates.
             </li>
             <li>
-              <strong>Google Gemini (Server-Side Paid API):</strong> Encrypted AI processing for Coach Kael coaching, 12-week microcycle generation, Form Lab movement analysis, meal photo nutrition estimation, non-medical progress-photo coaching feedback (for eligible 18+ users with explicit consent), and UI label translation.
+              <strong>Google Gemini (Server-Side API):</strong> Encrypted-in-transit AI processing for Coach Kael coaching, 12-week microcycle generation, Form Lab movement analysis, meal photo nutrition estimation, non-medical progress-photo coaching feedback (for eligible 18+ users with explicit consent), and UI label translation. When using an unpaid/free API tier, Google&apos;s applicable free-tier API terms govern Google&apos;s handling of submitted content.
             </li>
             <li>
               <strong>OpenFoodFacts:</strong> Public nutrition database queried strictly by product barcode digits when you scan packaged food barcodes (no name, email, or account identifiers sent).

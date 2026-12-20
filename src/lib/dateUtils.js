@@ -1,5 +1,5 @@
 /**
- * WASHEK FITNESS - Timezone & Calendar Day Synchronization Utility
+ * WASHEK - Timezone & Calendar Day Synchronization Utility
  *
  * Ensures all daily and monthly features:
  * - Workouts & scheduled daily workout card

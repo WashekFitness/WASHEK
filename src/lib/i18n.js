@@ -588,7 +588,6 @@ export function shouldSkipTranslationText(text) {
   // Brand / proper nouns that must stay invariant
   const exactInvariants = new Set([
     'WASHEK',
-    'WASHEK Fitness',
     'Kael',
     'Coach Kael',
     'Stripe',

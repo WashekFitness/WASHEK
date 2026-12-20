@@ -19,7 +19,7 @@ export default defineConfig(async ({ command }) => {
       ],
       manifest: {
         id: "/",
-        name: "WASHEK Fitness",
+        name: "WASHEK",
         short_name: "WASHEK",
         description: "High-performance fitness training, workout programming, nutrition tracking, and coaching.",
         theme_color: "#05070b",
