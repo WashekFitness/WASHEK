@@ -112,7 +112,7 @@ export default function Terms() {
 
       <Card className="border-border/80 bg-card/60">
         <CardHeader>
-          <CardTitle className="text-lg font-bold">3. Subscription Plans, Trials, Auto-Renewal &amp; Cancellations</CardTitle>
+          <CardTitle className="text-lg font-bold">3. Subscription Plans, Auto-Renewal &amp; Cancellations</CardTitle>
         </CardHeader>
         <CardContent className="text-sm text-muted-foreground space-y-3 leading-relaxed">
           <p>
@@ -121,9 +121,6 @@ export default function Terms() {
           <ul className="space-y-1.5 list-disc list-inside text-xs">
             <li>
               <strong>Automatic Renewal Disclosure:</strong> Paid plans automatically renew each month at the displayed tier rate until canceled. By confirming checkout, you authorize Stripe and {LEGAL_CONFIG.entityName} to charge your chosen payment method on a recurring monthly basis.
-            </li>
-            <li>
-              <strong>7-Day Free Trial:</strong> Eligible subscribers receive a 7-day free trial ($0 today) once per paid plan tier (Progress, Performance, and Elite — up to one 7-day trial per tier per athlete), after which the regular monthly rate automatically charges unless canceled before the trial ends. Previously used tiers remain ineligible for a second trial, and we verify eligibility using account and Stripe billing records.
             </li>
             <li>
               <strong>Monthly Coach Kael Quotas:</strong> Monthly message allowances scale by tier (Free: 100, Progress: 300, Performance: 800, Elite: 2,000) and reset on the 1st of each calendar month based on your configured timezone.
@@ -169,7 +166,7 @@ export default function Terms() {
             You retain ownership of videos, photos, logs, nutrition entries, and messages you upload. You grant {LEGAL_CONFIG.entityName} a worldwide, non-exclusive, royalty-free, revocable license solely to host, store, compress, transmit, cache locally/in the cloud, process via our disclosed AI and infrastructure partners, back up, and display your uploads back to you in order to operate, sync, secure, and support your account.
           </p>
           <p className="text-xs">
-            You agree not to upload unlawful, non-consensual, harassing, sexually explicit non-fitness, or infringing media; not to submit another person&apos;s private photos/videos without their permission; and not to scrape, reverse-engineer, bypass paywalls or message quotas, abuse trial eligibility, or interfere with platform security.
+            You agree not to upload unlawful, non-consensual, harassing, sexually explicit non-fitness, or infringing media; not to submit another person&apos;s private photos/videos without their permission; and not to scrape, reverse-engineer, bypass paywalls or message quotas, or interfere with platform security.
           </p>
           <p className="text-xs">
             <strong>DMCA Copyright Notice:</strong> If you believe content accessible via the service infringes your copyright, send a written notice under 17 U.S.C. § 512 to{' '}

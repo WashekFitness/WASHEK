@@ -9,7 +9,7 @@ import {
   getTierByKey,
   getTierKey,
 } from '@/lib/stripeTiers';
-import { setRedirectUpgradeReceipt, clearRedirectUpgradeReceipt, normalizePlan, isActiveSubscriptionStatus, hasUsedTrialForPlan } from '@/lib/subscription';
+import { setRedirectUpgradeReceipt, clearRedirectUpgradeReceipt, normalizePlan, isActiveSubscriptionStatus } from '@/lib/subscription';
 
 function makeAuthExpiredError(message = 'Could not reach your billing session right now. Please try again in a moment, or sign in once to open Stripe Checkout.') {
   const err = new Error(message);
@@ -720,7 +720,6 @@ export async function startStripeCheckout({
 
   // Persist pending checkout server-side in background (keepalive) so redirect runs immediately while user activation is fresh
   try {
-    const hasUsedTrialLocal = hasUsedTrialForPlan(cleanPlanKey, storedUser);
     const pendingRefreshTok =
       session?.refresh_token ||
       (() => {
@@ -743,7 +742,7 @@ export async function startStripeCheckout({
         userId: effectiveUserId || undefined,
         email: effectiveEmail || undefined,
         sessionId: data.session_id || null,
-        trial: !hasUsedTrialLocal,
+        trial: false,
         serverSessionToken: srvTok || undefined,
         refreshToken: pendingRefreshTok || undefined,
       }),
@@ -869,7 +868,7 @@ export async function syncStripeSubscription({ planKey = '' } = {}) {
     verified: false,
     dbSynced: false,
     customerFound: false,
-    reason: 'Could not confirm an active Stripe subscription or trial yet.',
+    reason: 'Could not confirm an active Stripe subscription yet.',
   };
 }
 
@@ -1037,7 +1036,7 @@ export async function fetchServerEntitlement({ userId = '', email = '', cancelle
 
       if (res.ok && data?.active) {
         const plan = normalizePlan(data.plan);
-        const status = String(data.status || 'trialing').toLowerCase().trim();
+        const status = String(data.status || 'active').toLowerCase().trim();
         const graceUntil = data.graceUntil || null;
         const ts = Number(data.timestamp || Date.now());
         if (plan !== 'free' && isActiveSubscriptionStatus(status, graceUntil) && checkNotSupersededByCancel(ts)) {

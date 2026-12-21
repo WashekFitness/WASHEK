@@ -251,9 +251,9 @@ const STRIPE_DEFAULT_CATALOG: Record<
 };
 
 const STRIPE_PAYMENT_LINKS: Record<PaidPlanKey, string> = {
-  progress: 'https://buy.stripe.com/test_9B67sNcsOaiW1ETgLtg3603',
-  performance: 'https://buy.stripe.com/test_8x23cx50m9eS97l52Lg3605',
-  elite: 'https://buy.stripe.com/test_28E3cxboK2Qu3N1cvdg3604',
+  progress: 'https://buy.stripe.com/test_28E8wR1Oacr4cjx0Mvg3608',
+  performance: 'https://buy.stripe.com/test_9B66oJfF09eS3N13YHg3607',
+  elite: 'https://buy.stripe.com/test_14A28tgJ41Mq6Zd52Lg3606',
 };
 
 function toDeterministicUuid(input: string): string {
@@ -1154,7 +1154,7 @@ app.post('/api/create-checkout-session', async (req, res) => {
 
     if (!cfg.configured) {
       // Proxy strictly through Supabase Edge Function `create-checkout-session` so Managed Payments is always enabled,
-      // per-plan 7-day trials are enforced server-side, and dynamic {CHECKOUT_SESSION_ID} return URLs are used.
+      // Paid subscriptions bill immediately without a free trial, and dynamic {CHECKOUT_SESSION_ID} return URLs are used.
       // Never silently downgrade to static buy.stripe.com Payment Links (which lack Managed Payments & session_id).
       if (!verifiedUser?.id || !hasValidJwtShape) {
         return res.status(401).json({
@@ -1312,12 +1312,6 @@ app.post('/api/create-checkout-session', async (req, res) => {
       });
     }
 
-    const trialUsedByPlan = await resolveTrialUsedByPlanServer({
-      profile,
-      cfg,
-      email: userEmail || null,
-    });
-    const hasUsedTrial = trialUsedByPlan[plan];
 
     const customerId = profile?.stripe_customer_id ? String(profile.stripe_customer_id).trim() : '';
     let oldSubscriptionId = '';
@@ -1341,7 +1335,7 @@ app.post('/api/create-checkout-session', async (req, res) => {
     body.set('line_items[0][quantity]', '1');
     body.set(
       'success_url',
-      `${baseUrl}/subscription-return?plan=${encodeURIComponent(plan)}&session_id={CHECKOUT_SESSION_ID}&trial=${!hasUsedTrial}`
+      `${baseUrl}/subscription-return?plan=${encodeURIComponent(plan)}&session_id={CHECKOUT_SESSION_ID}&trial=false`
     );
     body.set('cancel_url', `${baseUrl}/profile?checkout=canceled`);
     body.set('client_reference_id', uid);
@@ -1352,12 +1346,9 @@ app.post('/api/create-checkout-session', async (req, res) => {
     }
     body.set('metadata[user_id]', uid);
     body.set('metadata[plan]', plan);
-    body.set('metadata[has_used_trial]', String(hasUsedTrial));
+    body.set('metadata[has_used_trial]', 'true');
     body.set('subscription_data[metadata][user_id]', uid);
     body.set('subscription_data[metadata][plan]', plan);
-    if (!hasUsedTrial) {
-      body.set('subscription_data[trial_period_days]', '7');
-    }
     if (oldSubscriptionId) {
       body.set('metadata[old_subscription_id]', oldSubscriptionId);
       body.set('subscription_data[metadata][old_subscription_id]', oldSubscriptionId);
@@ -1605,7 +1596,7 @@ app.post('/api/create-checkout-session', async (req, res) => {
       userId: uid || undefined,
       email: userEmail || undefined,
       sessionId: session.id || null,
-      trial: !hasUsedTrial,
+      trial: false,
       serverSessionToken: srvToken || undefined,
       timestamp: Date.now(),
     });
@@ -1615,6 +1606,7 @@ app.post('/api/create-checkout-session', async (req, res) => {
       action: 'checkout',
       url: session.url,
       session_id: session.id,
+      trial: false,
       managed_payments_enabled: Boolean(session?.managed_payments?.enabled),
       replacing_subscription: Boolean(oldSubscriptionId),
       old_subscription_id: oldSubscriptionId || null,

@@ -716,7 +716,7 @@ async function createCheckoutSession(params: {
 
   body.set(
     'success_url',
-    `${baseUrl}/subscription-return?plan=${encodeURIComponent(plan)}&session_id={CHECKOUT_SESSION_ID}&trial=${!hasUsedTrial}`,
+    `${baseUrl}/subscription-return?plan=${encodeURIComponent(plan)}&session_id={CHECKOUT_SESSION_ID}&trial=false`,
   )
 
   body.set(
@@ -747,7 +747,7 @@ async function createCheckoutSession(params: {
 
   body.set(
     'metadata[has_used_trial]',
-    String(hasUsedTrial),
+    'true',
   )
 
   if (oldSubscriptionId) {
@@ -766,13 +766,6 @@ async function createCheckoutSession(params: {
     'subscription_data[metadata][plan]',
     plan,
   )
-
-  if (!hasUsedTrial) {
-    body.set(
-      'subscription_data[trial_period_days]',
-      '7',
-    )
-  }
 
   if (oldSubscriptionId) {
     body.set(
@@ -1847,7 +1840,7 @@ Deno.serve(async (req) => {
       customerId,
       email: user.email,
     })
-    const hasUsedTrial = trialUsedByPlan[plan]
+    const hasUsedTrial = true
 
     const session =
       await createCheckoutSession({
@@ -1873,7 +1866,7 @@ Deno.serve(async (req) => {
       {
         user_id: user.id,
         plan,
-        has_used_trial_for_plan: hasUsedTrial,
+        has_used_trial_for_plan: true,
         session_id: session.id,
         customer_id: customerId,
         old_subscription_id:
@@ -1887,7 +1880,7 @@ Deno.serve(async (req) => {
       action: 'checkout',
       url: session.url,
       session_id: session.id,
-      trial: !hasUsedTrial,
+      trial: false,
       trial_used_by_plan: trialUsedByPlan,
       managed_payments_enabled: managedPaymentsEnabled,
       replacing_subscription:

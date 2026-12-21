@@ -1229,12 +1229,6 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
 
         const localizedPrice = localizedPrices[plan.planKey]?.formattedTotal || plan.defaultPrice || null;
         const displayPrice = localizedPrice || '—';
-        const planHasUsedTrial = Boolean(
-          trialUsedByPlan[plan.planKey] ||
-            hasUsedTrialForPlan(plan.planKey, user) ||
-            hasUsedTrialForPlan(plan.planKey, storedUser) ||
-            currentPlan === plan.planKey
-        );
 
         return (
           <Card
@@ -1355,9 +1349,7 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
                         className="mt-0.5 h-3.5 w-3.5 rounded border-border accent-primary shrink-0 cursor-pointer"
                       />
                       <span className="text-[11px] text-muted-foreground leading-relaxed">
-                        {planHasUsedTrial
-                          ? `I authorize automatic monthly charges of ${localizedPrice || plan.defaultPrice || 'the selected plan rate'}/mo until canceled, under the `
-                          : `After my 7-day free trial ($0 today), I authorize automatic monthly charges of ${localizedPrice || plan.defaultPrice || 'the selected plan rate'}/mo unless I cancel before the trial ends, under the `}
+                        {`I authorize automatic monthly charges of ${localizedPrice || plan.defaultPrice || 'the selected plan rate'}/mo until canceled, under the `}
                         <Link to="/terms" className="text-primary underline hover:text-primary/80">
                           Terms of Service
                         </Link>
@@ -1397,9 +1389,7 @@ export default function PricingSection({ onPlanChange, currentPlanProp }) {
                 )}
                 <p className="text-[11px] text-center text-muted-foreground font-medium">
                   {localizedPrice
-                    ? planHasUsedTrial
-                      ? `${localizedPrice}/mo · Auto-renews monthly · Cancel anytime`
-                      : `7-day free trial ($0 today), then ${localizedPrice}/mo · Auto-renews monthly · Cancel anytime`
+                    ? `${localizedPrice}/mo · Auto-renews monthly · Cancel anytime`
                     : loadingPrices
                       ? 'Loading localized price…'
                       : 'Auto-renews monthly · Cancel anytime'}

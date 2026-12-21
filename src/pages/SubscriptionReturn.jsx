@@ -755,8 +755,6 @@ export default function SubscriptionReturn() {
   }
 
   if (status === 'success') {
-    const isTrial = subStatus === 'trialing';
-
     return (
       <div className="min-h-screen bg-background flex flex-col items-center justify-center px-6 safe-top safe-bottom text-center">
         <div className="space-y-5 max-w-sm w-full">
@@ -767,13 +765,11 @@ export default function SubscriptionReturn() {
 
           <div className="space-y-2">
             <h1 className="font-heading font-extrabold text-2xl tracking-tight text-foreground">
-              {isTrial ? `7-Day Free Trial Activated!` : `Payment Successful · ${planName}`}
+              {`Payment Successful · ${planName}`}
             </h1>
 
             <p className="text-sm text-muted-foreground leading-relaxed">
-              {isTrial
-                ? `Success! Your ${planName} plan is synced and all features are unlocked for your 7-day trial ($0 today).`
-                : `Success! Your ${planName} plan is synced and all features are unlocked across WASHEK.`}
+              {`Success! Your ${planName} plan is synced and all features are unlocked across WASHEK.`}
             </p>
           </div>
 
@@ -788,7 +784,7 @@ export default function SubscriptionReturn() {
               </div>
             </div>
             <span className="text-[11px] font-heading font-bold text-emerald-400 bg-emerald-500/10 px-2.5 py-0.5 rounded-full border border-emerald-500/20">
-              {isTrial ? '7-Day Trial Active' : 'Active & Unlocked'}
+              Active &amp; Unlocked
             </span>
           </div>
 

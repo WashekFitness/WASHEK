@@ -16,9 +16,9 @@ export const STRIPE_PRICE_IDS: Record<TierKey, string> = {
 };
 
 export const STRIPE_PAYMENT_LINKS: Record<TierKey, string> = {
-  progress: 'https://buy.stripe.com/test_9B67sNcsOaiW1ETgLtg3603',
-  performance: 'https://buy.stripe.com/test_8x23cx50m9eS97l52Lg3605',
-  elite: 'https://buy.stripe.com/test_28E3cxboK2Qu3N1cvdg3604',
+  progress: 'https://buy.stripe.com/test_28E8wR1Oacr4cjx0Mvg3608',
+  performance: 'https://buy.stripe.com/test_9B66oJfF09eS3N13YHg3607',
+  elite: 'https://buy.stripe.com/test_14A28tgJ41Mq6Zd52Lg3606',
 };
 
 export const STRIPE_DEFAULT_PRICES: Record<TierKey, { formattedTotal: string; unitAmountCents: number; priceId: string; currencyCode: string }> = {
