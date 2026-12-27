@@ -277,35 +277,27 @@ export default function Login() {
   };
 
   return (
-    <div className="min-h-screen bg-background relative flex flex-col items-center justify-center px-6 py-12 safe-top safe-bottom overflow-x-hidden selection:bg-primary/20">
+    <div className="h-[100dvh] w-full bg-background relative overflow-y-auto overflow-x-hidden overscroll-y-contain touch-pan-y pointer-events-auto selection:bg-primary/20">
       {/* Mega Glowing Ambient Atmosphere */}
       <div className="fixed top-1/4 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[580px] h-[580px] bg-primary/20 dark:bg-primary/25 rounded-full blur-[140px] pointer-events-none z-0" />
       <div className="fixed bottom-10 right-10 w-96 h-96 bg-blue-600/15 dark:bg-blue-600/20 rounded-full blur-[120px] pointer-events-none z-0" />
       <div className="fixed top-20 left-10 w-80 h-80 bg-emerald-500/10 dark:bg-emerald-500/15 rounded-full blur-[120px] pointer-events-none z-0" />
 
-      <div className="w-full max-w-md relative z-10">
-        {/* Brand Header */}
-        <div className="text-center mb-8">
-          <div className="inline-flex relative mb-5 group">
-            <div className="absolute -inset-1 rounded-3xl bg-gradient-to-r from-primary/60 via-blue-500/40 to-primary/30 blur-lg opacity-80 group-hover:opacity-100 transition duration-500" />
-            <img
-              src={PRIMARY_LOGO_SRC}
-              onError={handlePrimaryLogoError}
-              alt="WASHEK"
-              className="relative w-48 sm:w-56 aspect-[4/3] rounded-2xl object-contain bg-[#090c12] shadow-[0_0_30px_rgba(37,99,235,0.4)] border border-primary/40 dark:border-primary/50"
-            />
+      <div className="min-h-full w-full flex flex-col items-center justify-center px-6 py-10 sm:py-12 safe-top safe-bottom relative z-10">
+        <div className="w-full max-w-md">
+          {/* Brand Header */}
+          <div className="text-center mb-6">
+            <h1 className="sr-only">WASHEK</h1>
+            <div className="relative inline-flex w-full max-w-[340px] sm:max-w-[360px] group">
+              <div className="absolute -inset-1 rounded-3xl bg-gradient-to-r from-primary/60 via-blue-500/40 to-primary/30 blur-lg opacity-80 group-hover:opacity-100 transition duration-500" />
+              <img
+                src={PRIMARY_LOGO_SRC}
+                onError={handlePrimaryLogoError}
+                alt="WASHEK — Weighted Athletic System for Hybrid & Elite Kalisthenics"
+                className="relative w-full aspect-[4/3] rounded-2xl object-contain bg-[#090c12] shadow-[0_0_30px_rgba(37,99,235,0.4)] border border-primary/40 dark:border-primary/50"
+              />
+            </div>
           </div>
-
-          <div className="flex items-center justify-center mb-2">
-            <h1 className="font-heading text-3xl font-extrabold tracking-tight text-foreground drop-shadow-sm">
-              WASHEK
-            </h1>
-          </div>
-
-          <p className="text-sm text-muted-foreground font-medium">
-            Next-Generation Performance Coaching & Biometrics
-          </p>
-        </div>
 
         {/* Card Form */}
         <div className="bg-card/95 backdrop-blur-2xl border border-primary/30 dark:border-primary/40 rounded-3xl p-7 shadow-[0_0_55px_rgba(37,99,235,0.22)] dark:shadow-[0_0_65px_rgba(37,99,235,0.28)] shadow-[inset_0_1px_1px_rgba(255,255,255,0.12)]">
@@ -681,6 +673,7 @@ export default function Login() {
             </div>
           </div>
         )}
+        </div>
       </div>
     </div>
   );

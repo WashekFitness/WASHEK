@@ -1134,7 +1134,8 @@ export default function Onboarding() {
         workoutDays.length > 0);
 
   return (
-    <div className="min-h-[100dvh] bg-background flex flex-col overflow-y-auto safe-top safe-bottom">
+    <div className="h-[100dvh] w-full bg-background overflow-y-auto overflow-x-hidden overscroll-y-contain touch-pan-y pointer-events-auto">
+      <div className="min-h-full w-full flex flex-col safe-top safe-bottom">
       <div className="px-6 pt-4 pb-4">
         <div className="flex items-center gap-2 mb-2">
           {[0, 1, 2, 3, 4].map(i => (
@@ -2259,6 +2260,7 @@ export default function Onboarding() {
           </motion.div>
         )}
       </AnimatePresence>
+      </div>
     </div>
   );
 }
