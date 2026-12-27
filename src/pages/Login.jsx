@@ -288,13 +288,13 @@ export default function Login() {
           {/* Brand Header */}
           <div className="text-center mb-6">
             <h1 className="sr-only">WASHEK</h1>
-            <div className="relative inline-flex w-full max-w-[340px] sm:max-w-[360px] group">
+            <div className="relative flex w-full group">
               <div className="absolute -inset-1 rounded-3xl bg-gradient-to-r from-primary/60 via-blue-500/40 to-primary/30 blur-lg opacity-80 group-hover:opacity-100 transition duration-500" />
               <img
                 src={PRIMARY_LOGO_SRC}
                 onError={handlePrimaryLogoError}
                 alt="WASHEK — Weighted Athletic System for Hybrid & Elite Kalisthenics"
-                className="relative w-full aspect-[4/3] rounded-2xl object-contain bg-[#090c12] shadow-[0_0_30px_rgba(37,99,235,0.4)] border border-primary/40 dark:border-primary/50"
+                className="relative w-full aspect-[4/3] rounded-3xl object-contain bg-[#090c12] shadow-[0_0_30px_rgba(37,99,235,0.4)] border border-primary/40 dark:border-primary/50"
               />
             </div>
           </div>
