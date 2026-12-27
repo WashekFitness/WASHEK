@@ -13,6 +13,8 @@ export const isLogo = (url) => {
     lower.includes('washek-fitness-logo') ||
     lower.includes('washek_fitness_logo') ||
     lower.includes('/washek-fitness-logo.jpg') ||
+    lower.includes('app_icon_1x_6875ce23') ||
+    lower.includes('primary_logo_1x_d35e8385') ||
     clean === '/washek-fitness-logo.jpg' ||
     clean.endsWith('/washek-fitness-logo.jpg')
   ) {
