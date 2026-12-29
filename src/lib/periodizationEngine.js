@@ -1315,10 +1315,15 @@ export function buildWorkoutQualityAudit(microcycle, options = {}) {
 
   const goalCoverage = makeGoalCoverageDiagnostics(microcycle, options);
   const unresolvedGoals = (goalCoverage.goals || []).filter((goal) => goal.status === 'review_required');
+  const blockingGoalConflicts = unresolvedGoals.filter((goal) => goal.discipline_conflict || goal.missing_equipment);
+  const softUnresolvedGoals = unresolvedGoals.filter((goal) => !goal.discipline_conflict && !goal.missing_equipment);
   const goalsMissingMeasurementPlans = (goalCoverage.goals || []).filter((goal) => !goal.measurement_plan?.baseline_measurement || !goal.measurement_plan?.progress_metric || !goal.measurement_plan?.advancement_gate);
   if (goalsMissingMeasurementPlans.length) errors.push(`These goals are missing measurable baseline/progression criteria: ${goalsMissingMeasurementPlans.map((goal) => goal.goal).join('; ')}.`);
-  if (unresolvedGoals.length) {
-    errors.push(`These stated goals do not yet have a verified compatible training pathway: ${unresolvedGoals.map((goal) => goal.goal).join('; ')}.`);
+  if (blockingGoalConflicts.length) {
+    errors.push(`These stated goals conflict with the selected training discipline or missing equipment: ${blockingGoalConflicts.map((goal) => goal.goal).join('; ')}.`);
+  }
+  if (softUnresolvedGoals.length) {
+    warnings.push(`Limited direct coverage for these goals in this week's plan (allowed as supporting training): ${softUnresolvedGoals.map((goal) => goal.goal).join('; ')}.`);
   }
   const prerequisiteOnly = (goalCoverage.goals || []).filter((goal) => goal.status === 'prerequisites_only');
   if (prerequisiteOnly.length) {
@@ -4015,8 +4020,27 @@ function makeGoalCoverageDiagnostics(microcycle, options = {}, calibration = nul
   const fitnessGoals = normalizeGoalInventory(options.fitnessGoals ?? options.fitness_goals);
   const weightGoals = normalizeGoalInventory(options.weightGoals ?? options.weight_goals);
   const writtenGoal = String(options.goalDescription || options.primary_goal || options.goal || '').trim();
-  const writtenGoalItems = writtenGoal
-    ? writtenGoal.split(/[.!?,;\n]+|\b(?:and|also|plus|as well as)\b/i).map((item) => item.trim()).filter((item) => item.length > 3)
+  const nonGoalContextClause = (clause) => {
+    const t = String(clause || '').trim().toLowerCase();
+    if (!t || t.length <= 2) return true;
+    if (/^(?:please|thanks?|thank\s+you|etc\.?|and\s+more|for\s+now|as\s+well|so\s+yeah|overall|basically|mainly|mostly|really|just)$/.test(t)) return true;
+    if (/^(?:in|within|over|by|for\s+the\s+next|next)\s+(?:\d+\s*(?:days?|weeks?|wks?|months?|mos?|years?|yrs?)|summer|winter|spring|fall|autumn|this\s+year|next\s+year|a\s+few\s+(?:weeks?|months?))$/.test(t)) return true;
+    if (/^i\s+(?:can\s+)?(?:currently|already)\s+(?:do|hold|lift|bench|squat|deadlift|press|pull|dip|push|run|hit|have)\b/.test(t) && !/\b(?:want|goal|learn|improve|increase|add|hit|achieve|master|reach|get)\b/.test(t)) return true;
+    if (/^i(?:'?ve|\s+have)\s+been\s+(?:training|lifting|working\s+out|exercising)\b/.test(t) && !/\b(?:want|goal|learn|improve|increase|add|achieve|master|reach)\b/.test(t)) return true;
+    if (/^(?:i\s+had|had|history\s+of|past)\s+(?:a|an|my|some)?\s*[a-z\s-]{0,24}\binjur(?:y|ies)\b/.test(t) && !/\b(?:avoid|prevent|recover|rehab|prehab|fix|heal|want|goal)\b/.test(t)) return true;
+    return false;
+  };
+  const protectedWrittenGoal = writtenGoal
+    .replace(/\bclean\s+and\s+jerk\b/gi, 'clean__AND__jerk')
+    .replace(/\bsets?\s+and\s+reps?\b/gi, 'sets__AND__reps')
+    .replace(/\bpush\s+and\s+pull\b/gi, 'push__AND__pull')
+    .replace(/\bstrength\s+and\s+conditioning\b/gi, 'strength__AND__conditioning')
+    .replace(/\bhealth\s+and\s+(?:wellness|longevity)\b/gi, (m) => m.replace(/\s+and\s+/i, '__AND__'));
+  const writtenGoalItems = protectedWrittenGoal
+    ? protectedWrittenGoal
+        .split(/[.!?,;\n]+|\b(?:and|also|plus|as well as)\b/i)
+        .map((item) => item.replace(/__AND__/g, ' and ').trim())
+        .filter((item) => item.length > 2 && !nonGoalContextClause(item))
     : [];
   const rawInventory = [...fitnessGoals, ...weightGoals, ...writtenGoalItems];
   const goalContext = [
@@ -4054,15 +4078,15 @@ function makeGoalCoverageDiagnostics(microcycle, options = {}, calibration = nul
   const trainingType = String(options.trainingType || options.training_type || '').toLowerCase();
   const isWeightOnly = trainingType === 'weights';
   const normalizedSkillGoalContext = goalContext.replace(/[_-]+/g, ' ');
-  const hasSpecificSkillIntent = /muscle[\s-]*up|one[\s-]*arm\s*pull|front\s*lever|back\s*lever|planche|maltese|handstand|\bhspu\b|human\s*flag|[lv][\s-]*sit|manna|pistol\s*squat|iron\s*cross|90[\s-]*degree/.test(normalizedSkillGoalContext) ||
+  const hasSpecificSkillIntent = /muscle[\s-]*up|one[\s-]*arm\s*(?:pull|chin)|\boap\b|\boac\b|front\s*lever|back\s*lever|planche|maltese|victorian|handstand|\bhspu\b|human\s*flag|[lv][\s-]*sit|manna|pistol\s*squat|shrimp\s*squat|iron\s*cross|90[\s-]*(?:degree|deg\b|°)|one[\s-]*arm\s*handstand|\boahs\b|press\s*to\s*(?:hs|handstand)|hefesto/.test(normalizedSkillGoalContext) ||
     fitnessGoals.some((goal) => /learn[_\s-]*skills|skill[_\s-]*development/.test(goal.toLowerCase()));
 
   const skillChecks = [
     ['front lever', hasSpecificSkillIntent && cal.wantsFrontLever, /front\s*lever|scapular\s*pull/i, /(?:front\s*lever\s*(?:holds?|raises?|pulls?|touch)|(?:tuck|advanced\s*tuck|single[\s-]*leg|straddle|full)\s*front\s*lever)/i, Boolean(equipment.hasPullupBar || equipment.hasRings), 'a pull-up bar or gymnastics rings'],
     ['back lever', hasSpecificSkillIntent && cal.wantsBackLever, /back\s*lever|skin\s*the\s*cat|german\s*hang/i, /back\s*lever/i, Boolean(equipment.hasPullupBar || equipment.hasRings), 'a pull-up bar or gymnastics rings'],
     ['planche', hasSpecificSkillIntent && cal.wantsPlanche, /planche|frog\s*stand|crow/i, /planche/i, true, ''],
-    ['handstand', hasSpecificSkillIntent && cal.wantsHandstand, /handstand|\bhspu\b|wall\s*walk|pike\s*hold/i, /handstand|\bhspu\b/i, true, 'a clear, safe practice area and wall access for wall-based drills'],
-    ['muscle-up / one-arm pull-up', hasSpecificSkillIntent && cal.wantsMuscleUp, /muscle[\s-]*up|explosive.*pull|one[\s-]*arm\s*pull/i, /muscle[\s-]*up|one[\s-]*arm\s*pull/i, Boolean(equipment.hasPullupBar || equipment.hasRings), 'a pull-up bar or gymnastics rings'],
+    ['handstand', hasSpecificSkillIntent && (cal.wantsHandstand || /90[\s-]*(?:degree|deg\b|°)|one[\s-]*arm\s*handstand|\boahs\b|press\s*to\s*(?:hs|handstand)/i.test(normalizedSkillGoalContext)), /handstand|\bhspu\b|90[\s-]*(?:degree|deg\b|°)|wall\s*walk|pike\s*(?:hold|push)|bent[\s-]*arm\s*press|press\s*to\s*handstand|one[\s-]*arm\s*handstand|\boahs\b/i, /handstand|\bhspu\b|90[\s-]*(?:degree|deg\b|°)|bent[\s-]*arm\s*press|one[\s-]*arm\s*handstand|\boahs\b/i, true, 'a clear, safe practice area and wall access for wall-based drills'],
+    ['muscle-up / one-arm pull-up', hasSpecificSkillIntent && cal.wantsMuscleUp, /muscle[\s-]*up|explosive.*pull|one[\s-]*arm\s*(?:pull|chin)/i, /muscle[\s-]*up|one[\s-]*arm\s*(?:pull|chin)/i, Boolean(equipment.hasPullupBar || equipment.hasRings), 'a pull-up bar or gymnastics rings'],
     ['human flag', hasSpecificSkillIntent && cal.wantsHumanFlag, /human\s*flag|flag\s*pole|lateral\s*core/i, /human\s*flag/i, Boolean(equipment.hasFlagPole), 'a securely installed flag pole or purpose-built vertical support'],
     ['L-sit / V-sit', hasSpecificSkillIntent && cal.wantsLsitVsit, /[lv][\s-]*sit|pike\s*compression/i, /[lv][\s-]*sit/i, true, ''],
     ['pistol squat', hasSpecificSkillIntent && cal.wantsPistolSquat, /pistol\s*squat|shrimp\s*squat/i, /pistol\s*squat/i, true, ''],
@@ -4119,6 +4143,45 @@ function makeGoalCoverageDiagnostics(microcycle, options = {}, calibration = nul
     };
   });
 
+  const movementTargets = [
+    {
+      key: 'weighted pull-up',
+      words: /(?:weighted|heavy|loaded|belt(?:ed)?|bw\s*\+|\+\s*\d+|\d+\s*(?:lbs?|kg|pounds?|kilos?|plates?))\s*(?:(?:\d+\s*(?:lbs?|kg|pounds?|kilos?)?\s*)?(?:strict\s*|ring\s*|wide[\s-]*grip\s*|neutral[\s-]*grip\s*)?(?:pull|chin)[\s-]*ups?)\b|\b(?:pull|chin)[\s-]*ups?\s*(?:with\s*|\+\s*|at\s*)\d+\s*(?:lbs?|kg|pounds?|kilos?|plates?)/i,
+      preferred: /weighted.*(?:pull|chin)[\s-]*up|(?:pull|chin)[\s-]*up.*weighted/i,
+      pattern: /(?:pull|chin)[\s-]*ups?/i,
+    },
+    {
+      key: 'weighted dip',
+      words: /(?:weighted|heavy|loaded|belt(?:ed)?|bw\s*\+|\+\s*\d+|\d+\s*(?:lbs?|kg|pounds?|kilos?|plates?))\s*(?:(?:\d+\s*(?:lbs?|kg|pounds?|kilos?)?\s*)?(?:parallel\s*bar\s*|ring\s*|straight\s*bar\s*|chest\s*|tricep\s*|strict\s*)?dips?)\b|\bdips?\s*(?:with\s*|\+\s*|at\s*)\d+\s*(?:lbs?|kg|pounds?|kilos?|plates?)/i,
+      preferred: /weighted.*dip|dip.*weighted/i,
+      pattern: /\bdips?\b/i,
+    },
+    {
+      key: 'weighted push-up',
+      words: /(?:weighted|heavy|loaded|vest|plate)\s*(?:(?:\d+\s*(?:lbs?|kg|pounds?|kilos?)?\s*)?push[\s-]*ups?)\b/i,
+      preferred: /weighted.*push[\s-]*up|push[\s-]*up.*weighted/i,
+      pattern: /push[\s-]*ups?/i,
+    },
+    { key: 'dip', words: /\bdips?\b/i, pattern: /\bdips?\b/i },
+    { key: 'bench press', words: /\b(?:incline\s*|decline\s*|flat\s*|db\s*|dumbbell\s*|barbell\s*|close[\s-]*grip\s*)?bench(?:[\s-]*press)?\b|\bchest[\s-]*press\b/i, pattern: /bench|chest[\s-]*press/i },
+    { key: 'front squat', words: /front[\s-]*squats?/i, pattern: /front[\s-]*squat|squat/i },
+    { key: 'back squat', words: /back[\s-]*squats?/i, pattern: /back[\s-]*squat|squat/i },
+    { key: 'squat', words: /\bsquats?\b/i, pattern: /squat|leg[\s-]*press/i },
+    { key: 'Romanian deadlift', words: /romanian[\s-]*deadlifts?|\brdl\b/i, pattern: /romanian[\s-]*deadlift|\brdl\b|deadlift/i },
+    { key: 'deadlift', words: /(?:sumo\s*|trap[\s-]*bar\s*|conventional\s*)?deadlifts?/i, pattern: /deadlift|\brdl\b/i },
+    { key: 'overhead press', words: /\b(?:overhead|shoulder|military|strict|push|z)[\s-]*press(?:es)?\b|\bohp\b/i, pattern: /overhead[\s-]*press|shoulder[\s-]*press|military[\s-]*press|push[\s-]*press|pike[\s-]*push|handstand|\bhspu\b/i },
+    { key: 'pull-up', words: /(?:pull|chin)[\s-]*ups?/i, pattern: /(?:pull|chin)[\s-]*ups?/i },
+    { key: 'push-up', words: /push[\s-]*ups?/i, pattern: /push[\s-]*ups?/i },
+    { key: 'row', words: /(?:barbell|pendlay|t[\s-]*bar|dumbbell|db|cable|chest[\s-]*supported|inverted|ring|australian|meadows?|kroc)?[\s-]*rows?\b/i, pattern: /row|pendlay|australian/i },
+    { key: 'leg press', words: /leg[\s-]*press/i, pattern: /leg[\s-]*press|squat/i },
+    { key: 'hip thrust', words: /hip[\s-]*thrust|glute[\s-]*bridge/i, pattern: /hip[\s-]*thrust|glute[\s-]*bridge/i },
+    { key: 'lunge', words: /lunges?|split[\s-]*squats?|step[\s-]*ups?/i, pattern: /lunge|split[\s-]*squat|step[\s-]*up/i },
+    { key: 'power clean', words: /power[\s-]*clean|clean[\s-]*(?:and|&)[\s-]*jerk|\bclean\b|\bsnatch\b|thrusters?/i, pattern: /power[\s-]*clean|clean|snatch|thruster|swing|jump|explosive|squat/i },
+    { key: 'curl', words: /(?:bicep|hammer|barbell|dumbbell|db|pelican|preacher|spider|nordic|hamstring|leg)?[\s-]*curls?\b/i, pattern: /curl|chin[\s-]*up/i },
+    { key: 'calf raise', words: /calf[\s-]*raises?|heel[\s-]*raises?/i, pattern: /calf[\s-]*raise|heel[\s-]*raise|pogo/i },
+    { key: 'carry / grip', words: /(?:farmer'?s?|loaded)\s*carr(?:y|ies)|\bgrip\b|forearms?|dead\s*hang/i, pattern: /carry|hang|pull[\s-]*up|chin[\s-]*up|row|curl/i },
+  ];
+
   const goalCoverage = inventory.map((goal) => {
     const lower = goal.toLowerCase().replace(/[_-]+/g, ' ');
     let category = 'unclassified';
@@ -4134,14 +4197,14 @@ function makeGoalCoverageDiagnostics(microcycle, options = {}, calibration = nul
       .replace(/[^a-z0-9]/g, '');
     const compactGoal = normalizeSkillLabel(lower);
     const naturalSkillPatterns = [
-      ['front lever', /front[\s-]*lever/i],
-      ['back lever', /back[\s-]*lever/i],
-      ['planche', /planche|maltese/i],
-      ['handstand', /handstand|\bhspu\b/i],
-      ['muscle-up / one-arm pull-up', /muscle[\s-]*up|one[\s-]*arm\s*pull/i],
-      ['human flag', /human[\s-]*flag/i],
-      ['L-sit / V-sit', /[lv][\s-]*sit/i],
-      ['pistol squat', /pistol[\s-]*squat/i],
+      ['front lever', /front[\s-]*lever|\b(?:tuck|adv(?:anced)?\s*tuck|straddle|full)\s*fl\b|\bfl\b(?=\s*(?:hold|touch|pull|raise|row|progress))/i],
+      ['back lever', /back[\s-]*lever|skin\s*the\s*cat|german\s*hang|\b(?:tuck|straddle|full)\s*bl\b/i],
+      ['planche', /planche|maltese|victorian|frog\s*stand|crow(?:\s*pose)?|pseudo[\s-]*planche/i],
+      ['handstand', /handstand|\bhspu\b|90[\s-]*(?:degree|deg\b|°)|press\s*to\s*(?:hs|handstand)|stalder\s*press|bent[\s-]*arm\s*press|tiger\s*bend|one[\s-]*arm\s*handstand|\boahs\b|\bhs\b(?=\s*(?:hold|push|press|balance))/i],
+      ['muscle-up / one-arm pull-up', /muscle[\s-]*up|one[\s-]*arm\s*(?:pull|chin)|\boap\b|\boac\b|hefesto/i],
+      ['human flag', /human[\s-]*flag|\bflag\b(?=\s*(?:hold|pole|skill|progress))/i],
+      ['L-sit / V-sit', /[lv][\s-]*sit|manna|i[\s-]*sit/i],
+      ['pistol squat', /pistol[\s-]*squat|shrimp[\s-]*squat|dragon\s*squat|single[\s-]*leg\s*squat|one[\s-]*leg\s*squat/i],
     ];
     const matchedNaturalSkill = naturalSkillPatterns.find(([, re]) => re.test(lower));
     const skill = skillCoverage.find((item) => {
@@ -4153,7 +4216,9 @@ function makeGoalCoverageDiagnostics(microcycle, options = {}, calibration = nul
         (matchedNaturalSkill && item.goal === matchedNaturalSkill[0])
       );
     });
-    const isGenericSkillGoal = /learn[_\s-]*skills?|skill[_\s-]*development|skill[_\s-]*acquisition|\b(?:learn|improve|master|work\s+on)\s+(?:the\s+)?(?:those\s+|these\s+|my\s+|current\s+)?skills?\b/.test(lower);
+    const isGenericSkillGoal = /learn[_\s-]*skills?|skill[_\s-]*development|skill[_\s-]*acquisition|\b(?:learn|improve|master|work\s+on|unlock|practice)\s+(?:the\s+)?(?:those\s+|these\s+|my\s+|current\s+|new\s+|cool\s+|advanced\s+)?skills?\b|\b(?:statics?|dynamics?|freestyle|calisthenics?\s+skills?|gymnastics?\s+skills?|ring\s+skills?|bar\s+skills?)\b/.test(lower);
+    const otherSpecialtySkill = /\b(?:dragon\s*flag|elbow\s*lever|iron\s*cross|pelican|korean\s*dip|russian\s*dip|impossible\s*dip|back[\s-]*flip|front[\s-]*flip|ring\s*dip|handstand\s*walk|archer\s*(?:pull|push)|shrimp\s*squat|sissy\s*squat|nordic\s*curl|one[\s-]*arm\s*push[\s-]*up|\boapu\b|typewriter)\b/i.test(lower);
+    const movementTarget = movementTargets.find((item) => item.words.test(lower));
     if (skill) {
       category = skill.category;
       supported = skill.supporting_exercises;
@@ -4161,7 +4226,7 @@ function makeGoalCoverageDiagnostics(microcycle, options = {}, calibration = nul
       progressionRule = skill.progression_rule;
     } else if (isGenericSkillGoal) {
       category = 'skill_acquisition';
-      const foundationPattern = /front\s*lever|back\s*lever|planche|handstand|\bhspu\b|wall[\s-]*walk|pike.*(?:hold|push)|muscle[\s-]*up|human\s*flag|[lv][\s-]*sit|pistol\s*squat|frog\s*stand|crow|scapular.*(?:pull|raise|control)|hollow\s*body|arch\s*body|support\s*hold|ring\s*support|bodyweight.*control/i;
+      const foundationPattern = /front\s*lever|back\s*lever|planche|handstand|\bhspu\b|90[\s-]*(?:degree|deg\b|°)|wall[\s-]*walk|pike.*(?:hold|push)|muscle[\s-]*up|human\s*flag|[lv][\s-]*sit|pistol\s*squat|frog\s*stand|crow|scapular.*(?:pull|raise|control)|hollow\s*body|arch\s*body|support\s*hold|ring\s*support|bodyweight.*control/i;
       const foundationExercises = named.filter((name) => foundationPattern.test(name));
       supported = [...new Set([
         ...skillCoverage.flatMap((item) => item.supporting_exercises || []),
@@ -4173,6 +4238,9 @@ function makeGoalCoverageDiagnostics(microcycle, options = {}, calibration = nul
         // An unnamed skills goal can only be verified as foundational preparation;
         // it is deliberately never treated as a named skill outcome.
         status = 'prerequisites_only';
+      } else if (named.length > 0) {
+        supported = named.filter((name) => classifyExercisePattern({ name }).isHardResistance);
+        status = supported.length ? 'prerequisites_only' : 'review_required';
       }
       progressionRule = skillCoverage.length > 0
         ? 'Each explicitly named skill must have its own movement-specific baseline, prerequisite, practice dose, conditional progression, and objective retest. A generic skill selection without a named target is not sufficient to verify an individual pathway.'
@@ -4182,41 +4250,42 @@ function makeGoalCoverageDiagnostics(microcycle, options = {}, calibration = nul
       supported = named.filter((name) => classifyExercisePattern({ name }).isHardResistance);
       status = supported.length >= 3 ? 'covered' : 'review_required';
       progressionRule = 'Use progressive resistance training to preserve or build lean tissue; visible body-composition change also depends on nutrition, adherence, sleep, and individual response.';
-    } else if (/(?:bench[\s-]*press|back[\s-]*squat|front[\s-]*squat|deadlift|romanian[\s-]*deadlift|\brdl\b|overhead[\s-]*press|shoulder[\s-]*press|weighted[\s-]*(?:pull|chin)[\s-]*ups?|weighted[\s-]*dips?|pull[\s-]*ups?|chin[\s-]*ups?|push[\s-]*ups?|barbell[\s-]*row|pendlay[\s-]*row|t[\s-]*bar[\s-]*row|leg[\s-]*press|hip[\s-]*thrust|power[\s-]*clean|snatch|clean[\s-]*(?:and|&)[\s-]*jerk)/i.test(lower)) {
-      const movementTargets = [
-        { key: 'weighted pull-up', words: /weighted[\s-]*(?:pull|chin)[\s-]*ups?/i, pattern: /weighted.*(?:pull[\s-]*up|chin[\s-]*up)/i },
-        { key: 'weighted dip', words: /weighted[\s-]*dips?/i, pattern: /weighted.*dip/i },
-        { key: 'bench press', words: /bench[\s-]*press/i, pattern: /bench[\s-]*press/i },
-        { key: 'back squat', words: /back[\s-]*squat/i, pattern: /back[\s-]*squat/i },
-        { key: 'front squat', words: /front[\s-]*squat/i, pattern: /front[\s-]*squat/i },
-        { key: 'deadlift', words: /deadlift/i, pattern: /deadlift/i },
-        { key: 'Romanian deadlift', words: /romanian[\s-]*deadlift|\brdl\b/i, pattern: /romanian[\s-]*deadlift|\brdl\b/i },
-        { key: 'overhead press', words: /overhead[\s-]*press|shoulder[\s-]*press/i, pattern: /overhead[\s-]*press|shoulder[\s-]*press|military[\s-]*press/i },
-        { key: 'pull-up', words: /pull[\s-]*ups?|chin[\s-]*ups?/i, pattern: /pull[\s-]*ups?|chin[\s-]*ups?/i },
-        { key: 'push-up', words: /push[\s-]*ups?/i, pattern: /push[\s-]*ups?/i },
-        { key: 'row', words: /(?:barbell[\s-]*row|pendlay[\s-]*row|t[\s-]*bar[\s-]*row)/i, pattern: /row|pendlay/i },
-        { key: 'leg press', words: /leg[\s-]*press/i, pattern: /leg[\s-]*press/i },
-        { key: 'hip thrust', words: /hip[\s-]*thrust/i, pattern: /hip[\s-]*thrust/i },
-        { key: 'power clean', words: /power[\s-]*clean|clean[\s-]*(?:and|&)[\s-]*jerk|snatch/i, pattern: /power[\s-]*clean|clean[\s-]*(?:and|&)[\s-]*jerk|snatch/i },
-      ];
-      const movementTarget = movementTargets.find((item) => item.words.test(lower));
-      category = `movement_strength:${movementTarget?.key || 'specific_movement'}`;
-      supported = movementTarget ? named.filter((name) => movementTarget.pattern.test(name)) : [];
+    } else if (movementTarget) {
+      category = `movement_strength:${movementTarget.key}`;
+      const preferredMatches = movementTarget.preferred
+        ? named.filter((name) => movementTarget.preferred.test(name))
+        : [];
+      supported = preferredMatches.length
+        ? preferredMatches
+        : named.filter((name) => movementTarget.pattern.test(name));
       status = supported.length ? 'covered' : 'review_required';
       progressionRule = 'Progress this exact movement by clean submaximal performance: establish the first working load at the prescribed effort, then increase reps or the smallest available load only after two separate complete, easy, pain-free top-of-range sessions. The target is movement-specific; other exercises are supporting work, not proof of progress on this lift.';
-    } else if ((/\b(?:bigger|grow|growth|build|develop|strengthen|stronger|more defined|larger|size|hypertrophy|focus(?:ing)?\s+on|prioriti[sz](?:e|ing)|emphasi[sz](?:e|ing)|target(?:ing)?)\b/.test(lower) || /\b(?:chest|pecs?|back|lats?|shoulders?|(?:side|rear|front|lateral)?\s*delts?|biceps?|triceps?|arms?|glutes?|butt|quads?|quadriceps|hamstrings?|calves?|legs?)\s+muscles?\b|\bmuscle\s+(?:in|for)\s+(?:chest|back|shoulders?|arms?|glutes?|legs?)\b/.test(lower) || /^(?:chest|pecs?|back|lats?|shoulders?|(?:side|rear|front|lateral)?\s*delts?|biceps?|triceps?|arms?|glutes?|butt|quads?|quadriceps|hamstrings?|calves?|legs?)$/i.test(lower.trim())) && /\b(?:chest|pecs?|back|lats?|shoulders?|delts?|biceps?|triceps?|arms?|glutes?|butt|quads?|quadriceps|hamstrings?|calves?|legs?)\b/.test(lower) && !/mobility|flexibility|range\s+of\s+motion|stability|rehab|prehab|injury|pain/i.test(lower)) {
+    } else if (otherSpecialtySkill) {
+      category = 'specific_skill';
+      const tokens = lower.match(/[a-z]{4,}/g) || [];
+      const stopWords = new Set(['want', 'learn', 'with', 'that', 'this', 'from', 'into', 'goal', 'goals', 'have', 'able', 'some', 'more', 'very', 'build', 'work', 'make', 'keep', 'good', 'best', 'better', 'train', 'training', 'strong', 'stronger']);
+      const keywords = tokens.filter((t) => !stopWords.has(t));
+      const directMatches = keywords.length
+        ? named.filter((name) => keywords.some((kw) => name.toLowerCase().includes(kw)))
+        : [];
+      supported = directMatches.length
+        ? directMatches
+        : named.filter((name) => classifyExercisePattern({ name }).isHardResistance);
+      status = directMatches.length ? 'covered' : (supported.length ? 'prerequisites_only' : 'review_required');
+      progressionRule = 'Build movement-specific strength, position control, and clean repetitions on the supporting exercises before advancing difficulty or testing the target skill.';
+    } else if ((/\b(?:bigger|grow|growth|build|develop|strengthen|stronger|more defined|larger|size|hypertrophy|focus(?:ing)?\s+on|prioriti[sz](?:e|ing)|emphasi[sz](?:e|ing)|target(?:ing)?|bring\s+up|fill\s+out|wider|thicker|sculpt|tone(?:d)?|defined|lagging)\b/.test(lower) || /\b(?:chest|pecs?|back|lats?|shoulders?|(?:side|rear|front|lateral)?\s*delts?|biceps?|triceps?|arms?|forearms?|traps?|glutes?|butt|booty|quads?|quadriceps|hamstrings?|calves?|legs?|upper\s*body|lower\s*body|obliques?)\s+muscles?\b|\bmuscle\s+(?:in|for)\s+(?:chest|back|shoulders?|arms?|glutes?|legs?)\b|^(?:upper\s*body|lower\s*body|chest|pecs?|back|lats?|shoulders?|(?:side|rear|front|lateral)?\s*delts?|biceps?|triceps?|arms?|forearms?|traps?|glutes?|butt|booty|quads?|quadriceps|hamstrings?|calves?|legs?|v[\s-]*taper)$/i.test(lower.trim())) && /\b(?:chest|pecs?|back|lats?|shoulders?|delts?|biceps?|triceps?|arms?|forearms?|traps?|glutes?|butt|booty|quads?|quadriceps|hamstrings?|calves?|legs?|upper\s*body|lower\s*body|v[\s-]*taper)\b/.test(lower) && !/mobility|flexibility|range\s+of\s+motion|stability|rehab|prehab|injury|pain/i.test(lower)) {
       const targetMatchers = [
-        { key: 'chest', words: /\b(?:chest|pecs?)\b/, pattern: /bench|chest\s*press|push[\s-]*up|dip|chest\s*fly|pec\s*deck/i },
-        { key: 'back', words: /\b(?:back|lats?)\b/, pattern: /row|pull[\s-]*up|chin[\s-]*up|lat[\s-]*pull|pulldown|straight[\s-]*arm/i },
-        { key: 'shoulders', words: /\b(?:shoulders?|delts?)\b/, pattern: /overhead\s*press|shoulder\s*press|lateral\s*raise|front\s*raise|rear\s*delt|face\s*pull|pike\s*push[\s-]*up/i },
-        { key: 'biceps', words: /\b(?:biceps?)\b/, pattern: /curl|chin[\s-]*up|supinated\s*row/i },
-        { key: 'triceps', words: /\b(?:triceps?)\b/, pattern: /triceps|dip|close[\s-]*grip\s*press|close[\s-]*grip\s*push[\s-]*up/i },
-        { key: 'arms', words: /\b(?:arms?)\b/, pattern: /curl|triceps|dip|close[\s-]*grip\s*press|close[\s-]*grip\s*push[\s-]*up/i },
-        { key: 'glutes', words: /\b(?:glutes?|butt)\b/, pattern: /hip\s*thrust|glute\s*bridge|squat|lunge|split\s*squat|step[\s-]*up|rdl|deadlift|kickback/i },
-        { key: 'quads', words: /\b(?:quads?|quadriceps)\b/, pattern: /squat|leg\s*press|leg\s*extension|split\s*squat|lunge|step[\s-]*up/i },
-        { key: 'hamstrings', words: /\b(?:hamstrings?)\b/, pattern: /rdl|deadlift|leg\s*curl|nordic|good\s*morning|hip\s*hinge/i },
+        { key: 'chest', words: /\b(?:chest|pecs?|upper\s*body)\b/, pattern: /bench|chest\s*press|push[\s-]*up|dip|chest\s*fly|pec\s*deck/i },
+        { key: 'back', words: /\b(?:back|lats?|traps?|v[\s-]*taper|upper\s*body)\b/, pattern: /row|pull[\s-]*up|chin[\s-]*up|lat[\s-]*pull|pulldown|straight[\s-]*arm|shrug/i },
+        { key: 'shoulders', words: /\b(?:shoulders?|delts?|upper\s*body)\b/, pattern: /overhead\s*press|shoulder\s*press|lateral\s*raise|front\s*raise|rear\s*delt|face\s*pull|pike\s*push[\s-]*up|handstand|\bhspu\b|90[\s-]*deg/i },
+        { key: 'biceps', words: /\b(?:biceps?|bis|forearms?)\b/, pattern: /curl|chin[\s-]*up|supinated\s*row|pull[\s-]*up|hang/i },
+        { key: 'triceps', words: /\b(?:triceps?|tris)\b/, pattern: /triceps|dip|close[\s-]*grip\s*press|close[\s-]*grip\s*push[\s-]*up|push[\s-]*up/i },
+        { key: 'arms', words: /\b(?:arms?|forearms?|guns)\b/, pattern: /curl|triceps|dip|close[\s-]*grip\s*press|close[\s-]*grip\s*push[\s-]*up|chin[\s-]*up|push[\s-]*up/i },
+        { key: 'glutes', words: /\b(?:glutes?|butt|booty|lower\s*body)\b/, pattern: /hip\s*thrust|glute\s*bridge|squat|lunge|split\s*squat|step[\s-]*up|rdl|deadlift|kickback/i },
+        { key: 'quads', words: /\b(?:quads?|quadriceps|lower\s*body)\b/, pattern: /squat|leg\s*press|leg\s*extension|split\s*squat|lunge|step[\s-]*up/i },
+        { key: 'hamstrings', words: /\b(?:hamstrings?|lower\s*body)\b/, pattern: /rdl|deadlift|leg\s*curl|nordic|good\s*morning|hip\s*hinge/i },
         { key: 'calves', words: /\b(?:calves?)\b/, pattern: /calf\s*raise|heel\s*raise|pogo/i },
-        { key: 'legs', words: /\b(?:legs?)\b/, pattern: /squat|leg\s*press|lunge|split\s*squat|rdl|deadlift|leg\s*curl|leg\s*extension|step[\s-]*up/i },
+        { key: 'legs', words: /\b(?:legs?|wheels|lower\s*body)\b/, pattern: /squat|leg\s*press|lunge|split\s*squat|rdl|deadlift|leg\s*curl|leg\s*extension|step[\s-]*up/i },
       ];
       const targets = targetMatchers.filter((item) => item.words.test(lower));
       const relevant = targets.length ? targets : [];
@@ -4236,22 +4305,22 @@ function makeGoalCoverageDiagnostics(microcycle, options = {}, calibration = nul
       const minimumGoalSets = isDeloadAssessmentWeek ? 2 : 4;
       status = targetSets >= minimumGoalSets ? 'covered' : 'review_required';
       progressionRule = `Directly train the named muscle group(s) with at least ${minimumGoalSets} recoverable working sets this week${isDeloadAssessmentWeek ? ' (reduced deload dose)' : ''}, progressing reps or resistance only when target RIR and technique are maintained. Current matching dose: ${targetSets} sets. This is a coverage check, not a result guarantee.`;
-    } else if (/(?:gain|build|add|put[_\s-]+on|pack[_\s-]+on)[_\s-]+(?:some[_\s-]+|lean[_\s-]+)?(?:muscle|mass|size)\b|muscle[_\s-]*growth|hypertrophy|aesthetic|physique|\blook(?:ing)?\s+(?:good|better|great|fit|toned|muscular|athletic)\b|muscle growth/.test(lower)) {
+    } else if (/(?:gain|build|add|put[_\s-]+on|pack[_\s-]+on)[_\s-]+(?:some[_\s-]+|lean[_\s-]+|\d+\s*(?:lbs?|kg|pounds?|kilos?)\s+(?:of\s+)?)?(?:muscle|mass|size|weight)\b|muscle[_\s-]*growth|hypertrophy|aesthetics?|physique|bodybuilding|\bbulk(?:ing)?\b|\bget\s+(?:big|bigger|huge|jacked|buff|swole|yoked|muscular|toned|sculpted)\b|\btone\s+up\b|\bweight\s+gain\b|\blook(?:ing)?\s+(?:good|better|great|fit|toned|muscular|athletic)\b|muscle growth/.test(lower)) {
       category = 'hypertrophy';
       supported = named.filter((name) => classifyExercisePattern({ name }).isHardResistance);
       status = supported.length >= 3 ? 'covered' : 'review_required';
       progressionRule = 'Progress reps or external resistance only when every set reaches the top of its rep range with target RIR and stable technique.';
-    } else if (/get[_\s-]*strong|gain[_\s-]*strength|strength|powerlifting|stronger|power|weighted[\s-]*(?:pull|chin)[\s-]*ups?|build[\s-]+(?:a[\s-]+)?(?:stronger[\s-]+)?(?:pull|chin)[\s-]*ups?|\bstrong\b(?!\s*(?:core|abs|abdominals?|mobility|flexibility|balance|endurance|stamina|cardio|posture))|\b(?:work\s+on|improve|build|increase|focus\s+on)\s+(?:all\s+)?(?:my\s+)?lifts?\b/.test(lower)) {
-      category = 'strength';
-      supported = named.filter((name) => /squat|deadlift|press|pull[\s-]*up|chin[\s-]*up|dip|row|pistol/i.test(name));
-      status = supported.length ? 'covered' : 'review_required';
-      progressionRule = 'Use repeatable submaximal strength work and increase load or leverage only after the prescribed reps are completed with clean form and target RIR.';
-    } else if (/(?:lose|drop|burn|shed)[_\s-]*weight|(?:lose|drop|burn|shed)[_\s-]*fat|fat[_\s-]*loss|\bcut(?:ting)?\b|lean[_\s-]*out|weight[_\s-]*loss|\b(?:be|get|become|stay|getting|looking)\s+lean(?:er)?\b|\bleaner\b|\bshredded\b|\b(?:i['’]?m|am|feel|feeling|currently|too|pretty|quite|a\s+bit)\s+fat\b|\boverweight\b/.test(lower)) {
+    } else if (/(?:lose|drop|burn|shed)[_\s-]+(?:\d+\s*(?:lbs?|kg|pounds?|kilos?)|weight|fat)\b|fat[_\s-]*loss|belly\s*fat|love\s*handles|\bcut(?:ting)?\b|lean[_\s-]*(?:out|down)|weight[_\s-]*loss|\b(?:be|get|become|stay|getting|looking)\s+(?:lean(?:er)?|ripped|shredded|fit|in\s+shape|slim(?:mer)?|trim)\b|\bleaner\b|\bshredded\b|\bripped\b|\b(?:i['’]?m|am|feel|feeling|currently|too|pretty|quite|a\s+bit)\s+fat\b|\boverweight\b/.test(lower)) {
       category = 'fat_loss_support';
       supported = named.filter((name) => classifyExercisePattern({ name }).isHardResistance || /zone\s*2|conditioning|walk|bike|cycle/i.test(name));
       status = supported.length ? 'covered' : 'review_required';
       progressionRule = 'Preserve strength and lean tissue; use conditioning only within recovery and stated restrictions. Scale change also depends on nutrition and adherence.';
-    } else if (/endurance|stamina|cardio|aerobic|work[_\s-]*capacity/.test(lower)) {
+    } else if (/get[_\s-]*strong|gain[_\s-]*strength|strength|powerlifting|stronger|power|explosive|heavy|\bpr\b|\b1\s*rm\b|one[\s-]*rep[\s-]*max|\bplates?\b|bw\s*\+|\d+\s*(?:lbs?|kg|pounds?|kilos?)|\bstrong\b(?!\s*(?:core|abs|abdominals?|mobility|flexibility|balance|endurance|stamina|cardio|posture))|\b(?:work\s+on|improve|build|increase|focus\s+on)\s+(?:all\s+)?(?:my\s+)?lifts?\b|\blift\s+more\b/.test(lower)) {
+      category = 'strength';
+      supported = named.filter((name) => /squat|deadlift|press|pull[\s-]*up|chin[\s-]*up|dip|row|pistol/i.test(name));
+      status = supported.length ? 'covered' : 'review_required';
+      progressionRule = 'Use repeatable submaximal strength work and increase load or leverage only after the prescribed reps are completed with clean form and target RIR.';
+    } else if (/endurance|stamina|cardio|aerobic|conditioning|hiit|metcon|vo2|gas\s*tank|work[_\s-]*capacity|high[\s-]*reps?|sets?\s+and\s+reps?/.test(lower)) {
       category = 'endurance';
       const aerobicDays = (microcycle?.days || []).filter((day) =>
         (day?.exercises || []).some((exercise) => isMeaningfulAerobicDose(exercise))
@@ -4263,12 +4332,12 @@ function makeGoalCoverageDiagnostics(microcycle, options = {}, calibration = nul
       const requiredAerobicSessions = Math.min(2, Math.max(1, scheduledTrainingDays));
       status = aerobicDays.length >= requiredAerobicSessions ? 'covered' : 'review_required';
       progressionRule = `Include at least ${requiredAerobicSessions} separate weekly aerobic exposures of 10+ prescribed minutes each, initially at conversational effort; gradually increase total weekly duration or pace while monitoring recovery. Current qualifying sessions: ${aerobicDays.length}.`;
-    } else if (/core|abs|abdominal|trunk/.test(lower)) {
+    } else if (/core|abs|abdominal|trunk|oblique|six[\s-]*pack|midsection/.test(lower)) {
       category = 'core';
       supported = named.filter((name) => /hollow|l[\s-]*sit|v[\s-]*sit|leg\s*raise|knee\s*raise|knee[\s-]*to[\s-]*chest|to[\s-]*chest|plank|toes[\s-]*to[\s-]*bar|dragon\s*flag|crunch|ab\s*wheel|dead\s*bug|pallof|copenhagen|anti[\s-]*(?:extension|rotation)|bird[\s-]*dog|bear[\s-]*crawl|stability/i.test(name));
       status = supported.length ? 'covered' : 'review_required';
       progressionRule = 'Progress controlled repetitions, hold time, range of motion or resistance without losing trunk position.';
-    } else if (/mobility|flexibility|stretch|splits|pancake|posture/.test(lower)) {
+    } else if (/mobility|flexibility|flexible|stretch|splits?|pancake|posture|tight(?:ness)?|stiff(?:ness)?|range\s+of\s+motion|\brom\b|bridge|backbend|touch.*toes?/.test(lower)) {
       category = 'mobility';
       supported = named.filter((name) => /stretch|mobility|90[\s/-]*90|cossack|thoracic|pike\s*compression/i.test(name));
       status = supported.length ? 'covered' : 'review_required';
@@ -4278,16 +4347,17 @@ function makeGoalCoverageDiagnostics(microcycle, options = {}, calibration = nul
       supported = named.filter((name) => /balance|handstand|pistol|single[\s-]*leg|pallof|copenhagen/i.test(name));
       status = supported.length ? 'covered' : 'review_required';
       progressionRule = 'Progress control and stability before reducing support or increasing task complexity.';
-    } else if (/general[_\s-]*health|health|longevity|wellness/.test(lower)) {
+    } else if (/general[_\s-]*health|health|longevity|wellness|feel\s+better|move\s+better|energy|sleep|stress|confidence|consistent|consistency|stay\s+active|get\s+active|in\s+shape|pain[\s-]*free|injury\s+prevention|prehab|rehab|bulletproof|recover/.test(lower)) {
       category = 'general_health';
       supported = named.filter((name) => classifyExercisePattern({ name }).isHardResistance);
       status = muscleCoverage.size >= 3 ? 'covered' : 'review_required';
       progressionRule = 'Maintain balanced pain-free movement exposure and gradual, recoverable progression.';
-    } else if (/run|5k|10k|marathon|sprint|jump|vertical/.test(lower)) {
+    } else if (/run|5k|10k|marathon|sprint|jump|vertical|speed|agility|athletic|sport|basketball|boxing|mma|bjj|wrestl|soccer|football|tennis|golf|baseball|hockey|volleyball|swim|cycl|hik|climb|boulder|ski|snowboard|surf|triathlon|crossfit|hyrox|spartan/.test(lower)) {
       category = 'locomotion_or_power';
-      supported = named.filter((name) => /run|walk|sprint|jump|plyo|bike|cycle|conditioning/i.test(name));
+      const specific = named.filter((name) => /run|walk|sprint|jump|plyo|bike|cycle|conditioning/i.test(name));
+      supported = specific.length ? specific : named.filter((name) => classifyExercisePattern({ name }).isHardResistance);
       status = supported.length ? 'covered' : 'review_required';
-      progressionRule = 'Progress distance, speed or power in small steps with full recovery and no increase through pain.';
+      progressionRule = 'Progress distance, speed, power, or sport-supportive strength in small steps with full recovery and no increase through pain.';
     } else if (/\bpress(?:es|ing)?\b/.test(lower)) {
       category = 'strength';
       supported = named.filter((name) => /press|planche|push[\s-]*up|dip/i.test(name));
@@ -4298,12 +4368,27 @@ function makeGoalCoverageDiagnostics(microcycle, options = {}, calibration = nul
       supported = named.filter((name) => classifyExercisePattern({ name }).isHardResistance);
       status = supported.length >= 3 ? 'covered' : 'review_required';
       progressionRule = 'Pair calisthenics skill work with progressive weightlifting resistance to address lagging muscle groups and build balanced strength.';
+    } else if (named.length > 0) {
+      category = 'custom_goal';
+      const tokens = lower.match(/[a-z]{4,}/g) || [];
+      const stopWords = new Set(['want', 'would', 'like', 'love', 'need', 'goal', 'goals', 'with', 'that', 'this', 'from', 'into', 'have', 'able', 'some', 'more', 'very', 'just', 'make', 'keep', 'good', 'best', 'better', 'train', 'training', 'workout', 'workouts', 'program', 'plan', 'week', 'weeks', 'month', 'months', 'year', 'days', 'time', 'really', 'trying', 'working', 'getting', 'become', 'being', 'doing', 'hitting', 'learning']);
+      const keywords = tokens.filter((t) => !stopWords.has(t));
+      const matchedByWord = keywords.length
+        ? named.filter((name) => keywords.some((kw) => name.toLowerCase().includes(kw)))
+        : [];
+      supported = matchedByWord.length
+        ? matchedByWord
+        : named.filter((name) => classifyExercisePattern({ name }).isHardResistance);
+      status = supported.length ? 'covered' : 'review_required';
+      progressionRule = 'Track measurable performance (clean reps, hold duration, load, or movement quality) on the aligned training exercises each session and progress gradually only when technique and target effort are consistently met.';
     }
 
     return {
       goal,
       category,
       status,
+      discipline_conflict: Boolean(skill?.discipline_conflict),
+      missing_equipment: skill?.missing_equipment || null,
       supporting_exercises: [...new Set(supported)].slice(0, 12),
       progression_rule: progressionRule,
       measurement_plan: buildGoalMeasurementPlan(goal, category),
